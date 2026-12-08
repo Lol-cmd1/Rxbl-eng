@@ -1,15 +1,75 @@
 package com.example.rbx.engine
 
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 /**
- * Local persistent DataStoreService backing for Roblox scripts (`GetDataStore(name)`).
- * Uses a self-contained pure-Kotlin JSON serializer/parser so persistence works identically
- * on Android devices and JVM unit tests without depending on Android stubbed org.json.
+ * Persistent DataStoreService & OrderedDataStore backing for Roblox scripts (`GetDataStore`, `GetOrderedDataStore`).
+ * Persists locally as JSON and optionally mirrors reads/writes to a configurable cloud JSON endpoint when provided.
  */
-class LuauDataStoreManager(private val storageDir: File? = null) {
+class LuauDataStoreManager(
+    private val storageDir: File? = null,
+    @Volatile var remoteEndpointUrl: String? = null,
+    @Volatile var openCloudApiKey: String = "",
+    @Volatile var openCloudUniverseId: String = ""
+) {
+
+    data class OrderedEntry(val key: String, val value: Double)
 
     private val stores = HashMap<String, MutableMap<String, Any?>>()
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private fun hasOpenCloud(): Boolean =
+        openCloudApiKey.isNotBlank() && openCloudUniverseId.isNotBlank()
+
+    private fun openCloudGet(storeName: String, key: String): Any? {
+        if (!hasOpenCloud()) return null
+        return runCatching {
+            val encStore = java.net.URLEncoder.encode(storeName, "UTF-8")
+            val encKey = java.net.URLEncoder.encode(key, "UTF-8")
+            val url = "https://apis.roblox.com/datastores/v1/universes/${openCloudUniverseId.trim()}/standard-datastores/datastore/entries/entry?datastoreName=$encStore&entryKey=$encKey"
+            val req = Request.Builder()
+                .url(url)
+                .header("x-api-key", openCloudApiKey.trim())
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val body = resp.body?.string().orEmpty().trim()
+                if (body.isBlank() || body == "null") null else JsonReader(body).readValue()
+            }
+        }.getOrNull()
+    }
+
+    private fun openCloudSet(storeName: String, key: String, value: Any?) {
+        if (!hasOpenCloud()) return
+        val jsonText = encodeJsonValue(value)
+        Thread {
+            runCatching {
+                val encStore = java.net.URLEncoder.encode(storeName, "UTF-8")
+                val encKey = java.net.URLEncoder.encode(key, "UTF-8")
+                val base = "https://apis.roblox.com/datastores/v1/universes/${openCloudUniverseId.trim()}/standard-datastores/datastore/entries/entry?datastoreName=$encStore&entryKey=$encKey"
+                val reqBuilder = Request.Builder()
+                    .url(base)
+                    .header("x-api-key", openCloudApiKey.trim())
+                val req = if (value == null) {
+                    reqBuilder.delete().build()
+                } else {
+                    reqBuilder.post(jsonText.toRequestBody("application/json; charset=utf-8".toMediaType())).build()
+                }
+                httpClient.newCall(req).execute().close()
+            }
+        }.start()
+    }
 
     private fun sanitizeName(name: String): String =
         name.replace(Regex("[^A-Za-z0-9_.-]"), "_").ifBlank { "default" }
@@ -26,6 +86,22 @@ class LuauDataStoreManager(private val storageDir: File? = null) {
                     map[k.toString()] = v
                 }
             }
+        } else {
+            val remote = remoteEndpointUrl?.trimEnd('/')
+            if (!remote.isNullOrBlank()) {
+                runCatching {
+                    val req = Request.Builder().url("$remote/${sanitizeName(name)}.json").get().build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string().orEmpty()
+                            if (body.isNotBlank()) {
+                                val parsed = parseJsonObject(body)
+                                for ((k, v) in parsed) map[k.toString()] = v
+                            }
+                        }
+                    }
+                }
+            }
         }
         stores[name] = map
         return map
@@ -33,16 +109,36 @@ class LuauDataStoreManager(private val storageDir: File? = null) {
 
     @Synchronized
     private fun persistStore(name: String, map: Map<String, Any?>) {
-        val dir = storageDir ?: return
-        runCatching {
-            if (!dir.exists()) dir.mkdirs()
-            File(dir, "${sanitizeName(name)}.json").writeText(encodeJsonValue(map))
+        val jsonText = encodeJsonValue(map)
+        storageDir?.let { dir ->
+            runCatching {
+                if (!dir.exists()) dir.mkdirs()
+                File(dir, "${sanitizeName(name)}.json").writeText(jsonText)
+            }
+        }
+        val remote = remoteEndpointUrl?.trimEnd('/')
+        if (!remote.isNullOrBlank()) {
+            val url = "$remote/${sanitizeName(name)}.json"
+            Thread {
+                runCatching {
+                    val body = jsonText.toRequestBody("application/json; charset=utf-8".toMediaType())
+                    val req = Request.Builder().url(url).put(body).build()
+                    httpClient.newCall(req).execute().close()
+                }
+            }.start()
         }
     }
 
     @Synchronized
-    fun getAsync(storeName: String, key: String): Any? =
-        deepCopyLuaValue(loadStore(storeName)[key])
+    fun getAsync(storeName: String, key: String): Any? {
+        val map = loadStore(storeName)
+        if (!map.containsKey(key) && hasOpenCloud()) {
+            openCloudGet(storeName, key)?.let { cloudVal ->
+                map[key] = deepCopyLuaValue(cloudVal)
+            }
+        }
+        return deepCopyLuaValue(map[key])
+    }
 
     @Synchronized
     fun setAsync(storeName: String, key: String, value: Any?) {
@@ -53,6 +149,7 @@ class LuauDataStoreManager(private val storageDir: File? = null) {
             map[key] = deepCopyLuaValue(value)
         }
         persistStore(storeName, map)
+        openCloudSet(storeName, key, value)
     }
 
     @Synchronized
@@ -62,6 +159,7 @@ class LuauDataStoreManager(private val storageDir: File? = null) {
         val next = cur + delta
         map[key] = next
         persistStore(storeName, map)
+        openCloudSet(storeName, key, next)
         return next
     }
 
@@ -70,8 +168,36 @@ class LuauDataStoreManager(private val storageDir: File? = null) {
         val map = loadStore(storeName)
         val prev = map.remove(key)
         persistStore(storeName, map)
+        openCloudSet(storeName, key, null)
         return prev
     }
+
+    @Synchronized
+    fun getSortedAsync(
+        storeName: String,
+        ascending: Boolean,
+        pageSize: Int = 50,
+        minValue: Double? = null,
+        maxValue: Double? = null
+    ): List<List<OrderedEntry>> {
+        val map = loadStore(storeName)
+        val entries = ArrayList<OrderedEntry>()
+        for ((k, raw) in map) {
+            val num = (raw as? Number)?.toDouble() ?: continue
+            if (minValue != null && num < minValue) continue
+            if (maxValue != null && num > maxValue) continue
+            entries.add(OrderedEntry(k, num))
+        }
+        entries.sortWith(
+            if (ascending) compareBy<OrderedEntry> { it.value }.thenBy { it.key }
+            else compareByDescending<OrderedEntry> { it.value }.thenBy { it.key }
+        )
+        val step = pageSize.coerceIn(1, 200)
+        if (entries.isEmpty()) return listOf(emptyList())
+        return entries.chunked(step)
+    }
+
+    fun deepCopyLuaValuePublic(v: Any?): Any? = deepCopyLuaValue(v)
 
     private fun deepCopyLuaValue(v: Any?): Any? = when (v) {
         is Map<*, *> -> {

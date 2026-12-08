@@ -10,6 +10,7 @@ import com.example.rbx.model.RbxMaterial
 import com.example.rbx.model.RbxPlace
 import com.example.rbx.model.UDim2
 import com.example.rbx.model.Vec3
+import com.example.rbx.parser.DracoAndCsgDecoder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -126,6 +127,14 @@ object LuauTweenHelper {
     }
 
     private fun raycastPartLocal(localOrigin: Vec3, localDir: Vec3, part: RbxInstance): Pair<Float, Vec3>? {
+        if (part.className == "UnionOperation" || part.className == "IntersectOperation") {
+            val hulls = part.resolvePhysicsHulls()
+            if (hulls.isNotEmpty()) {
+                val hullHit = DracoAndCsgDecoder.raycastConvexHullsLocal(localOrigin, localDir, hulls, Float.MAX_VALUE)
+                if (hullHit != null) return hullHit
+                return null
+            }
+        }
         val half = Vec3(
             (part.size.x * 0.5f).coerceAtLeast(0.01f),
             (part.size.y * 0.5f).coerceAtLeast(0.01f),
@@ -246,12 +255,32 @@ object LuauTweenHelper {
         }
     }
 
+    private fun shouldQueryPart(
+        place: RbxPlace,
+        part: RbxInstance,
+        filterList: List<RbxInstance>,
+        isInclude: Boolean,
+        collisionGroup: String
+    ): Boolean {
+        if (!part.isBasePart) return false
+        if (part.name == "TerrainVoxel" && part.parent?.className == "Terrain" && place.terrainVoxelEngine.hasVoxels) {
+            return false
+        }
+        if (!part.canQuery && !isInclude) return false
+        if (!place.areCollisionGroupsCollidable(collisionGroup, part.collisionGroup)) return false
+        val matchedFilter = filterList.any { f -> isSelfOrDescendant(part, f) }
+        if (isInclude && !matchedFilter) return false
+        if (!isInclude && matchedFilter) return false
+        return true
+    }
+
     fun raycast(
         place: RbxPlace,
         origin: Vec3,
         direction: Vec3,
         filterList: List<RbxInstance> = emptyList(),
-        isInclude: Boolean = false
+        isInclude: Boolean = false,
+        collisionGroup: String = "Default"
     ): RaycastResult? {
         val maxDist = direction.length()
         if (maxDist <= 1e-4f) return null
@@ -262,11 +291,7 @@ object LuauTweenHelper {
         var bestLocalNormal = Vec3.UP
 
         for (part in place.allParts) {
-            if (!part.isBasePart) continue
-            if (!part.canQuery && !isInclude) continue
-            val matchedFilter = filterList.any { f -> isSelfOrDescendant(part, f) }
-            if (isInclude && !matchedFilter) continue
-            if (!isInclude && matchedFilter) continue
+            if (!shouldQueryPart(place, part, filterList, isInclude, collisionGroup)) continue
 
             val localOrigin = part.cframe.pointToObjectSpace(origin)
             val localDir = part.cframe.vectorToObjectSpace(dirNorm)
@@ -276,6 +301,31 @@ object LuauTweenHelper {
                 bestPart = part
                 bestLocalNormal = ln
             }
+        }
+
+        // Check smooth voxel Terrain unless filtered out
+        val terrainInst = place.workspace.findFirstChildOfClass("Terrain")
+        val terrainIncluded = terrainInst != null &&
+            (!isInclude || filterList.any { isSelfOrDescendant(terrainInst, it) }) &&
+            (isInclude || !filterList.any { isSelfOrDescendant(terrainInst, it) }) &&
+            place.areCollisionGroupsCollidable(collisionGroup, terrainInst.collisionGroup)
+        var terrainHit: TerrainVoxelEngine.TerrainRayHit? = null
+        if (terrainIncluded && place.terrainVoxelEngine.hasVoxels) {
+            val tHit = place.terrainVoxelEngine.raycast(origin, dirNorm, bestDist, ignoreWater = true)
+            if (tHit != null && tHit.distance < bestDist) {
+                bestDist = tHit.distance
+                terrainHit = tHit
+            }
+        }
+
+        if (terrainHit != null && terrainInst != null) {
+            return RaycastResult(
+                instance = terrainInst,
+                position = terrainHit.position,
+                normal = terrainHit.normal,
+                distance = terrainHit.distance,
+                material = terrainHit.material
+            )
         }
 
         val hit = bestPart ?: return null
@@ -297,7 +347,8 @@ object LuauTweenHelper {
         radius: Float,
         direction: Vec3,
         filterList: List<RbxInstance> = emptyList(),
-        isInclude: Boolean = false
+        isInclude: Boolean = false,
+        collisionGroup: String = "Default"
     ): RaycastResult? {
         val r = radius.coerceAtLeast(0.01f)
         val maxDist = direction.length()
@@ -310,11 +361,7 @@ object LuauTweenHelper {
         var bestContactPos = origin
 
         for (part in place.allParts) {
-            if (!part.isBasePart) continue
-            if (!part.canQuery && !isInclude) continue
-            val matchedFilter = filterList.any { f -> isSelfOrDescendant(part, f) }
-            if (isInclude && !matchedFilter) continue
-            if (!isInclude && matchedFilter) continue
+            if (!shouldQueryPart(place, part, filterList, isInclude, collisionGroup)) continue
 
             val localOrigin = part.cframe.pointToObjectSpace(origin)
             val localDir = part.cframe.vectorToObjectSpace(dirNorm)
@@ -394,7 +441,8 @@ object LuauTweenHelper {
         size: Vec3,
         direction: Vec3,
         filterList: List<RbxInstance> = emptyList(),
-        isInclude: Boolean = false
+        isInclude: Boolean = false,
+        collisionGroup: String = "Default"
     ): RaycastResult? {
         val maxDist = direction.length()
         if (maxDist <= 1e-4f) return null
@@ -405,11 +453,7 @@ object LuauTweenHelper {
         var bestNormal = -dirNorm
 
         for (part in place.allParts) {
-            if (!part.isBasePart) continue
-            if (!part.canQuery && !isInclude) continue
-            val matchedFilter = filterList.any { f -> isSelfOrDescendant(part, f) }
-            if (isInclude && !matchedFilter) continue
-            if (!isInclude && matchedFilter) continue
+            if (!shouldQueryPart(place, part, filterList, isInclude, collisionGroup)) continue
 
             val hit = sweepObbVsObb(cframe, size, direction, part.cframe, part.size) ?: continue
             if (hit.first in 0f..bestT) {

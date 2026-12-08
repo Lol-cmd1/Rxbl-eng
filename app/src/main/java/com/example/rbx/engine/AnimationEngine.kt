@@ -6,6 +6,9 @@ import com.example.rbx.model.EasingStyle
 import com.example.rbx.model.RbxInstance
 import com.example.rbx.model.RbxPlace
 import com.example.rbx.model.Vec3
+import com.example.rbx.parser.DecodedMesh
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.IdentityHashMap
 import kotlin.math.abs
 
@@ -353,30 +356,203 @@ class AnimationEngine {
         }
     }
 
+    fun buildBoneSkinMatrixPalette(
+        baseMesh: DecodedMesh,
+        part: RbxInstance,
+        maxBones: Int = 32
+    ): FloatArray? {
+        val skin = baseMesh.skinData ?: return null
+        if (skin.bones.isEmpty() || skin.bones.size > maxBones) return null
+        val boneInstances = part.getDescendants().filter { it.className == "Bone" }.associateBy { it.name }
+        if (boneInstances.isEmpty()) return null
+
+        val numBones = skin.bones.size
+        val worldBind = Array(numBones) { CFrame.IDENTITY }
+        val worldPose = Array(numBones) { CFrame.IDENTITY }
+        val palette = FloatArray(maxBones * 16)
+        // Fill defaults with identity matrices
+        for (i in 0 until maxBones) {
+            palette[i * 16 + 0] = 1f
+            palette[i * 16 + 5] = 1f
+            palette[i * 16 + 10] = 1f
+            palette[i * 16 + 15] = 1f
+        }
+
+        var anyDeformed = false
+        for (i in 0 until numBones) {
+            val mb = skin.bones[i]
+            val bindLocal = mb.bindPose
+            worldBind[i] = if (mb.parentIndex in 0 until i) worldBind[mb.parentIndex] * bindLocal else bindLocal
+            val boneInst = boneInstances[mb.name]
+            val localPose = if (boneInst != null) {
+                if (boneInst.motorTransform != CFrame.IDENTITY) {
+                    anyDeformed = true
+                    boneInst.cframe * boneInst.motorTransform
+                } else {
+                    if (boneInst.cframe != CFrame.IDENTITY && boneInst.cframe != mb.bindPose) anyDeformed = true
+                    boneInst.cframe
+                }
+            } else {
+                bindLocal
+            }
+            worldPose[i] = if (mb.parentIndex in 0 until i) worldPose[mb.parentIndex] * localPose else localPose
+            val skinCf = worldPose[i] * worldBind[i].inverse()
+            val mat = FloatArray(16)
+            skinCf.toGlMatrixColumnMajor(Vec3.ONE, mat)
+            System.arraycopy(mat, 0, palette, i * 16, 16)
+        }
+        return if (anyDeformed) palette else null
+    }
+
     private fun resolveAnimationClip(place: RbxPlace, source: RbxInstance?): AnimationClip {
         if (source != null) {
             if (source.className == "KeyframeSequence") {
                 return buildClipFromKeyframeSequence(source)
             }
-            // Child KeyframeSequence directly inside Animation
+            if (source.className == "CurveAnimation") {
+                return buildClipFromCurveAnimation(source)
+            }
             source.findFirstChildOfClass("KeyframeSequence")?.let {
                 return buildClipFromKeyframeSequence(it)
             }
-            // Matching KeyframeSequence anywhere in place by Name or AnimationId
+            source.findFirstChildOfClass("CurveAnimation")?.let {
+                return buildClipFromCurveAnimation(it)
+            }
             val animId = source.animationId.ifBlank { (source.properties["AnimationId"] as? String) ?: "" }
             val numericId = animId.substringAfterLast("id=", "").ifBlank { animId.substringAfterLast("/", "") }
             val matchedSeq = place.root.getDescendants().firstOrNull { node ->
-                node.className == "KeyframeSequence" && (
+                (node.className == "KeyframeSequence" || node.className == "CurveAnimation") && (
                     (source.name.isNotBlank() && node.name.equals(source.name, ignoreCase = true)) ||
                         (numericId.isNotBlank() && node.name.contains(numericId, ignoreCase = true))
                     )
             }
             if (matchedSeq != null) {
-                return buildClipFromKeyframeSequence(matchedSeq)
+                return if (matchedSeq.className == "CurveAnimation") {
+                    buildClipFromCurveAnimation(matchedSeq)
+                } else {
+                    buildClipFromKeyframeSequence(matchedSeq)
+                }
             }
             return buildProceduralClip(source.name, animId)
         }
         return buildProceduralClip("Animation", "")
+    }
+
+    data class FloatCurveKey(
+        val time: Float,
+        val value: Float,
+        val interpolation: Int = 1, // 0=Constant, 1=Linear, 2=Cubic
+        val leftTangent: Float = 0f,
+        val rightTangent: Float = 0f
+    )
+
+    fun evaluateFloatCurve(keys: List<FloatCurveKey>, t: Float): Float {
+        if (keys.isEmpty()) return 0f
+        if (keys.size == 1 || t <= keys.first().time) return keys.first().value
+        if (t >= keys.last().time) return keys.last().value
+        var idx = 0
+        while (idx + 1 < keys.size && keys[idx + 1].time < t) idx++
+        val k0 = keys[idx]
+        val k1 = keys[idx + 1]
+        val dt = (k1.time - k0.time).coerceAtLeast(1e-5f)
+        val u = ((t - k0.time) / dt).coerceIn(0f, 1f)
+        return when (k0.interpolation) {
+            0 -> k0.value
+            2 -> {
+                val u2 = u * u
+                val u3 = u2 * u
+                val h00 = 2f * u3 - 3f * u2 + 1f
+                val h10 = u3 - 2f * u2 + u
+                val h01 = -2f * u3 + 3f * u2
+                val h11 = u3 - u2
+                h00 * k0.value + h10 * (k0.rightTangent * dt) + h01 * k1.value + h11 * (k1.leftTangent * dt)
+            }
+            else -> k0.value + (k1.value - k0.value) * u
+        }
+    }
+
+    fun decodeFloatCurveBlob(raw: Any?): List<FloatCurveKey> {
+        val bytes = raw as? ByteArray ?: return emptyList()
+        if (bytes.size < 12) return emptyList()
+        return runCatching {
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            // Binary FloatCurve ValuesAndTimes: version/header (uint32) or direct key count (uint32)
+            val first = buf.int
+            val count = if (first in 1..4096 && bytes.size >= 4 + first * 12) {
+                first
+            } else {
+                if (buf.remaining() < 4) return emptyList()
+                buf.int.coerceIn(0, 4096)
+            }
+            val out = ArrayList<FloatCurveKey>(count)
+            repeat(count) {
+                if (buf.remaining() < 9) return@repeat
+                val interp = buf.get().toInt() and 0xFF
+                val time = buf.float
+                val value = buf.float
+                val lt = if (buf.remaining() >= 4) buf.float else 0f
+                val rt = if (buf.remaining() >= 4) buf.float else 0f
+                out.add(FloatCurveKey(time, value, interp, lt, rt))
+            }
+            out.sortedBy { it.time }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun buildClipFromCurveAnimation(curveAnim: RbxInstance): AnimationClip {
+        val boneCurves = LinkedHashMap<String, MutableMap<String, List<FloatCurveKey>>>()
+        val timePoints = sortedSetOf<Float>()
+
+        for (desc in curveAnim.getDescendants()) {
+            if (desc.className == "FloatCurve") {
+                val keys = decodeFloatCurveBlob(desc.properties["ValuesAndTimes"])
+                if (keys.isEmpty()) continue
+                keys.forEach { timePoints.add(it.time) }
+                // Walk up to bone/joint ancestor Folder/MarkerCurve under CurveAnimation
+                val parentFolder = desc.parent
+                val boneNode = parentFolder?.parent?.takeIf { it !== curveAnim && (parentFolder.name == "Position" || parentFolder.name == "Rotation") }
+                    ?: parentFolder?.takeIf { it !== curveAnim }
+                    ?: desc
+                val channel = when {
+                    parentFolder?.name == "Position" && desc.name in setOf("X", "Y", "Z") -> "pos.${desc.name}"
+                    parentFolder?.name == "Rotation" && desc.name in setOf("X", "Y", "Z") -> "rot.${desc.name}"
+                    desc.name in setOf("X", "Y", "Z") -> "rot.${desc.name}"
+                    else -> desc.name
+                }
+                boneCurves.getOrPut(boneNode.name) { HashMap() }[channel] = keys
+            }
+        }
+
+        if (timePoints.isEmpty()) {
+            return buildProceduralClip(curveAnim.name, "")
+        }
+
+        val maxTime = timePoints.last().coerceAtLeast(0.1f)
+        // Sample curve uniformly at 24fps (or exact key times) for clean blending & markers
+        val sampleTimes = (timePoints + listOf(0f, maxTime)).distinct().sorted()
+        val kfs = sampleTimes.map { t ->
+            val poses = LinkedHashMap<String, AnimationPoseSample>()
+            for ((boneName, channels) in boneCurves) {
+                val px = channels["pos.X"]?.let { evaluateFloatCurve(it, t) } ?: 0f
+                val py = channels["pos.Y"]?.let { evaluateFloatCurve(it, t) } ?: 0f
+                val pz = channels["pos.Z"]?.let { evaluateFloatCurve(it, t) } ?: 0f
+                val rx = channels["rot.X"]?.let { evaluateFloatCurve(it, t) } ?: 0f
+                val ry = channels["rot.Y"]?.let { evaluateFloatCurve(it, t) } ?: 0f
+                val rz = channels["rot.Z"]?.let { evaluateFloatCurve(it, t) } ?: 0f
+                val cf = CFrame.fromOrientationYXZ(rx, ry, rz).copy(position = Vec3(px, py, pz))
+                val sample = AnimationPoseSample(cf, 1f, EasingStyle.Linear, EasingDirection.Out)
+                poses[boneName] = sample
+                val norm = normalizeBoneName(boneName)
+                if (norm != boneName) poses.putIfAbsent(norm, sample)
+            }
+            AnimationKeyframeSample(t, "Curve_${(t * 100).toInt()}", poses)
+        }
+        return AnimationClip(
+            name = curveAnim.name,
+            looped = curveAnim.animLoop,
+            priority = curveAnim.animPriority,
+            length = maxTime,
+            keyframes = kfs
+        )
     }
 
     private fun buildClipFromKeyframeSequence(seq: RbxInstance): AnimationClip {

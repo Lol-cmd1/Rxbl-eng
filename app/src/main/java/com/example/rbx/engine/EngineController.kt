@@ -58,7 +58,8 @@ data class HighlightRenderInfo(
     val fillColor: Color3,
     val outlineColor: Color3,
     val fillAlpha: Float,
-    val outlineAlpha: Float
+    val outlineAlpha: Float,
+    val alwaysOnTop: Boolean = true
 )
 
 data class ContextActionUi(
@@ -118,6 +119,7 @@ data class RenderSnapshot(
     val highlightByPartId: Map<String, HighlightRenderInfo>,
     val avatarLimbs: List<AvatarLimbRender>,
     val showAvatar: Boolean,
+    val viewportFrames: List<RbxInstance>,
     val selectedPart: RbxInstance?,
     val selectedPartId: String?,
     val cameraPos: Vec3,
@@ -149,6 +151,7 @@ data class EngineHudState(
     val chatMessages: List<ChatMessage> = emptyList(),
     val unreadChatCount: Int = 0,
     val leaderboardPlayers: List<LeaderboardPlayer> = listOf(LeaderboardPlayer("Player1", "Builder")),
+    val networkSession: NetworkSessionState = NetworkSessionState(),
     val assetProgress: AssetFetchProgress = AssetFetchProgress(),
     val clockTime: Float = 14f,
     val shadowsEnabled: Boolean = true,
@@ -233,19 +236,16 @@ class EngineController(
 
     private var selectedInstance: RbxInstance? = null
     private var scriptsPaused: Boolean = false
+    val multiplayerManager = MultiplayerSessionManager()
+    private var localStats: Map<String, String> = emptyMap()
 
     private val luauRuntime: LuauRuntime = LuauRuntime(
         place = place,
         physics = physics,
         onConsoleLog = { level, source, msg -> appendConsole(level, source, msg) },
         onLeaderstatsChanged = { stats ->
-            _hudState.update { state ->
-                state.copy(
-                    leaderboardPlayers = listOf(
-                        LeaderboardPlayer("Player1", "Builder", stats)
-                    )
-                )
-            }
+            localStats = stats
+            refreshLeaderboardLocked()
         },
         audioEngine = audioEngine,
         onGuiChanged = { refreshPlayerGui() },
@@ -254,10 +254,32 @@ class EngineController(
             particleSystem.emitBurst(emitter, count, physics.equippedTool, physics.avatarPos)
         },
         dataStoreDir = assetManager.dataStoreDir,
-        onContextActionsChanged = { refreshContextActions() }
+        onContextActionsChanged = { refreshContextActions() },
+        assetManager = assetManager,
+        multiplayerManager = multiplayerManager,
+        onChatPosted = { sender, text, isSys -> appendChat(sender, text, isSys) }
     )
 
     init {
+        multiplayerManager.onRemotePlayerJoined = { rp ->
+            appendChat("System", "${rp.displayName} joined the session.", isSystem = true)
+            refreshLeaderboardLocked()
+        }
+        multiplayerManager.onRemotePlayerLeft = { name ->
+            appendChat("System", "$name left the session.", isSystem = true)
+            refreshLeaderboardLocked()
+        }
+        multiplayerManager.onChatReceived = { sender, text ->
+            appendChat(sender, text, isSystem = false)
+        }
+        multiplayerManager.onPartTransformReceived = { partId, cf, vel ->
+            synchronized(lock) {
+                place.allParts.firstOrNull { it.id == partId }?.let { p ->
+                    p.cframe = cf
+                    p.velocity = vel
+                }
+            }
+        }
         physics.onAvatarStep = { audioEngine.playFootstep() }
         physics.onAvatarJump = { audioEngine.playJump() }
         physics.onAvatarLand = { audioEngine.playLand() }
@@ -314,6 +336,49 @@ class EngineController(
         }
     }
 
+    private fun refreshLeaderboardLocked() {
+        val list = ArrayList<LeaderboardPlayer>()
+        list.add(LeaderboardPlayer("Player1", multiplayerManager.getRemotePlayersSnapshot().let { "Builder" }, localStats))
+        for (rp in multiplayerManager.getRemotePlayersSnapshot()) {
+            list.add(LeaderboardPlayer(rp.name, rp.displayName))
+        }
+        _hudState.update {
+            it.copy(
+                leaderboardPlayers = list,
+                networkSession = multiplayerManager.sessionState.value
+            )
+        }
+    }
+
+    fun configureNetworkingAndAuth(
+        displayName: String,
+        robloxCookie: String,
+        openCloudApiKey: String,
+        openCloudUniverseId: String,
+        relayUrl: String,
+        roomId: String = place.id.ifBlank { "lobby" }
+    ) {
+        val cleanName = displayName.trim().ifBlank { "Builder" }
+        multiplayerManager.configureLocalIdentity(1001L, "Player1", cleanName)
+        assetManager.configureAuth(robloxCookie, openCloudApiKey)
+        luauRuntime.dataStoreManager.openCloudApiKey = openCloudApiKey.trim()
+        luauRuntime.dataStoreManager.openCloudUniverseId = openCloudUniverseId.trim()
+        if (relayUrl.isNotBlank()) {
+            if (!multiplayerManager.sessionState.value.connected ||
+                multiplayerManager.sessionState.value.relayUrl != relayUrl.trim() ||
+                multiplayerManager.sessionState.value.roomId != roomId
+            ) {
+                multiplayerManager.connect(relayUrl.trim(), roomId)
+            }
+        } else {
+            multiplayerManager.disconnect()
+        }
+        _hudState.update { it.copy(networkSession = multiplayerManager.sessionState.value) }
+    }
+
+    fun getBoneSkinPalette(decoded: com.example.rbx.parser.DecodedMesh, part: RbxInstance): FloatArray? =
+        luauRuntime.animationEngine.buildBoneSkinMatrixPalette(decoded, part, maxBones = 32)
+
     fun setChatVisible(visible: Boolean) {
         isChatOpen = visible
         if (visible) {
@@ -324,6 +389,10 @@ class EngineController(
     fun sendChatMessage(rawText: String) {
         val text = rawText.trim()
         if (text.isEmpty()) return
+
+        if (!text.startsWith("/") && multiplayerManager.sessionState.value.connected) {
+            multiplayerManager.broadcastChat(text)
+        }
 
         if (text.startsWith("/")) {
             val parts = text.drop(1).split(" ")
@@ -536,6 +605,10 @@ class EngineController(
         luauRuntime.fireTextBoxFocusLost(guiId, enterPressed)
     }
 
+    fun fireDragDetectorEvent(detectorId: String, eventName: String, deltaPx: com.example.rbx.model.Vec2) {
+        luauRuntime.fireDragDetectorEvent(detectorId, eventName, deltaPx)
+    }
+
     fun selectInstance(inst: RbxInstance?) {
         synchronized(lock) {
             selectedInstance = inst
@@ -698,7 +771,29 @@ class EngineController(
 
             particleSystem.step(dt, luauRuntime.equippedTool)
             beamTrailSystem.step(dt)
-            audioEngine.syncSounds(place.sounds, lastCamPos)
+            val camDir = (lastCamTarget - lastCamPos).normalized()
+            val camRight = camDir.cross(Vec3.UP).let {
+                if (it.lengthSq() < 1e-4f) Vec3(1f, 0f, 0f) else it.normalized()
+            }
+            audioEngine.syncSounds(place.sounds, lastCamPos, camRight, dt, place.root)
+            if (multiplayerManager.sessionState.value.connected) {
+                val horizSpd = kotlin.math.hypot(physics.avatarVel.x.toDouble(), physics.avatarVel.z.toDouble()).toFloat()
+                val animState = when {
+                    physics.isSeated -> "Seated"
+                    physics.isSwimming -> "Swimming"
+                    !physics.isGrounded -> "Jump"
+                    horizSpd > 1f -> "Walk"
+                    else -> "Idle"
+                }
+                multiplayerManager.broadcastLocalAvatar(
+                    pos = physics.avatarPos,
+                    vel = physics.avatarVel,
+                    yawRad = physics.avatarYawRad,
+                    rigType = physics.rigType,
+                    animState = animState,
+                    walkCycle = physics.walkCycle
+                )
+            }
 
             val projected = projectBillboardsLocked()
             val surfaceGuis = projectSurfaceGuisLocked()
@@ -1018,7 +1113,8 @@ class EngineController(
                     fillColor = hl.highlightFillColor,
                     outlineColor = hl.highlightOutlineColor,
                     fillAlpha = (1f - hl.highlightFillTransparency).coerceIn(0f, 1f),
-                    outlineAlpha = (1f - hl.highlightOutlineTransparency).coerceIn(0f, 1f)
+                    outlineAlpha = (1f - hl.highlightOutlineTransparency).coerceIn(0f, 1f),
+                    alwaysOnTop = hl.highlightAlwaysOnTop
                 )
                 if (target.isBasePart) {
                     highlightMap[target.id] = info
@@ -1033,7 +1129,18 @@ class EngineController(
             lights.sortBy { (it.pos - camTarget).lengthSq() }
 
             val showAvatar = !isFirstPerson && physics.respawnCooldown <= 0f
-            val limbs = if (showAvatar) physics.buildAvatarLimbs() else emptyList()
+            val limbs = ArrayList<AvatarLimbRender>()
+            if (showAvatar) limbs.addAll(physics.buildAvatarLimbs())
+            for (rp in multiplayerManager.getRemotePlayersSnapshot()) {
+                limbs.addAll(multiplayerManager.buildRemoteAvatarLimbs(rp))
+            }
+
+            val viewportFrames = ArrayList<RbxInstance>()
+            for (gui in luauRuntime.playerGui.getDescendants()) {
+                if (gui.className == "ViewportFrame" && gui.guiVisible) {
+                    viewportFrames.add(gui)
+                }
+            }
 
             return RenderSnapshot(
                 opaqueParts = opaque,
@@ -1043,7 +1150,8 @@ class EngineController(
                 beamRibbons = beamTrailSystem.snapshotRibbons(camPos),
                 highlightByPartId = highlightMap,
                 avatarLimbs = limbs,
-                showAvatar = showAvatar,
+                showAvatar = limbs.isNotEmpty(),
+                viewportFrames = viewportFrames,
                 selectedPart = selectedInstance?.takeIf { it.isBasePart },
                 selectedPartId = selectedInstance?.id,
                 cameraPos = camPos,
@@ -1071,6 +1179,7 @@ class EngineController(
     }
 
     fun release() {
+        multiplayerManager.disconnect()
         luauRuntime.stop()
         audioEngine.release()
     }

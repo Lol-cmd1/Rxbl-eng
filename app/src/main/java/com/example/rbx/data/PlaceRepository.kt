@@ -41,7 +41,12 @@ data class EngineSettings(
     val studsEnabled: Boolean = true,
     val fovDeg: Float = 70f,
     val cameraSensitivity: Float = 1.0f,
-    val darkTheme: Boolean = true
+    val darkTheme: Boolean = true,
+    val playerDisplayName: String = "Builder",
+    val robloxCookie: String = "",
+    val openCloudApiKey: String = "",
+    val openCloudUniverseId: String = "",
+    val multiplayerRelayUrl: String = ""
 )
 
 class PlaceRepository(private val context: Context) {
@@ -52,6 +57,11 @@ class PlaceRepository(private val context: Context) {
     private val KEY_FOV = floatPreferencesKey("fov_deg")
     private val KEY_SENSITIVITY = floatPreferencesKey("camera_sensitivity")
     private val KEY_DARK_THEME = booleanPreferencesKey("dark_theme")
+    private val KEY_DISPLAY_NAME = stringPreferencesKey("player_display_name")
+    private val KEY_ROBLOX_COOKIE = stringPreferencesKey("roblox_cookie")
+    private val KEY_OPENCLOUD_KEY = stringPreferencesKey("opencloud_api_key")
+    private val KEY_OPENCLOUD_UNIVERSE = stringPreferencesKey("opencloud_universe_id")
+    private val KEY_RELAY_URL = stringPreferencesKey("multiplayer_relay_url")
 
     private val placesDir: File
         get() = File(context.filesDir, "places").apply { if (!exists()) mkdirs() }
@@ -62,7 +72,12 @@ class PlaceRepository(private val context: Context) {
             studsEnabled = prefs[KEY_STUDS] ?: true,
             fovDeg = prefs[KEY_FOV] ?: 70f,
             cameraSensitivity = prefs[KEY_SENSITIVITY] ?: 1.0f,
-            darkTheme = prefs[KEY_DARK_THEME] ?: true
+            darkTheme = prefs[KEY_DARK_THEME] ?: true,
+            playerDisplayName = prefs[KEY_DISPLAY_NAME] ?: "Builder",
+            robloxCookie = prefs[KEY_ROBLOX_COOKIE] ?: "",
+            openCloudApiKey = prefs[KEY_OPENCLOUD_KEY] ?: "",
+            openCloudUniverseId = prefs[KEY_OPENCLOUD_UNIVERSE] ?: "",
+            multiplayerRelayUrl = prefs[KEY_RELAY_URL] ?: ""
         )
     }
 
@@ -73,7 +88,12 @@ class PlaceRepository(private val context: Context) {
                 studsEnabled = prefs[KEY_STUDS] ?: true,
                 fovDeg = prefs[KEY_FOV] ?: 70f,
                 cameraSensitivity = prefs[KEY_SENSITIVITY] ?: 1.0f,
-                darkTheme = prefs[KEY_DARK_THEME] ?: true
+                darkTheme = prefs[KEY_DARK_THEME] ?: true,
+                playerDisplayName = prefs[KEY_DISPLAY_NAME] ?: "Builder",
+                robloxCookie = prefs[KEY_ROBLOX_COOKIE] ?: "",
+                openCloudApiKey = prefs[KEY_OPENCLOUD_KEY] ?: "",
+                openCloudUniverseId = prefs[KEY_OPENCLOUD_UNIVERSE] ?: "",
+                multiplayerRelayUrl = prefs[KEY_RELAY_URL] ?: ""
             )
             val updated = transform(current)
             prefs[KEY_SHADOWS] = updated.shadowsEnabled
@@ -81,6 +101,11 @@ class PlaceRepository(private val context: Context) {
             prefs[KEY_FOV] = updated.fovDeg
             prefs[KEY_SENSITIVITY] = updated.cameraSensitivity
             prefs[KEY_DARK_THEME] = updated.darkTheme
+            prefs[KEY_DISPLAY_NAME] = updated.playerDisplayName
+            prefs[KEY_ROBLOX_COOKIE] = updated.robloxCookie
+            prefs[KEY_OPENCLOUD_KEY] = updated.openCloudApiKey
+            prefs[KEY_OPENCLOUD_UNIVERSE] = updated.openCloudUniverseId
+            prefs[KEY_RELAY_URL] = updated.multiplayerRelayUrl
         }
     }
 

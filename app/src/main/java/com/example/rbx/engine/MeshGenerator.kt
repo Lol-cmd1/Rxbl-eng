@@ -49,20 +49,32 @@ class MeshLibrary {
     data class CustomGpuMesh(
         val gpuMesh: GpuMesh,
         val boundsCenter: Vec3,
-        val boundsSize: Vec3
+        val boundsSize: Vec3,
+        val hasSkinAttribs: Boolean = false
+    )
+
+    data class TerrainChunkGpu(
+        val gpuMesh: GpuMesh,
+        var revision: Int
     )
 
     private val meshes = HashMap<PartShape, GpuMesh>()
     private val customMeshes = HashMap<String, CustomGpuMesh>()
     private val customMeshesByDecoded = IdentityHashMap<DecodedMesh, CustomGpuMesh>()
+    private val skinnedMeshes = HashMap<String, CustomGpuMesh>()
+    private val terrainChunkMeshes = HashMap<String, TerrainChunkGpu>()
     lateinit var skyMesh: GpuMesh
         private set
     lateinit var wireBoxMesh: GpuMesh
         private set
     lateinit var particleQuadMesh: GpuMesh
         private set
+    lateinit var fullscreenQuadMesh: GpuMesh
+        private set
     private var dynamicRibbonVao = 0
     private var dynamicRibbonVbo = 0
+    private var instanceVbo = 0
+    private var instanceCapacityFloats = 0
 
     fun initAll() {
         meshes[PartShape.Block] = uploadMesh(buildBlockData())
@@ -73,7 +85,11 @@ class MeshLibrary {
         skyMesh = uploadMesh(buildSphereData(24, 16, inward = true))
         wireBoxMesh = uploadLineMesh(buildWireBoxVertices())
         particleQuadMesh = uploadMesh(buildParticleQuadData())
+        fullscreenQuadMesh = uploadMesh(buildParticleQuadData())
         initDynamicRibbon()
+        val instVbos = IntArray(1)
+        GLES30.glGenBuffers(1, instVbos, 0)
+        instanceVbo = instVbos[0]
     }
 
     private fun initDynamicRibbon() {
@@ -115,6 +131,139 @@ class MeshLibrary {
             customMeshes[key] = shared
             return shared
         }
+        val entry = uploadCustomGpuMesh(decoded, dynamic = false)
+        customMeshes[key] = entry
+        customMeshesByDecoded[decoded] = entry
+        return entry
+    }
+
+    fun getOrUpdateSkinnedMesh(partKey: String, deformed: DecodedMesh): CustomGpuMesh {
+        val existing = skinnedMeshes[partKey]
+        if (existing == null || existing.gpuMesh.indexCount != deformed.indices.size) {
+            existing?.gpuMesh?.release()
+            val created = uploadCustomGpuMesh(deformed, dynamic = true)
+            skinnedMeshes[partKey] = created
+            return created
+        }
+        val vBuf: FloatBuffer = ByteBuffer.allocateDirect(deformed.vertices.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(deformed.vertices)
+                position(0)
+            }
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, existing.gpuMesh.vbo)
+        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, deformed.vertices.size * 4, vBuf)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        return existing
+    }
+
+    fun getOrUpdateTerrainChunk(chunkKey: String, revision: Int, vertices: FloatArray, indices: IntArray): GpuMesh? {
+        val existing = terrainChunkMeshes[chunkKey]
+        if (existing != null && existing.revision == revision) {
+            return existing.gpuMesh
+        }
+        existing?.gpuMesh?.release()
+        terrainChunkMeshes.remove(chunkKey)
+        if (vertices.isEmpty() || indices.isEmpty()) return null
+
+        val vaos = IntArray(1)
+        val vbos = IntArray(1)
+        val ibos = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaos, 0)
+        GLES30.glGenBuffers(1, vbos, 0)
+        GLES30.glGenBuffers(1, ibos, 0)
+
+        GLES30.glBindVertexArray(vaos[0])
+        val vBuf = ByteBuffer.allocateDirect(vertices.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(vertices)
+                position(0)
+            }
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbos[0])
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertices.size * 4, vBuf, GLES30.GL_STATIC_DRAW)
+
+        val iBuf = ByteBuffer.allocateDirect(indices.size * 4)
+            .order(ByteOrder.nativeOrder()).asIntBuffer().apply {
+                put(indices)
+                position(0)
+            }
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, ibos[0])
+        GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, indices.size * 4, iBuf, GLES30.GL_STATIC_DRAW)
+
+        // 11 floats stride: pos(3), normal(3), uv(2), colorRGB(3)
+        val stride = 11 * 4
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, stride, 3 * 4)
+        GLES30.glEnableVertexAttribArray(2)
+        GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, stride, 6 * 4)
+        GLES30.glDisableVertexAttribArray(3)
+        GLES30.glVertexAttrib1f(3, 0f)
+        GLES30.glEnableVertexAttribArray(10)
+        GLES30.glVertexAttribPointer(10, 3, GLES30.GL_FLOAT, false, stride, 8 * 4)
+        GLES30.glBindVertexArray(0)
+
+        val gpu = GpuMesh(vaos[0], vbos[0], ibos[0], indices.size, GLES30.GL_TRIANGLES, GLES30.GL_UNSIGNED_INT)
+        terrainChunkMeshes[chunkKey] = TerrainChunkGpu(gpu, revision)
+        return gpu
+    }
+
+    fun pruneTerrainChunks(activeKeys: Set<String>) {
+        val iter = terrainChunkMeshes.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            if (e.key !in activeKeys) {
+                e.value.gpuMesh.release()
+                iter.remove()
+            }
+        }
+    }
+
+    /**
+     * Draws `instanceCount` copies of `mesh` in a single `glDrawElementsInstanced` call.
+     * Each instance consumes 24 floats: mat4(16) + colorAlpha(4) + matParams(4).
+     */
+    fun drawInstanced(mesh: GpuMesh, instanceData: FloatArray, instanceCount: Int) {
+        if (instanceCount <= 0 || instanceVbo == 0 || mesh.ibo == 0) return
+        val neededFloats = instanceCount * 24
+        val buf = ByteBuffer.allocateDirect(neededFloats * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(instanceData, 0, neededFloats)
+                position(0)
+            }
+        GLES30.glBindVertexArray(mesh.vao)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, instanceVbo)
+        if (neededFloats > instanceCapacityFloats) {
+            instanceCapacityFloats = (neededFloats * 3) / 2
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, instanceCapacityFloats * 4, null, GLES30.GL_DYNAMIC_DRAW)
+        }
+        GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, neededFloats * 4, buf)
+
+        val stride = 24 * 4
+        for (col in 0 until 4) {
+            val loc = 4 + col
+            GLES30.glEnableVertexAttribArray(loc)
+            GLES30.glVertexAttribPointer(loc, 4, GLES30.GL_FLOAT, false, stride, col * 16)
+            GLES30.glVertexAttribDivisor(loc, 1)
+        }
+        GLES30.glEnableVertexAttribArray(8)
+        GLES30.glVertexAttribPointer(8, 4, GLES30.GL_FLOAT, false, stride, 16 * 4)
+        GLES30.glVertexAttribDivisor(8, 1)
+        GLES30.glEnableVertexAttribArray(9)
+        GLES30.glVertexAttribPointer(9, 4, GLES30.GL_FLOAT, false, stride, 20 * 4)
+        GLES30.glVertexAttribDivisor(9, 1)
+
+        GLES30.glDrawElementsInstanced(mesh.drawMode, mesh.indexCount, mesh.indexType, 0, instanceCount)
+
+        for (loc in 4..9) {
+            GLES30.glVertexAttribDivisor(loc, 0)
+            GLES30.glDisableVertexAttribArray(loc)
+        }
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun uploadCustomGpuMesh(decoded: DecodedMesh, dynamic: Boolean): CustomGpuMesh {
         val vaos = IntArray(1)
         val vbos = IntArray(1)
         val ibos = IntArray(1)
@@ -129,7 +278,12 @@ class MeshLibrary {
                 position(0)
             }
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbos[0])
-        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, decoded.vertices.size * 4, vBuf, GLES30.GL_STATIC_DRAW)
+        GLES30.glBufferData(
+            GLES30.GL_ARRAY_BUFFER,
+            decoded.vertices.size * 4,
+            vBuf,
+            if (dynamic) GLES30.GL_DYNAMIC_DRAW else GLES30.GL_STATIC_DRAW
+        )
 
         val iBuf: IntBuffer = ByteBuffer.allocateDirect(decoded.indices.size * 4)
             .order(ByteOrder.nativeOrder()).asIntBuffer().apply {
@@ -148,13 +302,43 @@ class MeshLibrary {
         GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, stride, 6 * 4)
         GLES30.glEnableVertexAttribArray(3)
         GLES30.glVertexAttribPointer(3, 1, GLES30.GL_FLOAT, false, stride, 8 * 4)
+
+        val skin = decoded.skinData
+        val numVerts = decoded.vertices.size / 9
+        var hasSkin = false
+        if (skin != null && skin.boneIndices.size == numVerts * 4 && skin.boneWeights.size == numVerts * 4) {
+            hasSkin = true
+            val skinVbo = IntArray(1)
+            GLES30.glGenBuffers(1, skinVbo, 0)
+            val skinFloats = FloatArray(numVerts * 8)
+            for (i in 0 until numVerts) {
+                val bOff = i * 4
+                val dOff = i * 8
+                skinFloats[dOff] = skin.boneIndices[bOff].toFloat()
+                skinFloats[dOff + 1] = skin.boneIndices[bOff + 1].toFloat()
+                skinFloats[dOff + 2] = skin.boneIndices[bOff + 2].toFloat()
+                skinFloats[dOff + 3] = skin.boneIndices[bOff + 3].toFloat()
+                skinFloats[dOff + 4] = skin.boneWeights[bOff]
+                skinFloats[dOff + 5] = skin.boneWeights[bOff + 1]
+                skinFloats[dOff + 6] = skin.boneWeights[bOff + 2]
+                skinFloats[dOff + 7] = skin.boneWeights[bOff + 3]
+            }
+            val sBuf = ByteBuffer.allocateDirect(skinFloats.size * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                    put(skinFloats)
+                    position(0)
+                }
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, skinVbo[0])
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, skinFloats.size * 4, sBuf, GLES30.GL_STATIC_DRAW)
+            GLES30.glEnableVertexAttribArray(11)
+            GLES30.glVertexAttribPointer(11, 4, GLES30.GL_FLOAT, false, 8 * 4, 0)
+            GLES30.glEnableVertexAttribArray(12)
+            GLES30.glVertexAttribPointer(12, 4, GLES30.GL_FLOAT, false, 8 * 4, 4 * 4)
+        }
         GLES30.glBindVertexArray(0)
 
         val gpu = GpuMesh(vaos[0], vbos[0], ibos[0], decoded.indices.size, GLES30.GL_TRIANGLES, GLES30.GL_UNSIGNED_INT)
-        val entry = CustomGpuMesh(gpu, decoded.boundsCenter, decoded.boundsSize)
-        customMeshes[key] = entry
-        customMeshesByDecoded[decoded] = entry
-        return entry
+        return CustomGpuMesh(gpu, decoded.boundsCenter, decoded.boundsSize, hasSkin)
     }
 
     fun releaseAll() {
@@ -168,11 +352,17 @@ class MeshLibrary {
         }
         customMeshes.clear()
         customMeshesByDecoded.clear()
+        skinnedMeshes.values.forEach { it.gpuMesh.release() }
+        skinnedMeshes.clear()
+        terrainChunkMeshes.values.forEach { it.gpuMesh.release() }
+        terrainChunkMeshes.clear()
         if (::skyMesh.isInitialized) skyMesh.release()
         if (::wireBoxMesh.isInitialized) wireBoxMesh.release()
         if (::particleQuadMesh.isInitialized) particleQuadMesh.release()
+        if (::fullscreenQuadMesh.isInitialized) fullscreenQuadMesh.release()
         if (dynamicRibbonVao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(dynamicRibbonVao), 0)
         if (dynamicRibbonVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(dynamicRibbonVbo), 0)
+        if (instanceVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(instanceVbo), 0)
     }
 
     private fun buildParticleQuadData(): MeshData {

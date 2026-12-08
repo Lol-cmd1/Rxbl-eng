@@ -84,13 +84,17 @@ object RbxPlaceLoader {
                     .filter { it.isNotBlank() }.forEach { assetUrls.add(it) }
             }
             when (node.className) {
-                "Sound" -> sounds.add(node)
+                "Sound", "AudioPlayer", "AudioDeviceInput" -> sounds.add(node)
                 "ProximityPrompt" -> proximityPrompts.add(node)
                 "ParticleEmitter" -> particleEmitters.add(node)
                 "Beam", "Trail" -> beamsAndTrails.add(node)
                 "Highlight" -> highlights.add(node)
                 "WeldConstraint", "Weld", "Motor6D", "HingeConstraint", "RopeConstraint", "SpringConstraint",
-                "AlignPosition", "AlignOrientation", "LinearVelocity", "BodyVelocity", "BodyForce" -> constraints.add(node)
+                "BallSocketConstraint", "PrismaticConstraint", "CylindricalConstraint",
+                "PlaneConstraint", "RigidConstraint", "RodConstraint", "TorsionSpringConstraint",
+                "UniversalConstraint", "LineForce", "NoCollisionConstraint",
+                "AlignPosition", "AlignOrientation", "LinearVelocity", "AngularVelocity",
+                "BodyVelocity", "BodyForce", "VectorForce", "Torque" -> constraints.add(node)
                 "Script", "LocalScript" -> {
                     val hasCode = node.scriptSource.isNotBlank() || node.scriptBytecode != null
                     if (!node.scriptDisabled && hasCode) {
@@ -121,7 +125,7 @@ object RbxPlaceLoader {
         val gravity = (workspace.properties["Gravity"] as? Number)?.toFloat() ?: 196.2f
         val fallenHeight = (workspace.properties["FallenPartsDestroyHeight"] as? Number)?.toFloat() ?: -500f
 
-        return RbxPlace(
+        val place = RbxPlace(
             id = id,
             title = title,
             format = format,
@@ -148,6 +152,18 @@ object RbxPlaceLoader {
             fallenPartsDestroyHeight = fallenHeight,
             warnings = warnings
         )
+
+        val terrainNode = workspace.findFirstChildOfClass("Terrain") ?: workspace.findFirstChild("Terrain")
+        if (terrainNode != null) {
+            (terrainNode.properties["MaterialColors"] as? ByteArray)?.let {
+                place.terrainVoxelEngine.parseMaterialColors(it)
+            }
+            (terrainNode.properties["SmoothGrid"] as? ByteArray)?.let {
+                place.terrainVoxelEngine.loadSmoothGrid(it)
+            }
+        }
+
+        return place
     }
 
     private fun detectAvatarRigType(
@@ -214,6 +230,7 @@ object RbxPlaceLoader {
             fogStart = (props["FogStart"] as? Number)?.toFloat() ?: 220f,
             fogEnd = (props["FogEnd"] as? Number)?.toFloat() ?: 1400f,
             exposureCompensation = (props["ExposureCompensation"] as? Number)?.toFloat() ?: 0f,
+            environmentSpecularScale = (props["EnvironmentSpecularScale"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 1f,
             globalShadows = (props["GlobalShadows"] as? Boolean) ?: true
         )
         for (child in inst.children) {
@@ -229,6 +246,13 @@ object RbxPlaceLoader {
                 }
                 "BlurEffect" -> if (child.lightEnabled) {
                     settings.blurSize = child.blurSize
+                }
+                "DepthOfFieldEffect" -> if (child.lightEnabled) {
+                    settings.dofEnabled = true
+                    settings.dofFocusDistance = child.dofFocusDistance
+                    settings.dofInFocusRadius = child.dofInFocusRadius
+                    settings.dofFarIntensity = child.dofFarIntensity
+                    settings.dofNearIntensity = child.dofNearIntensity
                 }
                 "SunRaysEffect" -> if (child.lightEnabled) {
                     settings.sunRaysIntensity = child.sunRaysIntensity

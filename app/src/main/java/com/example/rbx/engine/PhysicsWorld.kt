@@ -57,7 +57,7 @@ class PhysicsWorld(private val place: RbxPlace) {
     var respawnCooldown: Float = 0f
         private set
 
-    private var walkCycle: Float = 0f
+    var walkCycle: Float = 0f
     private var lastFootstepIndex: Int = 0
     private var standingPart: RbxInstance? = null
     private var lastStandingPartCFrame: CFrame? = null
@@ -71,13 +71,22 @@ class PhysicsWorld(private val place: RbxPlace) {
     val isSeated: Boolean get() = seatedPart != null
     var isSwimming: Boolean = false
         private set
+    var isClimbing: Boolean = false
+        private set
     var platformStand: Boolean = false
     var avatarPoseOverrides: Map<String, CFrame> = emptyMap()
+    var avatarCollisionGroup: String = "Default"
     private var ragdollPitch: Float = 0f
     private var ragdollRoll: Float = 0f
+    private var fallingDownTimer: Float = 0f
+    private var gettingUpTimer: Float = 0f
+    private var forcedState: String? = null
     private var seatExitCooldown: Float = 0f
     private var swimCycle: Float = 0f
     private var moveToTarget: Vec3? = null
+    private val noCollisionPairs = HashSet<String>()
+    private val solverManifolds = ArrayList<PhysicsContactManifold>(128)
+    private val ikPoseScratch = HashMap<String, CFrame>()
 
     fun moveTo(target: Vec3) {
         moveToTarget = target
@@ -102,12 +111,50 @@ class PhysicsWorld(private val place: RbxPlace) {
         standingPart = null
         lastStandingPartCFrame = null
         seatExitCooldown = 0f
+        isClimbing = false
+        fallingDownTimer = 0f
+        gettingUpTimer = 0f
+        forcedState = null
+    }
+
+    fun changeHumanoidState(stateName: String) {
+        when (stateName.lowercase()) {
+            "ragdoll", "fallingdown" -> {
+                fallingDownTimer = 1.8f
+                gettingUpTimer = 0f
+                forcedState = if (stateName.equals("Ragdoll", ignoreCase = true)) "Ragdoll" else "FallingDown"
+            }
+            "gettingup" -> {
+                fallingDownTimer = 0f
+                gettingUpTimer = 0.45f
+                forcedState = "GettingUp"
+            }
+            "platformstanding" -> {
+                platformStand = true
+                forcedState = null
+            }
+            "running", "landed", "idle" -> {
+                platformStand = false
+                fallingDownTimer = 0f
+                gettingUpTimer = 0f
+                forcedState = null
+            }
+            "jumping" -> if (isGrounded || isClimbing || isSwimming) {
+                isClimbing = false
+                avatarVel = Vec3(avatarVel.x, jumpPower, avatarVel.z)
+                isGrounded = false
+                onAvatarJump?.invoke()
+            }
+        }
     }
 
     fun getHumanoidState(): String = when {
         health <= 0f || respawnCooldown > 0f -> "Dead"
         platformStand -> "PlatformStanding"
+        fallingDownTimer > 0f -> forcedState ?: "FallingDown"
+        gettingUpTimer > 0f -> "GettingUp"
         isSeated -> "Seated"
+        isClimbing -> "Climbing"
         isSwimming -> "Swimming"
         !isGrounded && avatarVel.y > 2f -> "Jumping"
         !isGrounded -> "Freefall"
@@ -179,9 +226,13 @@ class PhysicsWorld(private val place: RbxPlace) {
         lastStandingPartCFrame = null
         seatedPart = null
         isSwimming = false
+        isClimbing = false
         platformStand = false
         ragdollPitch = 0f
         ragdollRoll = 0f
+        fallingDownTimer = 0f
+        gettingUpTimer = 0f
+        forcedState = null
         seatExitCooldown = 0f
 
         val spawn = place.spawnLocations.firstOrNull()
@@ -232,8 +283,11 @@ class PhysicsWorld(private val place: RbxPlace) {
         }
     }
 
+    private fun isTerrainVoxelProxy(part: RbxInstance): Boolean =
+        part.name == "TerrainVoxel" && part.parent?.className == "Terrain" && place.terrainVoxelEngine.hasVoxels
+
     private fun isWaterVolume(part: RbxInstance): Boolean =
-        part.material == com.example.rbx.model.RbxMaterial.Water && !part.canCollide
+        part.material == com.example.rbx.model.RbxMaterial.Water && !part.canCollide && !isTerrainVoxelProxy(part)
 
     private fun hashCell(cx: Int, cy: Int, cz: Int): Int =
         ((cx * 73856093) xor (cy * 19349663) xor (cz * 83492791)) and gridMask
@@ -252,6 +306,7 @@ class PhysicsWorld(private val place: RbxPlace) {
 
         for (idx in parts.indices) {
             val part = parts[idx]
+            if (isTerrainVoxelProxy(part)) continue
             if (isWaterVolume(part)) {
                 waterIndices.add(idx)
             }
@@ -353,17 +408,15 @@ class PhysicsWorld(private val place: RbxPlace) {
 
         rebuildSpatialIndex(partsSnapshot)
 
-        // 1. Step unanchored dynamic parts + constraints + 3-pass rigid-body contact solver
+        // Rebuild NoCollisionConstraint pair filter and step dynamic bodies + constraints + 8-iteration PGS solver
+        refreshNoCollisionPairs()
         for (dynIdx in dynamicIndices) {
             val part = partsSnapshot[dynIdx]
             stepDynamicIntegrate(part, dt, grav, partsSnapshot)
         }
         stepConstraints(dt)
         if (dynamicIndices.isNotEmpty()) {
-            repeat(3) { pass ->
-                if (pass > 0) rebuildSpatialIndex(partsSnapshot)
-                resolveDynamicCollisions(partsSnapshot)
-            }
+            solveDynamicCollisionsPgs(partsSnapshot)
         }
         for (dynIdx in dynamicIndices) {
             val part = partsSnapshot[dynIdx]
@@ -453,9 +506,12 @@ class PhysicsWorld(private val place: RbxPlace) {
             }
         }
 
-        // Check if avatar is inside a Water volume
+        // Check if avatar is inside a Water volume or smooth voxel Water
         val waterPart = findOverlappingWater(avatarPos, partsSnapshot)
-        isSwimming = waterPart != null
+        val inTerrainWater = place.terrainVoxelEngine.hasVoxels &&
+            (place.terrainVoxelEngine.sampleMaterialAt(avatarPos) == com.example.rbx.model.RbxMaterial.Water ||
+                place.terrainVoxelEngine.sampleMaterialAt(avatarPos - Vec3(0f, 1.2f, 0f)) == com.example.rbx.model.RbxMaterial.Water)
+        isSwimming = waterPart != null || inTerrainWater
 
         // Camera-relative horizontal movement vector (disabled during PlatformStand / ragdoll)
         val forward = Vec3(-sin(cameraYawRad), 0f, -cos(cameraYawRad))
@@ -477,8 +533,34 @@ class PhysicsWorld(private val place: RbxPlace) {
         val desiredLen = desiredDir.length()
         val moveVec = if (desiredLen > 0.05f) desiredDir / max(1f, desiredLen) else Vec3.ZERO
 
+        if (fallingDownTimer > 0f) {
+            fallingDownTimer = (fallingDownTimer - dt).coerceAtLeast(0f)
+            if (fallingDownTimer <= 0f) gettingUpTimer = 0.45f
+        } else if (gettingUpTimer > 0f) {
+            gettingUpTimer = (gettingUpTimer - dt).coerceAtLeast(0f)
+            if (gettingUpTimer <= 0f) forcedState = null
+        }
+        val inRagdoll = platformStand || fallingDownTimer > 0f
+
+        // Detect climbable TrussPart or ladder-tagged surfaces near avatar torso
+        val nearbyClimb = queryAabbIndices(avatarPos, Vec3(2.2f, 3.0f, 2.2f))
+        var climbPart: RbxInstance? = null
+        for (nIdx in nearbyClimb.indices) {
+            val p = partsSnapshot[nearbyClimb[nIdx]]
+            if (p.className == "TrussPart" || "Ladder" in p.partTags || "Climbable" in p.partTags) {
+                val lp = p.cframe.pointToObjectSpace(avatarPos)
+                val h = p.size * 0.5f
+                if (abs(lp.x) <= h.x + 1.55f && abs(lp.z) <= h.z + 1.55f && lp.y >= -h.y - 2.5f && lp.y <= h.y + 1.2f) {
+                    climbPart = p
+                    break
+                }
+            }
+        }
+        isClimbing = !inRagdoll && !isSwimming && !isSeated && climbPart != null &&
+            (!isGrounded || abs(moveY) > 0.1f)
+
         val wasGrounded = isGrounded
-        if (platformStand) {
+        if (inRagdoll) {
             walkCycle = 0f
             val tumbleTarget = if (isGrounded) 1.42f else 0.95f
             ragdollPitch += (tumbleTarget - ragdollPitch) * (dt * 6f).coerceIn(0f, 1f)
@@ -489,7 +571,7 @@ class PhysicsWorld(private val place: RbxPlace) {
             if (desiredLen > 0.08f) {
                 val targetYaw = atan2(-moveVec.x, -moveVec.z)
                 avatarYawRad = lerpAngle(avatarYawRad, targetYaw, (dt * 12f).coerceIn(0f, 1f))
-                if (isSwimming) {
+                if (isSwimming || isClimbing) {
                     swimCycle += dt * 7.5f * desiredLen.coerceIn(0.5f, 1.3f)
                 } else {
                     walkCycle += dt * 11f * desiredLen.coerceIn(0.4f, 1.2f)
@@ -506,46 +588,99 @@ class PhysicsWorld(private val place: RbxPlace) {
             }
         }
 
-        val effSpeed = if (isSwimming) walkSpeed * 0.78f else walkSpeed
-        var vy = if (isSwimming && waterPart != null) {
-            val waterTop = waterPart.cframe.position.y + waterPart.size.y * 0.5f
-            val submergence = (waterTop - avatarPos.y).coerceIn(-1f, 6f)
-            val buoyancyAccel = (submergence * 52f - avatarVel.y * 5.2f)
-            var nextVy = avatarVel.y + buoyancyAccel * dt
-            if (jumpRequested && !platformStand) {
-                nextVy = (jumpPower * 0.62f).coerceAtLeast(24f)
+        val effSpeed = when {
+            isClimbing -> walkSpeed * 0.72f
+            isSwimming -> walkSpeed * 0.78f
+            gettingUpTimer > 0f -> walkSpeed * 0.35f
+            else -> walkSpeed
+        }
+        var vy = when {
+            isClimbing -> {
+                if (jumpRequested) {
+                    isClimbing = false
+                    onAvatarJump?.invoke()
+                    jumpPower * 0.9f
+                } else {
+                    (moveY * walkSpeed * 0.75f).coerceIn(-walkSpeed * 0.6f, walkSpeed * 0.8f)
+                }
             }
-            nextVy.coerceIn(-28f, 36f)
-        } else {
-            var nextVy = avatarVel.y - grav * dt
-            if (jumpRequested && isGrounded && !platformStand) {
-                nextVy = jumpPower
-                isGrounded = false
-                standingPart = null
-                onAvatarJump?.invoke()
+            isSwimming -> {
+                val waterTop = waterPart?.let { it.cframe.position.y + it.size.y * 0.5f }
+                    ?: run {
+                        var top = avatarPos.y + 0.5f
+                        for (step in 0..4) {
+                            val probeY = avatarPos.y + step * 2f
+                            if (place.terrainVoxelEngine.sampleMaterialAt(Vec3(avatarPos.x, probeY, avatarPos.z)) == com.example.rbx.model.RbxMaterial.Water) {
+                                top = probeY + 2f
+                            }
+                        }
+                        top
+                    }
+                val submergence = (waterTop - avatarPos.y).coerceIn(-1f, 6f)
+                val buoyancyAccel = (submergence * 52f - avatarVel.y * 5.2f)
+                var nextVy = avatarVel.y + buoyancyAccel * dt
+                if (jumpRequested && !inRagdoll) {
+                    nextVy = (jumpPower * 0.62f).coerceAtLeast(24f)
+                }
+                nextVy.coerceIn(-28f, 36f)
             }
-            nextVy
+            else -> {
+                var nextVy = avatarVel.y - grav * dt
+                if (jumpRequested && isGrounded && !inRagdoll) {
+                    nextVy = jumpPower
+                    isGrounded = false
+                    standingPart = null
+                    onAvatarJump?.invoke()
+                }
+                nextVy
+            }
         }
 
-        avatarVel = if (platformStand) {
+        avatarVel = if (inRagdoll) {
             val horizDamp = if (isGrounded) 0.86f else 0.985f
             Vec3(avatarVel.x * horizDamp, vy, avatarVel.z * horizDamp)
+        } else if (isClimbing) {
+            Vec3(moveVec.x * effSpeed * 0.45f, vy, moveVec.z * effSpeed * 0.45f)
         } else {
             Vec3(moveVec.x * effSpeed, vy, moveVec.z * effSpeed)
         }
         avatarPos += avatarVel * dt
 
-        // Resolve collisions against spatially local collidable parts
+        // Resolve collisions against smooth voxel terrain & spatially local collidable parts
         val preGround = wasGrounded
         isGrounded = false
         var bestGroundPart: RbxInstance? = null
         val radius = 1.15f
         val halfHeight = 3.0f
+
+        val terrainInst = place.workspace.findFirstChildOfClass("Terrain")
+        val terrainCollidable = place.terrainVoxelEngine.hasVoxels &&
+            (terrainInst == null || (terrainInst.canCollide && place.areCollisionGroupsCollidable(avatarCollisionGroup, terrainInst.collisionGroup)))
+        if (terrainCollidable) {
+            val feetWorld = avatarPos + Vec3(0f, -halfHeight + radius, 0f)
+            place.terrainVoxelEngine.collideSphere(feetWorld, radius)?.let { push ->
+                avatarPos += push
+                if (push.y > 0.001f && avatarVel.y <= 0.5f) {
+                    avatarVel = Vec3(avatarVel.x, 0f, avatarVel.z)
+                    isGrounded = true
+                }
+            }
+            for (yOff in floatArrayOf(0f, 1.1f)) {
+                place.terrainVoxelEngine.collideSphere(avatarPos + Vec3(0f, yOff, 0f), radius * 0.95f)?.let { push ->
+                    avatarPos += push
+                    if (push.y < -0.01f && avatarVel.y > 0f) {
+                        avatarVel = Vec3(avatarVel.x, 0f, avatarVel.z)
+                    }
+                }
+            }
+        }
+
         val nearbyIndices = queryAabbIndices(avatarPos, Vec3(3.5f, 4.5f, 3.5f))
 
         for (nIdx in nearbyIndices.indices) {
             val part = partsSnapshot[nearbyIndices[nIdx]]
             if (!part.canCollide || part.transparency >= 0.99f) continue
+            if (!place.areCollisionGroupsCollidable(avatarCollisionGroup, part.collisionGroup)) continue
 
             val maxExtent = part.cachedBoundingRadius + 4.5f
             if ((avatarPos - part.cframe.position).lengthSq() > maxExtent * maxExtent) continue
@@ -556,11 +691,13 @@ class PhysicsWorld(private val place: RbxPlace) {
 
             var partTouched = false
             var sidePushVec = Vec3.ZERO
+            var contactWorldApprox = feetWorld
 
             val feetPush = collideSphereWithPart(feetWorld, radius, part)
             if (feetPush != null) {
                 avatarPos += feetPush
                 partTouched = true
+                contactWorldApprox = feetWorld - feetPush.normalized() * radius
                 if (feetPush.y > 0.001f && avatarVel.y <= 0.5f) {
                     avatarVel = Vec3(avatarVel.x, 0f, avatarVel.z)
                     isGrounded = true
@@ -571,11 +708,13 @@ class PhysicsWorld(private val place: RbxPlace) {
             }
 
             for (sample in arrayOf(waistWorld, headWorld)) {
-                val push = collideSphereWithPart(sample + (avatarPos - waistWorld), radius * 0.95f, part)
+                val samplePos = sample + (avatarPos - waistWorld)
+                val push = collideSphereWithPart(samplePos, radius * 0.95f, part)
                 if (push != null) {
                     avatarPos += push
                     partTouched = true
                     sidePushVec += push
+                    contactWorldApprox = samplePos - push.normalized() * radius
                     if (push.y < -0.01f && avatarVel.y > 0f) {
                         avatarVel = Vec3(avatarVel.x, 0f, avatarVel.z)
                     }
@@ -584,12 +723,15 @@ class PhysicsWorld(private val place: RbxPlace) {
 
             if (partTouched) {
                 if (!part.anchored && sidePushVec.lengthSq() > 1e-5f) {
-                    // Push unanchored dynamic rigid body away from avatar
+                    // Apply off-center linear + angular impulse to unanchored dynamic rigid body
                     val pushDir = Vec3(-sidePushVec.x, 0f, -sidePushVec.z).let {
                         if (it.lengthSq() > 1e-6f) it.normalized() else Vec3(moveVec.x, 0f, moveVec.z)
                     }
-                    part.velocity += pushDir * (effSpeed * 0.55f)
-                    part.rotVelocity += Vec3(pushDir.z * 0.8f, 0f, -pushDir.x * 0.8f)
+                    val imp = pushDir * (effSpeed * 0.55f)
+                    part.velocity += imp
+                    val lever = contactWorldApprox - part.cframe.position
+                    val massP = partMass(part)
+                    part.rotVelocity += applyWorldAngularImpulse(part, lever.cross(imp * massP), massP)
                 }
                 if (part.canTouch) fireTouchIfReady(part)
                 if (part.isSeat && seatExitCooldown <= 0f && seatedPart == null && !jumpRequested) {
@@ -600,6 +742,10 @@ class PhysicsWorld(private val place: RbxPlace) {
         }
 
         if (!preGround && isGrounded && !isSwimming && avatarVel.y <= -4f) {
+            if (avatarVel.y < -82f && fallingDownTimer <= 0f) {
+                fallingDownTimer = 1.4f
+                forcedState = "FallingDown"
+            }
             onAvatarLand?.invoke()
         }
 
@@ -632,32 +778,214 @@ class PhysicsWorld(private val place: RbxPlace) {
         )
     }
 
+    private fun partMass(part: RbxInstance): Float =
+        (part.size.x * part.size.y * part.size.z * part.density).coerceIn(0.25f, 1_000_000f)
+
+    private fun localPrincipalInertia(part: RbxInstance, mass: Float): Vec3 {
+        val sx = part.size.x.coerceAtLeast(0.1f)
+        val sy = part.size.y.coerceAtLeast(0.1f)
+        val sz = part.size.z.coerceAtLeast(0.1f)
+        return when (part.shape) {
+            PartShape.Ball -> {
+                val r = min(sx, min(sy, sz)) * 0.5f
+                val i = (0.4f * mass * r * r).coerceAtLeast(0.02f)
+                Vec3(i, i, i)
+            }
+            PartShape.Cylinder -> {
+                val r = min(sy, sz) * 0.5f
+                val ix = (0.5f * mass * r * r).coerceAtLeast(0.02f)
+                val iyz = (mass * (3f * r * r + sx * sx) / 12f).coerceAtLeast(0.02f)
+                Vec3(ix, iyz, iyz)
+            }
+            else -> Vec3(
+                (mass * (sy * sy + sz * sz) / 12f).coerceAtLeast(0.02f),
+                (mass * (sx * sx + sz * sz) / 12f).coerceAtLeast(0.02f),
+                (mass * (sx * sx + sy * sy) / 12f).coerceAtLeast(0.02f)
+            )
+        }
+    }
+
+    private fun applyWorldAngularImpulse(
+        part: RbxInstance,
+        worldAngularImpulse: Vec3,
+        mass: Float = partMass(part)
+    ): Vec3 {
+        val iDiag = localPrincipalInertia(part, mass)
+        val localImp = part.cframe.vectorToObjectSpace(worldAngularImpulse)
+        val localDw = Vec3(localImp.x / iDiag.x, localImp.y / iDiag.y, localImp.z / iDiag.z)
+        return part.cframe.vectorToWorldSpace(localDw)
+    }
+
+    private fun angularEffectiveTerm(part: RbxInstance, r: Vec3, dir: Vec3, mass: Float): Float {
+        val rxn = r.cross(dir)
+        return applyWorldAngularImpulse(part, rxn, mass).cross(r).dot(dir)
+    }
+
     private fun stepDynamicIntegrate(part: RbxInstance, dt: Float, grav: Float, allParts: List<RbxInstance>) {
         val water = findOverlappingWater(part.cframe.position, allParts)
-        if (water != null) {
-            val waterTop = water.cframe.position.y + water.size.y * 0.5f
+        val inTerrainWater = water == null && place.terrainVoxelEngine.hasVoxels &&
+            place.terrainVoxelEngine.sampleMaterialAt(part.cframe.position) == com.example.rbx.model.RbxMaterial.Water
+        if (water != null || inTerrainWater) {
+            val waterTop = water?.let { it.cframe.position.y + it.size.y * 0.5f } ?: (part.cframe.position.y + 2f)
             val sub = ((waterTop - (part.cframe.position.y - part.size.y * 0.5f)) / part.size.y.coerceAtLeast(0.5f)).coerceIn(0f, 1.5f)
             val netGravity = grav * (1f - sub * 1.35f) * 0.55f
             part.velocity = (part.velocity + Vec3(0f, -netGravity * dt, 0f)) * 0.94f
             part.rotVelocity *= 0.92f
         } else {
             part.velocity += Vec3(0f, -grav * 0.65f * dt, 0f)
-            part.rotVelocity *= 0.97f
+            if (part.enableFluidForces) {
+                val speed = part.velocity.length()
+                val area = max(0.5f, (part.size.x * part.size.y + part.size.y * part.size.z + part.size.x * part.size.z) * 0.33f)
+                val dragDecel = (0.008f * area * speed / partMass(part).coerceAtLeast(0.5f)).coerceAtMost(0.25f)
+                part.velocity *= (1f - dragDecel)
+            }
+            part.rotVelocity *= 0.985f
+        }
+
+        // Clamp runaway angular speed while preserving smooth 3D tumbling
+        val wMag = part.rotVelocity.length()
+        if (wMag > 55f) {
+            part.rotVelocity = part.rotVelocity * (55f / wMag)
         }
 
         val nextPos = part.cframe.position + part.velocity * dt
-        val rotStep = CFrame.fromAnglesXYZ(part.rotVelocity.x * dt, part.rotVelocity.y * dt, part.rotVelocity.z * dt)
-        part.cframe = part.cframe.copy(position = nextPos) * rotStep
+        val updatedCf = if (wMag > 1e-5f) {
+            val rotStep = CFrame.fromAxisAngle(part.rotVelocity / wMag, wMag * dt)
+            (rotStep * part.cframe).copy(position = nextPos).orthonormalize()
+        } else {
+            part.cframe.copy(position = nextPos)
+        }
+        part.cframe = updatedCf
     }
 
-    private fun resolveDynamicCollisions(allParts: List<RbxInstance>) {
+    private fun resolveDynamicVsTerrain(part: RbxInstance, massP: Float) {
+        if (!place.terrainVoxelEngine.hasVoxels) return
+        val terrainInst = place.workspace.findFirstChildOfClass("Terrain")
+        if (terrainInst != null && (!terrainInst.canCollide || !place.areCollisionGroupsCollidable(part.collisionGroup, terrainInst.collisionGroup))) {
+            return
+        }
+
+        val half = part.size * 0.5f
+        val rCenter = min(half.x, min(half.y, half.z))
+        if (part.shape == PartShape.Ball) {
+            val push = place.terrainVoxelEngine.collideSphere(part.cframe.position, rCenter) ?: return
+            val len = push.length()
+            if (len <= 1e-5f) return
+            val normal = push / len
+            val contact = part.cframe.position - normal * rCenter
+            resolveSingleBodyContactImpulse(part, massP, normal, len, contact, part.restitution, part.friction)
+            return
+        }
+
+        // Test inscribed sphere + 8 OBB corners so angled blocks generate off-center tipping torque on terrain slopes
+        val rCorner = (rCenter * 0.25f).coerceIn(0.15f, 0.8f)
+        var maxPen = 0f
+        var bestPush = Vec3.ZERO
+        var bestContact = part.cframe.position
+
+        place.terrainVoxelEngine.collideSphere(part.cframe.position, rCenter)?.let { push ->
+            val len = push.length()
+            if (len > maxPen) {
+                maxPen = len
+                bestPush = push
+                bestContact = part.cframe.position - (push / len.coerceAtLeast(1e-5f)) * rCenter
+            }
+        }
+
+        val sx = (half.x - rCorner).coerceAtLeast(0.05f)
+        val sy = (half.y - rCorner).coerceAtLeast(0.05f)
+        val sz = (half.z - rCorner).coerceAtLeast(0.05f)
+        for (ix in -1..1 step 2) {
+            for (iy in -1..1 step 2) {
+                for (iz in -1..1 step 2) {
+                    val cornerWorld = part.cframe.pointToWorldSpace(Vec3(ix * sx, iy * sy, iz * sz))
+                    val push = place.terrainVoxelEngine.collideSphere(cornerWorld, rCorner) ?: continue
+                    val len = push.length()
+                    if (len > maxPen) {
+                        maxPen = len
+                        bestPush = push
+                        bestContact = cornerWorld - (push / len.coerceAtLeast(1e-5f)) * rCorner
+                    }
+                }
+            }
+        }
+
+        if (maxPen > 1e-5f) {
+            resolveSingleBodyContactImpulse(part, massP, bestPush / maxPen, maxPen, bestContact, part.restitution, part.friction)
+        }
+    }
+
+    private fun resolveSingleBodyContactImpulse(
+        part: RbxInstance,
+        massP: Float,
+        normal: Vec3,
+        pen: Float,
+        contactWorld: Vec3,
+        rest: Float,
+        fric: Float
+    ) {
+        val corr = (pen - 0.002f).coerceAtLeast(0f) * 0.85f
+        if (corr > 0f) {
+            part.cframe = part.cframe.copy(position = part.cframe.position + normal * corr)
+        }
+        val rA = contactWorld - part.cframe.position
+        val vContact = part.velocity + part.rotVelocity.cross(rA)
+        val vn = vContact.dot(normal)
+        if (vn >= 0f) return
+
+        val effectiveRest = if (-vn > 2.8f) rest.coerceIn(0.05f, 0.85f) else 0f
+        val denomN = (1f / massP) + angularEffectiveTerm(part, rA, normal, massP)
+        val jn = -(1f + effectiveRest) * vn / denomN.coerceAtLeast(1e-4f)
+        val impN = normal * jn
+        part.velocity += impN / massP
+        part.rotVelocity += applyWorldAngularImpulse(part, rA.cross(impN), massP)
+
+        val vAfter = part.velocity + part.rotVelocity.cross(rA)
+        val tangent = vAfter - normal * vAfter.dot(normal)
+        if (tangent.lengthSq() > 1e-5f) {
+            val tDir = tangent.normalized()
+            val denomT = (1f / massP) + angularEffectiveTerm(part, rA, tDir, massP)
+            val jt = (-tangent.dot(tDir) / denomT.coerceAtLeast(1e-4f)).coerceIn(-jn * fric, jn * fric)
+            val impT = tDir * jt
+            part.velocity += impT / massP
+            part.rotVelocity += applyWorldAngularImpulse(part, rA.cross(impT), massP)
+        }
+
+        if (normal.y > 0.7f && part.velocity.lengthSq() < 0.04f && part.rotVelocity.lengthSq() < 0.05f) {
+            part.velocity = Vec3(part.velocity.x * 0.75f, part.velocity.y.coerceAtLeast(0f), part.velocity.z * 0.75f)
+            part.rotVelocity *= 0.65f
+        }
+    }
+
+    private fun noCollisionPairKey(a: RbxInstance, b: RbxInstance): String =
+        if (a.id <= b.id) "${a.id}\u0000${b.id}" else "${b.id}\u0000${a.id}"
+
+    private fun refreshNoCollisionPairs() {
+        noCollisionPairs.clear()
+        for (c in place.constraints) {
+            if (c.constraintEnabled && c.className == "NoCollisionConstraint") {
+                val p0 = c.part0 ?: continue
+                val p1 = c.part1 ?: continue
+                noCollisionPairs.add(noCollisionPairKey(p0, p1))
+            }
+        }
+    }
+
+    private fun isNoCollisionPair(a: RbxInstance, b: RbxInstance): Boolean =
+        noCollisionPairs.isNotEmpty() && noCollisionPairKey(a, b) in noCollisionPairs
+
+    private fun solveDynamicCollisionsPgs(allParts: List<RbxInstance>) {
         if (dynamicIndices.isEmpty()) return
+        solverManifolds.clear()
 
         for (d in dynamicIndices.indices) {
             val part = allParts[dynamicIndices[d]]
             if (!part.canCollide) continue
+            val massP = partMass(part)
+
+            resolveDynamicVsTerrain(part, massP)
+
             val halfP = worldHalfExtents(part)
-            val massP = (part.size.x * part.size.y * part.size.z * part.density).coerceAtLeast(0.25f)
             val nearby = queryAabbIndices(
                 part.cframe.position,
                 Vec3(halfP.x + 1f, halfP.y + 1f, halfP.z + 1f)
@@ -666,11 +994,16 @@ class PhysicsWorld(private val place: RbxPlace) {
             for (n in nearby.indices) {
                 val other = allParts[nearby[n]]
                 if (other === part || !other.canCollide) continue
+                if (!other.anchored && part.id >= other.id) continue
+                if (!place.areCollisionGroupsCollidable(part.collisionGroup, other.collisionGroup)) continue
+                if (isNoCollisionPair(part, other)) continue
+
                 val posP = part.cframe.position
                 val posO = other.cframe.position
 
                 var normal: Vec3
                 var pen: Float
+                var contactWorld: Vec3
 
                 if (part.shape == PartShape.Ball && other.shape == PartShape.Ball) {
                     val rP = min(part.size.x, min(part.size.y, part.size.z)) * 0.5f
@@ -680,6 +1013,7 @@ class PhysicsWorld(private val place: RbxPlace) {
                     pen = (rP + rO) - dist
                     if (pen <= 0f) continue
                     normal = if (dist > 1e-4f) delta / dist else Vec3.UP
+                    contactWorld = posO + normal * rO
                 } else if (part.shape == PartShape.Ball) {
                     val rP = min(part.size.x, min(part.size.y, part.size.z)) * 0.5f
                     val push = collideSphereWithPart(posP, rP, other) ?: continue
@@ -687,68 +1021,68 @@ class PhysicsWorld(private val place: RbxPlace) {
                     if (len <= 1e-5f) continue
                     normal = push / len
                     pen = len
+                    contactWorld = posP - normal * rP
+                } else if (other.shape == PartShape.Ball) {
+                    val rO = min(other.size.x, min(other.size.y, other.size.z)) * 0.5f
+                    val pushOther = collideSphereWithPart(posO, rO, part) ?: continue
+                    val len = pushOther.length()
+                    if (len <= 1e-5f) continue
+                    normal = -(pushOther / len)
+                    pen = len
+                    contactWorld = posO + normal * rO
                 } else {
-                    val halfO = worldHalfExtents(other)
-                    val delta = posP - posO
-                    val ox = (halfP.x + halfO.x) - abs(delta.x)
-                    val oy = (halfP.y + halfO.y) - abs(delta.y)
-                    val oz = (halfP.z + halfO.z) - abs(delta.z)
-                    if (ox <= 0f || oy <= 0f || oz <= 0f) continue
+                    val hullsA = if (part.className == "UnionOperation" || part.className == "IntersectOperation") {
+                        part.resolvePhysicsHulls()
+                    } else emptyList()
+                    val hullsB = if (other.className == "UnionOperation" || other.className == "IntersectOperation") {
+                        other.resolvePhysicsHulls()
+                    } else emptyList()
 
-                    normal = when {
-                        oy <= ox && oy <= oz -> Vec3(0f, if (delta.y >= 0f) 1f else -1f, 0f)
-                        ox <= oz -> Vec3(if (delta.x >= 0f) 1f else -1f, 0f, 0f)
-                        else -> Vec3(0f, 0f, if (delta.z >= 0f) 1f else -1f)
+                    if (hullsA.isNotEmpty() && hullsB.isNotEmpty()) {
+                        val gjkHit = PhysicsPgsAndIk.testConvexHullsGjkEpa(part.cframe, hullsA[0], other.cframe, hullsB[0]) ?: continue
+                        normal = gjkHit.first
+                        pen = gjkHit.second
+                        contactWorld = gjkHit.third
+                    } else if (hullsB.isNotEmpty()) {
+                        val rCorner = min(part.size.x, min(part.size.y, part.size.z)) * 0.25f
+                        val pushCenter = collideSphereWithPart(posP, rCorner, other) ?: continue
+                        val len = pushCenter.length()
+                        if (len <= 1e-5f) continue
+                        normal = pushCenter / len
+                        pen = len
+                        contactWorld = posP - normal * rCorner
+                    } else {
+                        val satHit = PhysicsPgsAndIk.testObbSat(part, other) ?: continue
+                        normal = satHit.first
+                        pen = satHit.second
+                        contactWorld = satHit.third
                     }
-                    pen = min(oy, min(ox, oz))
                 }
 
-                val corr = (pen - 0.002f).coerceAtLeast(0f) * 0.85f
                 val rest = min(part.restitution, other.restitution).coerceIn(0.05f, 0.85f)
                 val fric = ((part.friction + other.friction) * 0.5f).coerceIn(0.05f, 0.95f)
-                val damp = (1f - fric * 0.22f).coerceIn(0.35f, 0.98f)
-
-                if (other.anchored) {
-                    part.cframe = part.cframe.copy(position = part.cframe.position + normal * corr)
-                    val vn = part.velocity.dot(normal)
-                    if (vn < 0f) {
-                        val bounce = if (abs(vn) > 3.5f) -vn * rest else 0f
-                        part.velocity = part.velocity - normal * vn + normal * bounce
-                        val tangent = part.velocity - normal * part.velocity.dot(normal)
-                        val settledTangent = if (normal.y > 0.5f && tangent.lengthSq() < 0.05f) Vec3.ZERO else tangent * damp
-                        part.velocity = normal * part.velocity.dot(normal) + settledTangent
-                        if (normal.y > 0.5f && tangent.lengthSq() > 0.4f) {
-                            part.rotVelocity = Vec3(tangent.z * 0.25f, part.rotVelocity.y * 0.9f, -tangent.x * 0.25f)
-                        } else if (normal.y > 0.5f && part.velocity.lengthSq() < 0.04f) {
-                            part.rotVelocity *= 0.65f
-                        }
-                    }
-                } else if (part.id < other.id) {
-                    val massO = (other.size.x * other.size.y * other.size.z * other.density).coerceAtLeast(0.25f)
-                    val totalMass = massP + massO
-                    val ratioP = massO / totalMass
-                    val ratioO = massP / totalMass
-                    part.cframe = part.cframe.copy(position = part.cframe.position + normal * (corr * ratioP))
-                    other.cframe = other.cframe.copy(position = other.cframe.position - normal * (corr * ratioO))
-
-                    val relVel = part.velocity - other.velocity
-                    val velAlongNormal = relVel.dot(normal)
-                    if (velAlongNormal < 0f) {
-                        val effectiveRest = if (abs(velAlongNormal) > 3.5f) rest else 0f
-                        val j = -(1f + effectiveRest) * velAlongNormal / (1f / massP + 1f / massO)
-                        val impulse = normal * j
-                        part.velocity += impulse / massP
-                        other.velocity -= impulse / massO
-                        // Tangential friction between stacked dynamic bodies
-                        val tangent = (part.velocity - other.velocity) - normal * (part.velocity - other.velocity).dot(normal)
-                        if (tangent.lengthSq() > 1e-4f) {
-                            val jt = tangent * (fric * 0.18f)
-                            part.velocity -= jt * ratioP
-                            other.velocity += jt * ratioO
-                        }
-                    }
-                }
+                solverManifolds.add(
+                    PhysicsContactManifold(
+                        bodyA = part,
+                        bodyB = other,
+                        normal = normal,
+                        penetration = pen,
+                        contactPoint = contactWorld,
+                        restitution = rest,
+                        friction = fric
+                    )
+                )
             }
+        }
+
+        if (solverManifolds.isNotEmpty()) {
+            PhysicsPgsAndIk.solvePgsManifolds(
+                manifolds = solverManifolds,
+                iterations = 8,
+                massOf = ::partMass,
+                angularTerm = ::angularEffectiveTerm,
+                applyAngular = ::applyWorldAngularImpulse
+            )
         }
     }
 
@@ -758,6 +1092,12 @@ class PhysicsWorld(private val place: RbxPlace) {
             return host to att.resolveWorldCFrame().position
         }
         return part to (part?.cframe?.position ?: Vec3.ZERO)
+    }
+
+    private fun resolveRelativeFrame(c: RbxInstance, host: RbxInstance): CFrame = when {
+        c.relativeTo.equals("World", ignoreCase = true) -> CFrame.IDENTITY
+        c.relativeTo.equals("Attachment1", ignoreCase = true) -> c.attachment1?.resolveWorldCFrame() ?: host.cframe
+        else -> c.attachment0?.resolveWorldCFrame() ?: host.cframe
     }
 
     private fun clampVecByMaxForce(v: Vec3, maxVec: Vec3, dt: Float, mass: Float): Vec3 {
@@ -826,6 +1166,121 @@ class PhysicsWorld(private val place: RbxPlace) {
                         targetPart.rotVelocity = axisWorld * c.angularVelocityScalar
                     }
                 }
+                "BallSocketConstraint" -> {
+                    val (p0, pos0) = resolveConstraintEndpoint(c.attachment0, c.part0)
+                    val (p1, pos1) = resolveConstraintEndpoint(c.attachment1, c.part1)
+                    if (p0 == null || p1 == null) continue
+                    val delta = pos1 - pos0
+                    val dist = delta.length()
+                    if (dist > 1e-4f) {
+                        val dir = delta / dist
+                        val p0Free = !p0.anchored
+                        val p1Free = !p1.anchored
+                        if (p0Free && p1Free) {
+                            val m0 = partMass(p0); val m1 = partMass(p1)
+                            val tot = m0 + m1
+                            p0.cframe = p0.cframe.copy(position = p0.cframe.position + dir * (dist * m1 / tot))
+                            p1.cframe = p1.cframe.copy(position = p1.cframe.position - dir * (dist * m0 / tot))
+                            val relV = (p1.velocity - p0.velocity).dot(dir)
+                            if (abs(relV) > 1e-4f) {
+                                p0.velocity += dir * (relV * m1 / tot)
+                                p1.velocity -= dir * (relV * m0 / tot)
+                            }
+                        } else if (p1Free) {
+                            p1.cframe = p1.cframe.copy(position = p1.cframe.position - delta)
+                            val vn = p1.velocity.dot(dir)
+                            p1.velocity -= dir * vn
+                        } else if (p0Free) {
+                            p0.cframe = p0.cframe.copy(position = p0.cframe.position + delta)
+                            val vn = p0.velocity.dot(dir)
+                            p0.velocity -= dir * vn
+                        }
+                    }
+                    if (c.limitsEnabled && !p1.anchored) {
+                        val axis0 = (c.attachment0?.resolveWorldCFrame() ?: p0.cframe).rightVector.normalized()
+                        val axis1 = (c.attachment1?.resolveWorldCFrame() ?: p1.cframe).rightVector.normalized()
+                        val dot = axis0.dot(axis1).coerceIn(-1f, 1f)
+                        val angleRad = kotlin.math.acos(dot)
+                        val maxRad = (c.upperAngle.coerceIn(1f, 179f) * Math.PI.toFloat() / 180f)
+                        if (angleRad > maxRad) {
+                            val cross = axis1.cross(axis0)
+                            if (cross.lengthSq() > 1e-6f) {
+                                val rot = CFrame.fromAxisAngle(cross.normalized(), angleRad - maxRad)
+                                val pivot = c.attachment0?.resolveWorldCFrame()?.position ?: pos0
+                                val relPos = p1.cframe.position - pivot
+                                p1.cframe = (rot * p1.cframe).copy(position = pivot + rot.vectorToWorldSpace(relPos)).orthonormalize()
+                            }
+                        }
+                    }
+                }
+                "PrismaticConstraint", "CylindricalConstraint" -> {
+                    val a0 = c.attachment0
+                    val a1 = c.attachment1
+                    val p0 = a0?.parent?.takeIf { it.isBasePart } ?: c.part0 ?: continue
+                    val p1 = a1?.parent?.takeIf { it.isBasePart } ?: c.part1 ?: continue
+                    val a0Cf = a0?.resolveWorldCFrame() ?: p0.cframe
+                    val a1Pos = a1?.resolveWorldCFrame()?.position ?: p1.cframe.position
+                    val axis = a0Cf.rightVector.normalized().let { if (it.lengthSq() < 1e-5f) Vec3(1f, 0f, 0f) else it }
+
+                    val offsetWorld = a1Pos - a0Cf.position
+                    var slideProj = offsetWorld.dot(axis)
+                    val freePart = when {
+                        !p1.anchored -> p1
+                        !p0.anchored -> p0
+                        else -> null
+                    } ?: continue
+                    val anchorPart = if (freePart === p1) p0 else p1
+
+                    if (c.className == "PrismaticConstraint") {
+                        // Lock orientation on Prismatic rail while allowing position shift along axis
+                        val a1LocalRot = a1?.cframe ?: CFrame.IDENTITY
+                        val targetRot = (a0Cf * a1LocalRot.inverse()).copy(position = freePart.cframe.position)
+                        freePart.cframe = targetRot
+                        freePart.rotVelocity = anchorPart.rotVelocity
+                    } else if (c.actuatorType.contains("Motor", ignoreCase = true) && abs(c.angularVelocityScalar) > 0.001f) {
+                        val spin = CFrame.fromAxisAngle(axis, c.angularVelocityScalar * dt)
+                        freePart.cframe = (spin * freePart.cframe).copy(position = freePart.cframe.position).orthonormalize()
+                        freePart.rotVelocity = axis * c.angularVelocityScalar
+                    }
+
+                    // Snap attachment point back onto slide line
+                    val a1CurrPos = a1?.resolveWorldCFrame()?.position ?: p1.cframe.position
+                    val deltaLine = a1CurrPos - a0Cf.position
+                    slideProj = deltaLine.dot(axis)
+                    val perpError = deltaLine - axis * slideProj
+                    if (freePart === p1) {
+                        p1.cframe = p1.cframe.copy(position = p1.cframe.position - perpError)
+                        p1.velocity = axis * p1.velocity.dot(axis)
+                    } else {
+                        p0.cframe = p0.cframe.copy(position = p0.cframe.position + perpError)
+                        p0.velocity = axis * p0.velocity.dot(axis)
+                    }
+
+                    // Linear actuator along rail
+                    if (c.actuatorType.equals("Motor", ignoreCase = true)) {
+                        val targetSpeed = c.moverVelocity.x.let { if (abs(it) > 1e-4f) it else c.maxVelocity * 0.25f }
+                            .coerceIn(-c.maxVelocity, c.maxVelocity)
+                        val curSpeed = freePart.velocity.dot(axis)
+                        val maxDelta = c.motorMaxAcceleration * dt
+                        val dv = (targetSpeed - curSpeed).coerceIn(-maxDelta, maxDelta)
+                        freePart.velocity += axis * dv
+                    } else if (c.actuatorType.equals("Servo", ignoreCase = true)) {
+                        val err = c.targetPosition - slideProj
+                        val desiredV = (err * 8f).coerceIn(-c.maxVelocity, c.maxVelocity)
+                        freePart.velocity = axis * desiredV
+                    }
+
+                    if (c.limitsEnabled) {
+                        val lo = min(c.lowerLimit, c.upperLimit)
+                        val hi = max(c.lowerLimit, c.upperLimit)
+                        val clamped = slideProj.coerceIn(lo, hi)
+                        if (abs(clamped - slideProj) > 1e-4f) {
+                            val fix = axis * (clamped - slideProj)
+                            freePart.cframe = freePart.cframe.copy(position = freePart.cframe.position + fix)
+                            freePart.velocity -= axis * freePart.velocity.dot(axis)
+                        }
+                    }
+                }
                 "RopeConstraint" -> {
                     val (p0, pos0) = resolveConstraintEndpoint(c.attachment0, c.part0)
                     val (p1, pos1) = resolveConstraintEndpoint(c.attachment1, c.part1)
@@ -868,45 +1323,259 @@ class PhysicsWorld(private val place: RbxPlace) {
                     val forceMag = displacement * c.springStiffness + relVel * c.springDamping
                     val forceVec = dir * forceMag
                     if (!p1.anchored) {
-                        val mass1 = (p1.size.x * p1.size.y * p1.size.z * p1.density).coerceAtLeast(1f)
+                        val mass1 = partMass(p1).coerceAtLeast(1f)
                         p1.velocity -= forceVec * (dt / mass1)
                     }
                     if (!p0.anchored) {
-                        val mass0 = (p0.size.x * p0.size.y * p0.size.z * p0.density).coerceAtLeast(1f)
+                        val mass0 = partMass(p0).coerceAtLeast(1f)
                         p0.velocity += forceVec * (dt / mass0)
+                    }
+                }
+                "RigidConstraint" -> {
+                    val a0 = c.attachment0 ?: continue
+                    val a1 = c.attachment1 ?: continue
+                    val p0 = a0.parent?.takeIf { it.isBasePart } ?: c.part0 ?: continue
+                    val p1 = a1.parent?.takeIf { it.isBasePart } ?: c.part1 ?: continue
+                    val rel = a0.cframe * a1.cframe.inverse()
+                    if (!p1.anchored) {
+                        p1.cframe = p0.cframe * rel
+                        p1.velocity = p0.velocity
+                        p1.rotVelocity = p0.rotVelocity
+                    } else if (!p0.anchored) {
+                        p0.cframe = p1.cframe * rel.inverse()
+                        p0.velocity = p1.velocity
+                        p0.rotVelocity = p1.rotVelocity
+                    }
+                }
+                "PlaneConstraint" -> {
+                    val a0 = c.attachment0 ?: continue
+                    val a1 = c.attachment1 ?: continue
+                    val p0 = a0.parent?.takeIf { it.isBasePart } ?: c.part0 ?: continue
+                    val p1 = a1.parent?.takeIf { it.isBasePart } ?: c.part1 ?: continue
+                    val a0Cf = a0.resolveWorldCFrame()
+                    val planeNormal = a0Cf.rightVector.normalized()
+                    val diff = a1.resolveWorldCFrame().position - a0Cf.position
+                    val offsetN = diff.dot(planeNormal)
+                    if (!p1.anchored) {
+                        p1.cframe = p1.cframe.copy(position = p1.cframe.position - planeNormal * offsetN)
+                        val vn = p1.velocity.dot(planeNormal)
+                        p1.velocity -= planeNormal * vn
+                    } else if (!p0.anchored) {
+                        p0.cframe = p0.cframe.copy(position = p0.cframe.position + planeNormal * offsetN)
+                        val vn = p0.velocity.dot(planeNormal)
+                        p0.velocity -= planeNormal * vn
+                    }
+                }
+                "RodConstraint" -> {
+                    val (p0, pos0) = resolveConstraintEndpoint(c.attachment0, c.part0)
+                    val (p1, pos1) = resolveConstraintEndpoint(c.attachment1, c.part1)
+                    if (p0 == null || p1 == null) continue
+                    val delta = pos1 - pos0
+                    val dist = delta.length().coerceAtLeast(1e-4f)
+                    val dir = delta / dist
+                    val err = dist - c.ropeLength
+                    if (!p0.anchored && !p1.anchored) {
+                        val m0 = partMass(p0); val m1 = partMass(p1); val tot = m0 + m1
+                        p0.cframe = p0.cframe.copy(position = p0.cframe.position + dir * (err * m1 / tot))
+                        p1.cframe = p1.cframe.copy(position = p1.cframe.position - dir * (err * m0 / tot))
+                        val relV = (p1.velocity - p0.velocity).dot(dir)
+                        p0.velocity += dir * (relV * m1 / tot)
+                        p1.velocity -= dir * (relV * m0 / tot)
+                    } else if (!p1.anchored) {
+                        p1.cframe = p1.cframe.copy(position = p1.cframe.position - dir * err)
+                        p1.velocity -= dir * p1.velocity.dot(dir)
+                    } else if (!p0.anchored) {
+                        p0.cframe = p0.cframe.copy(position = p0.cframe.position + dir * err)
+                        p0.velocity -= dir * p0.velocity.dot(dir)
+                    }
+                }
+                "TorsionSpringConstraint" -> {
+                    val a0 = c.attachment0
+                    val a1 = c.attachment1
+                    val p0 = a0?.parent?.takeIf { it.isBasePart } ?: c.part0 ?: continue
+                    val p1 = a1?.parent?.takeIf { it.isBasePart } ?: c.part1 ?: continue
+                    val axis = (a0?.resolveWorldCFrame() ?: p0.cframe).rightVector.normalized()
+                    val v0 = (a0?.resolveWorldCFrame() ?: p0.cframe).upVector.normalized()
+                    val v1 = (a1?.resolveWorldCFrame() ?: p1.cframe).upVector.normalized()
+                    val sinA = v0.cross(v1).dot(axis)
+                    val cosA = v0.dot(v1)
+                    val curAngleDeg = Math.toDegrees(kotlin.math.atan2(sinA.toDouble(), cosA.toDouble())).toFloat()
+                    val errRad = Math.toRadians((c.restAngle - curAngleDeg).toDouble()).toFloat()
+                    val relW = (p1.rotVelocity - p0.rotVelocity).dot(axis)
+                    val torqueMag = (errRad * c.torsionStiffness - relW * c.torsionDamping).coerceIn(-c.motorMaxTorque, c.motorMaxTorque)
+                    val torqueV = axis * (torqueMag * dt)
+                    if (!p1.anchored) p1.rotVelocity += applyWorldAngularImpulse(p1, torqueV)
+                    if (!p0.anchored) p0.rotVelocity -= applyWorldAngularImpulse(p0, torqueV)
+                }
+                "UniversalConstraint" -> {
+                    val (p0, pos0) = resolveConstraintEndpoint(c.attachment0, c.part0)
+                    val (p1, pos1) = resolveConstraintEndpoint(c.attachment1, c.part1)
+                    if (p0 == null || p1 == null) continue
+                    val delta = pos1 - pos0
+                    if (delta.lengthSq() > 1e-6f) {
+                        if (!p1.anchored && !p0.anchored) {
+                            p0.cframe = p0.cframe.copy(position = p0.cframe.position + delta * 0.5f)
+                            p1.cframe = p1.cframe.copy(position = p1.cframe.position - delta * 0.5f)
+                        } else if (!p1.anchored) {
+                            p1.cframe = p1.cframe.copy(position = p1.cframe.position - delta)
+                        } else if (!p0.anchored) {
+                            p0.cframe = p0.cframe.copy(position = p0.cframe.position + delta)
+                        }
+                    }
+                    // Keep gimbal cross axes orthogonal via soft angular alignment around twist axis
+                    if (!p1.anchored) {
+                        val cf0 = c.attachment0?.resolveWorldCFrame() ?: p0.cframe
+                        val cf1 = c.attachment1?.resolveWorldCFrame() ?: p1.cframe
+                        val corrAxis = cf1.upVector.cross(cf0.lookVector)
+                        if (corrAxis.lengthSq() > 1e-4f) {
+                            val twistN = cf1.rightVector.normalized()
+                            val twistProj = corrAxis.dot(twistN)
+                            p1.rotVelocity += twistN * (twistProj * dt * 12f)
+                        }
+                    }
+                }
+                "LineForce" -> {
+                    val (p0, pos0) = resolveConstraintEndpoint(c.attachment0, c.part0)
+                    val (p1, pos1) = resolveConstraintEndpoint(c.attachment1, c.part1)
+                    if (p0 == null || p1 == null) continue
+                    val delta = pos1 - pos0
+                    val dist = delta.length().coerceAtLeast(0.1f)
+                    val dir = delta / dist
+                    val mag = if (c.inverseSquareLaw) c.lineForceMagnitude / (dist * dist) else c.lineForceMagnitude
+                    val fVec = dir * mag.coerceIn(-c.maxForce.length(), c.maxForce.length())
+                    if (!p0.anchored) {
+                        val m0 = partMass(p0).coerceAtLeast(0.5f)
+                        p0.velocity += fVec * (dt / m0)
+                    }
+                    if (!p1.anchored) {
+                        val m1 = partMass(p1).coerceAtLeast(0.5f)
+                        p1.velocity -= fVec * (dt / m1)
                     }
                 }
                 "LinearVelocity", "BodyVelocity" -> {
                     val host = c.attachment0?.parent?.takeIf { it.isBasePart } ?: c.parent?.takeIf { it.isBasePart } ?: continue
                     if (!host.anchored) {
-                        val mass = (host.size.x * host.size.y * host.size.z * host.density).coerceAtLeast(0.5f)
+                        val mass = partMass(host).coerceAtLeast(0.5f)
                         val alpha = (dt * 10f).coerceIn(0f, 1f)
-                        val desiredDelta = (c.moverVelocity - host.velocity) * alpha
+                        val relFrame = resolveRelativeFrame(c, host)
+                        val targetVel = if (c.className == "LinearVelocity") {
+                            when {
+                                c.velocityConstraintMode.equals("Line", ignoreCase = true) -> {
+                                    val dir = relFrame.vectorToWorldSpace(c.lineDirection).normalized()
+                                    val speed = c.moverVelocity.x.let { if (abs(it) > 1e-4f) it else c.maxVelocity }
+                                    val along = dir * speed
+                                    val perp = host.velocity - dir * host.velocity.dot(dir)
+                                    along + perp
+                                }
+                                c.velocityConstraintMode.equals("Plane", ignoreCase = true) -> {
+                                    val t = relFrame.vectorToWorldSpace(c.planeTangent).normalized()
+                                    val b = relFrame.vectorToWorldSpace(c.planeBinormal).normalized()
+                                    val n = t.cross(b).normalized()
+                                    val planeDesired = t * c.moverVelocity.x + b * c.moverVelocity.z
+                                    val normalKeep = n * host.velocity.dot(n)
+                                    planeDesired + normalKeep
+                                }
+                                else -> relFrame.vectorToWorldSpace(c.moverVelocity)
+                            }
+                        } else c.moverVelocity
+                        val desiredDelta = (targetVel - host.velocity) * alpha
                         host.velocity += clampVecByMaxForce(desiredDelta, c.maxForce, dt, mass)
                     }
                 }
                 "BodyForce" -> {
                     val host = c.parent?.takeIf { it.isBasePart } ?: continue
                     if (!host.anchored) {
-                        val mass = (host.size.x * host.size.y * host.size.z * host.density).coerceAtLeast(0.5f)
+                        val mass = partMass(host).coerceAtLeast(0.5f)
                         host.velocity += c.moverForce * (dt / mass)
                     }
                 }
-                "AlignPosition" -> {
+                "VectorForce" -> {
                     val host = c.attachment0?.parent?.takeIf { it.isBasePart } ?: c.parent?.takeIf { it.isBasePart } ?: continue
                     if (!host.anchored) {
-                        val mass = (host.size.x * host.size.y * host.size.z * host.density).coerceAtLeast(0.5f)
-                        val targetPos = c.attachment1?.resolveWorldCFrame()?.position ?: c.moverTargetPos
-                        val diff = targetPos - host.cframe.position
-                        val desiredDelta = (diff * c.responsiveness.coerceIn(1f, 30f)) - host.velocity
-                        host.velocity += clampVecByMaxForce(desiredDelta, c.maxForce, dt, mass)
+                        val mass = partMass(host).coerceAtLeast(0.5f)
+                        val localF = if (c.forceVec.lengthSq() > 1e-6f) c.forceVec else c.moverForce
+                        val worldForce = resolveRelativeFrame(c, host).vectorToWorldSpace(localF)
+                        host.velocity += worldForce * (dt / mass)
+                        if (!c.applyAtCenterOfMass && c.attachment0 != null) {
+                            val r = c.attachment0!!.resolveWorldCFrame().position - host.cframe.position
+                            host.rotVelocity += applyWorldAngularImpulse(host, r.cross(worldForce) * dt, mass)
+                        }
+                    }
+                }
+                "Torque" -> {
+                    val host = c.attachment0?.parent?.takeIf { it.isBasePart } ?: c.parent?.takeIf { it.isBasePart } ?: continue
+                    if (!host.anchored) {
+                        val mass = partMass(host).coerceAtLeast(0.5f)
+                        val worldTorque = resolveRelativeFrame(c, host).vectorToWorldSpace(c.torqueVec)
+                        host.rotVelocity += applyWorldAngularImpulse(host, worldTorque * dt, mass)
+                    }
+                }
+                "AngularVelocity" -> {
+                    val host = c.attachment0?.parent?.takeIf { it.isBasePart } ?: c.parent?.takeIf { it.isBasePart } ?: continue
+                    if (!host.anchored) {
+                        val targetW = if (c.angularVelocityVec.lengthSq() > 1e-6f) {
+                            resolveRelativeFrame(c, host).vectorToWorldSpace(c.angularVelocityVec)
+                        } else {
+                            (c.attachment0?.resolveWorldCFrame() ?: host.cframe).rightVector * c.angularVelocityScalar
+                        }
+                        val mass = partMass(host).coerceAtLeast(0.5f)
+                        val diff = targetW - host.rotVelocity
+                        val diffLen = diff.length()
+                        if (diffLen > 1e-4f) {
+                            val iDiag = localPrincipalInertia(host, mass)
+                            val avgI = ((iDiag.x + iDiag.y + iDiag.z) / 3f).coerceAtLeast(0.05f)
+                            val maxDw = (c.motorMaxTorque * dt / avgI).coerceAtLeast(0.05f)
+                            val stepW = (diffLen * (dt * 12f).coerceIn(0f, 1f)).coerceAtMost(maxDw)
+                            host.rotVelocity += (diff / diffLen) * stepW
+                        }
+                    }
+                }
+                "AlignPosition" -> {
+                    val p0 = c.attachment0?.parent?.takeIf { it.isBasePart } ?: c.parent?.takeIf { it.isBasePart } ?: continue
+                    val p1 = c.attachment1?.parent?.takeIf { it.isBasePart }
+                    val pos0 = c.attachment0?.resolveWorldCFrame()?.position ?: p0.cframe.position
+                    val targetPos = c.attachment1?.resolveWorldCFrame()?.position ?: c.moverTargetPos
+                    if (!c.alignOneAttachment && p1 != null && !p0.anchored && !p1.anchored) {
+                        val diff = targetPos - pos0
+                        if (c.rigidityEnabled) {
+                            p0.cframe = p0.cframe.copy(position = p0.cframe.position + diff * 0.5f)
+                            p1.cframe = p1.cframe.copy(position = p1.cframe.position - diff * 0.5f)
+                        } else {
+                            val m0 = partMass(p0); val m1 = partMass(p1)
+                            val desired0 = (diff * (c.responsiveness.coerceIn(1f, 30f) * 0.5f)) - p0.velocity
+                            val desired1 = (-diff * (c.responsiveness.coerceIn(1f, 30f) * 0.5f)) - p1.velocity
+                            p0.velocity += clampVecByMaxForce(desired0, c.maxForce, dt, m0)
+                            p1.velocity += clampVecByMaxForce(desired1, c.maxForce, dt, m1)
+                        }
+                    } else if (!p0.anchored) {
+                        if (c.rigidityEnabled) {
+                            p0.cframe = p0.cframe.copy(position = p0.cframe.position + (targetPos - pos0))
+                            p0.velocity = Vec3.ZERO
+                        } else {
+                            val mass = partMass(p0).coerceAtLeast(0.5f)
+                            val diff = targetPos - pos0
+                            val desiredDelta = (diff * c.responsiveness.coerceIn(1f, 30f)) - p0.velocity
+                            p0.velocity += clampVecByMaxForce(desiredDelta, c.maxForce, dt, mass)
+                        }
+                    } else if (p1 != null && !p1.anchored) {
+                        val mass = partMass(p1).coerceAtLeast(0.5f)
+                        val diff = pos0 - targetPos
+                        val desiredDelta = (diff * c.responsiveness.coerceIn(1f, 30f)) - p1.velocity
+                        p1.velocity += clampVecByMaxForce(desiredDelta, c.maxForce, dt, mass)
                     }
                 }
                 "AlignOrientation" -> {
                     val host = c.attachment0?.parent?.takeIf { it.isBasePart } ?: c.parent?.takeIf { it.isBasePart } ?: continue
-                    if (!host.anchored) {
-                        val targetCf = c.attachment1?.resolveWorldCFrame() ?: c.moverTargetCFrame
-                        host.cframe = LuauTweenHelper.lerpCFrame(host.cframe, targetCf.copy(position = host.cframe.position), (dt * c.responsiveness * 0.5f).coerceIn(0f, 1f))
+                    val targetCf = c.attachment1?.resolveWorldCFrame() ?: c.moverTargetCFrame
+                    val targetHost = if (!host.anchored) host else c.attachment1?.parent?.takeIf { it.isBasePart && !it.anchored }
+                    if (targetHost != null) {
+                        val desiredCf = if (targetHost === host) targetCf else (c.attachment0?.resolveWorldCFrame() ?: host.cframe)
+                        val alpha = if (c.rigidityEnabled) 1f else (dt * c.responsiveness * 0.5f).coerceIn(0f, 1f)
+                        targetHost.cframe = LuauTweenHelper.lerpCFrame(
+                            targetHost.cframe,
+                            desiredCf.copy(position = targetHost.cframe.position),
+                            alpha
+                        )
                     }
                 }
             }
@@ -915,6 +1584,13 @@ class PhysicsWorld(private val place: RbxPlace) {
 
     private fun collideSphereWithPart(sphereWorld: Vec3, radius: Float, part: RbxInstance): Vec3? {
         val local = part.cframe.pointToObjectSpace(sphereWorld)
+        if (part.className == "UnionOperation" || part.className == "IntersectOperation") {
+            val hulls = part.resolvePhysicsHulls()
+            if (hulls.isNotEmpty()) {
+                val pushLocal = com.example.rbx.parser.DracoAndCsgDecoder.collideSphereWithHullsLocal(local, radius, hulls)
+                return pushLocal?.let { rotateLocalToWorld(part.cframe, it) }
+            }
+        }
         val half = part.size * 0.5f
 
         return when (part.shape) {
@@ -991,10 +1667,12 @@ class PhysicsWorld(private val place: RbxPlace) {
     }
 
     fun buildAvatarLimbs(): List<AvatarLimbRender> {
+        ikPoseScratch.clear()
         val swimPitch = if (isSwimming) -0.45f else 0f
         val rootCf = CFrame.fromTranslation(avatarPos.x, avatarPos.y - (ragdollPitch * 0.85f), avatarPos.z) *
             CFrame.fromAnglesXYZ(0f, avatarYawRad, 0f) *
             CFrame.fromAnglesXYZ(swimPitch + ragdollPitch, 0f, ragdollRoll)
+        PhysicsPgsAndIk.solveIkControls(place.constraints, rootCf, ikPoseScratch)
 
         val (limbs, rightArmTipCf) = if (rigType == AvatarRigType.R15) {
             buildR15Limbs(rootCf)
@@ -1008,10 +1686,13 @@ class PhysicsWorld(private val place: RbxPlace) {
         val all = limbs.toMutableList()
         val headCf = rootCf * CFrame.fromTranslation(0f, if (rigType == AvatarRigType.R15) 1.72f else 1.55f, 0f)
         for (handle in accessoryHandles) {
+            val wrap = handle.findFirstChildOfClass("WrapLayer") ?: handle.parent?.findFirstChildOfClass("WrapLayer")
+            val puff = wrap?.wrapPuffiness ?: 1f
+            val orderY = ((wrap?.wrapOrder ?: 1) - 1) * 0.04f
             all.add(
                 AvatarLimbRender(
-                    cframe = headCf * CFrame.fromTranslation(0f, 0.55f, 0f),
-                    size = handle.size,
+                    cframe = headCf * CFrame.fromTranslation(0f, 0.55f + orderY, 0f),
+                    size = handle.size * puff,
                     color = handle.color,
                     shape = handle.shape,
                     textureId = handle.resolveEffectiveTextureId(),
@@ -1048,8 +1729,8 @@ class PhysicsWorld(private val place: RbxPlace) {
     }
 
     private fun poseFor(vararg names: String): CFrame {
-        if (avatarPoseOverrides.isEmpty()) return CFrame.IDENTITY
         for (n in names) {
+            ikPoseScratch[n]?.let { return it }
             avatarPoseOverrides[n]?.let { return it }
         }
         return CFrame.IDENTITY

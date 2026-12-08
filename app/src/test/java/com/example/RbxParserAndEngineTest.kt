@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.rbx.engine.LuauBytecodeVm
 import com.example.rbx.engine.LuauRuntime
 import com.example.rbx.engine.Math3D
 import com.example.rbx.engine.ParticleSystem
@@ -7,14 +8,17 @@ import com.example.rbx.engine.PhysicsWorld
 import com.example.rbx.model.AvatarRigType
 import com.example.rbx.model.BrickColors
 import com.example.rbx.model.CFrame
+import com.example.rbx.model.Color3
 import com.example.rbx.model.NormalId
 import com.example.rbx.model.RbxMaterial
 import com.example.rbx.model.UDim2
 import com.example.rbx.model.Vec3
+import com.example.rbx.parser.DracoAndCsgDecoder
 import com.example.rbx.parser.Lz4BlockDecoder
 import com.example.rbx.parser.RbxPlaceLoader
 import com.example.rbx.parser.RbxlBinaryParser
 import com.example.rbx.parser.RobloxMeshDecoder
+import com.example.rbx.ui.parseRobloxRichText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -2691,6 +2695,584 @@ end)
 
         assertTrue("Unexpected Luau errors: $errors", errors.isEmpty())
         assertEquals("20|Space|Space|true|false", place.workspace.findFirstChild("SuiteOut")?.valueData)
+    }
+
+    @Test
+    fun testCompiledLuauBytecodeExecutionAndModuleRequire() {
+        // Encode two v4 Luau bytecode blobs:
+        // 1) ModuleScript returns { val = 42 } -> LOADN R0=42; RETURN R0, 2
+        val modBc = buildBytecodeV4(
+            strings = emptyList(),
+            insns = intArrayOf(
+                encodeAbc(4, 0, 42, 0),    // LOADN R0 = 42
+                encodeAbc(22, 0, 2, 0)     // RETURN R0, 1 result (B = 2)
+            ),
+            constants = emptyList()
+        )
+        // 2) Main Script: GETGLOBAL R0 = K0 ("_G"); LOADK R1 = K1 (100); ADDK R2 = R1 + K2 (7); SETTABLEKS R2 -> R0[K3 "VmSum"]; RETURN
+        val mainBc = buildBytecodeV4(
+            strings = listOf("_G", "VmSum"),
+            insns = intArrayOf(
+                encodeAbc(7, 0, 0, 0), 0,  // GETGLOBAL R0, K0 ("_G")
+                encodeAbc(5, 1, 1, 0),     // LOADK R1, K1 (100.0)
+                encodeAbc(39, 2, 1, 2),    // ADDK R2, R1, K2 (7.0) -> R2 = 107
+                encodeAbc(16, 2, 0, 0), 3, // SETTABLEKS R2, R0, K3 ("VmSum")
+                encodeAbc(22, 0, 1, 0)     // RETURN 0
+            ),
+            constants = listOf(
+                Pair(3, 1),        // K0: Str(1 -> "_G")
+                Pair(2, 100.0),    // K1: Num(100.0)
+                Pair(2, 7.0),      // K2: Num(7.0)
+                Pair(3, 2)         // K3: Str(2 -> "VmSum")
+            )
+        )
+
+        val modDecoded = LuauBytecodeVm.decode(modBc)
+        assertNotNull(modDecoded)
+        val mainDecoded = LuauBytecodeVm.decode(mainBc)
+        assertNotNull(mainDecoded)
+
+        val modB64 = java.util.Base64.getEncoder().encodeToString(modBc)
+        val mainB64 = java.util.Base64.getEncoder().encodeToString(mainBc)
+
+        val xml = """
+            <roblox version="4">
+              <Item class="Workspace"><Properties><string name="Name">Workspace</string></Properties>
+                <Item class="ModuleScript">
+                  <Properties>
+                    <string name="Name">ByteMod</string>
+                    <BinaryString name="Bytecode">$modB64</BinaryString>
+                  </Properties>
+                </Item>
+                <Item class="Script">
+                  <Properties>
+                    <string name="Name">ByteMain</string>
+                    <BinaryString name="Bytecode">$mainB64</BinaryString>
+                  </Properties>
+                </Item>
+                <Item class="Script">
+                  <Properties>
+                    <string name="Name">BridgeReader</string>
+                    <ProtectedString name="Source"><![CDATA[
+local modVal = require(workspace:FindFirstChild("ByteMod"))
+local out = Instance.new("IntValue", workspace)
+out.Name = "BytecodeSum"
+out.Value = modVal + (_G.VmSum or 0)
+                    ]]></ProtectedString>
+                  </Properties>
+                </Item>
+              </Item>
+            </roblox>
+        """.trimIndent()
+        val place = RbxPlaceLoader.load("bc_vm", "Bytecode VM", ByteArrayInputStream(xml.toByteArray()))
+
+        val physics = PhysicsWorld(place)
+        val errors = mutableListOf<String>()
+        val runtime = LuauRuntime(place, physics, { lvl, src, msg ->
+            if (lvl == com.example.rbx.engine.ConsoleEntry.Level.ERROR) errors.add("$src: $msg")
+        })
+        runtime.startAllScripts()
+        runtime.stop()
+
+        assertTrue("Unexpected bytecode VM errors: $errors", errors.isEmpty())
+        assertEquals(149.0, (place.workspace.findFirstChild("BytecodeSum")?.valueData as? Number)?.toDouble() ?: -1.0, 0.01)
+    }
+
+    @Test
+    fun testSmoothVoxelTerrainDecodeManipulateCollideAndRaycast() {
+        // Build SmoothGrid "SGVD" chunk (0, 0, 0) with Grass solid slab + Water pool + MaterialColors
+        val sgOut = ByteArrayOutputStream()
+        sgOut.write("SGVD".toByteArray(StandardCharsets.US_ASCII))
+        val hdr = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
+        hdr.putInt(1) // chunkCount = 1
+        hdr.putInt(0); hdr.putInt(0); hdr.putInt(0) // cx=0, cy=0, cz=0
+        hdr.putInt(2) // 2 RLE runs
+        sgOut.write(hdr.array())
+        // Run 1: 64 Grass cells (ly=0, lz=0..3, lx=0..15)
+        sgOut.write(byteArrayOf(1, 255.toByte(), 64))
+        // Run 2: 32 Water cells (mat=4 = Water)
+        sgOut.write(byteArrayOf(4, 255.toByte(), 32))
+
+        val b64Smooth = java.util.Base64.getEncoder().encodeToString(sgOut.toByteArray())
+        val matColors = byteArrayOf(50, 180.toByte(), 60, 210.toByte(), 190.toByte(), 120, 100, 100, 100, 20, 130.toByte(), 220.toByte())
+        val b64Colors = java.util.Base64.getEncoder().encodeToString(matColors)
+
+        val xml = """
+            <roblox version="4">
+              <Item class="Workspace">
+                <Properties><string name="Name">Workspace</string></Properties>
+                <Item class="Terrain">
+                  <Properties>
+                    <string name="Name">Terrain</string>
+                    <BinaryString name="SmoothGrid">$b64Smooth</BinaryString>
+                    <BinaryString name="MaterialColors">$b64Colors</BinaryString>
+                  </Properties>
+                </Item>
+                <Item class="Script">
+                  <Properties>
+                    <string name="Name">TerrainScript</string>
+                    <ProtectedString name="Source"><![CDATA[
+local t = workspace.Terrain
+t:FillBlock(CFrame.new(12, 8, 12), Vector3.new(12, 8, 12), Enum.Material.Rock)
+t:FillBall(Vector3.new(32, 8, 12), 6, Enum.Material.Sand)
+local mats, occs = t:ReadVoxels(Region3.new(Vector3.new(8, 4, 8), Vector3.new(16, 12, 16)), 4)
+assert(mats[1][1][1] ~= nil and occs[1][1][1] >= 0)
+t:WriteVoxels(Region3.new(Vector3.new(40, 4, 40), Vector3.new(44, 8, 44)), 4, mats, occs)
+local hit = workspace:Raycast(Vector3.new(12, 30, 12), Vector3.new(0, -40, 0))
+local out = Instance.new("BoolValue", workspace)
+out.Name = "TerrainRayOk"
+out.Value = (hit ~= nil and hit.Instance == t and hit.Position.Y > 6)
+                    ]]></ProtectedString>
+                  </Properties>
+                </Item>
+              </Item>
+            </roblox>
+        """.trimIndent()
+
+        val place = RbxPlaceLoader.load("terrain_vox", "Voxel Terrain", ByteArrayInputStream(xml.toByteArray()))
+        val engine = place.terrainVoxelEngine
+        assertTrue(engine.hasVoxels)
+        val chunks = engine.getChunkMeshes()
+        assertTrue("Expected Surface Nets terrain chunks", chunks.isNotEmpty())
+        assertTrue("Expected solid geometry", chunks.any { it.solidIndices.isNotEmpty() })
+        assertTrue("Expected water geometry", chunks.any { it.waterIndices.isNotEmpty() })
+
+        val physics = PhysicsWorld(place)
+        val runtime = LuauRuntime(place, physics, { _, _, _ -> })
+        runtime.startAllScripts()
+        runtime.stop()
+
+        assertEquals(true, place.workspace.findFirstChild("TerrainRayOk")?.valueData)
+        // Sphere colliding into rock block at (12, 8, 12) should return upward pushout
+        val push = engine.collideSphere(Vec3(12f, 12.2f, 12f), 1.5f)
+        assertNotNull(push)
+        assertTrue(push!!.y > 0.05f)
+    }
+
+    @Test
+    fun testFileMeshV6DracoSkinningAndCsgPhysicsHulls() {
+        // Build FileMesh version 6.00 with COREMESH (sequential Draco) + SKINNING (2 bones)
+        val out = ByteArrayOutputStream()
+        out.write("version 6.00\n".toByteArray(StandardCharsets.US_ASCII))
+
+        // Draco sequential mesh payload (4 verts, 2 tris)
+        val draco = ByteArrayOutputStream()
+        draco.write("DRACO".toByteArray(StandardCharsets.US_ASCII))
+        draco.write(byteArrayOf(2, 2, 1, 0, 0, 0)) // major=2, minor=2, triMesh=1, seq=0, flags=0
+        draco.write(2) // numFaces = 2
+        draco.write(4) // numPoints = 4
+        draco.write(0) // SEQUENTIAL_COMPRESSED_INDICES (u8 since <256 verts)
+        draco.write(byteArrayOf(0, 1, 2, 0, 2, 3))
+        draco.write(1) // numAttrDecoders = 1
+        draco.write(0) // attrId=0 (POSITION)
+        draco.write(3) // 3 floats
+        val posBuf = ByteBuffer.allocate(4 * 12).order(ByteOrder.LITTLE_ENDIAN)
+        posBuf.putFloat(0f).putFloat(0f).putFloat(0f)
+        posBuf.putFloat(2f).putFloat(0f).putFloat(0f)
+        posBuf.putFloat(2f).putFloat(2f).putFloat(0f)
+        posBuf.putFloat(0f).putFloat(2f).putFloat(0f)
+        draco.write(posBuf.array())
+
+        val coreChunk = ByteArrayOutputStream()
+        val dracoBytes = draco.toByteArray()
+        val cb = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(dracoBytes.size)
+        coreChunk.write(cb.array())
+        coreChunk.write(dracoBytes)
+
+        fun writeChunkHdr(tag: String, ver: Int, payload: ByteArray) {
+            out.write(tag.padEnd(8, '\u0000').toByteArray(StandardCharsets.US_ASCII))
+            val h = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(ver).putInt(payload.size)
+            out.write(h.array())
+            out.write(payload)
+        }
+        writeChunkHdr("COREMESH", 2, coreChunk.toByteArray())
+
+        // SKINNING chunk for 4 verts + 1 bone ("Root")
+        val skinChunk = ByteArrayOutputStream()
+        skinChunk.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(4).array())
+        repeat(4) {
+            skinChunk.write(byteArrayOf(0, 0, 0, 0, 255.toByte(), 0, 0, 0)) // bone 0, weight 1.0
+        }
+        skinChunk.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(1).putInt(5).array()) // 1 bone, namesSize=5
+        val boneBuf = ByteBuffer.allocate(60).order(ByteOrder.LITTLE_ENDIAN)
+        boneBuf.putInt(0) // nameIdx = 0
+        boneBuf.putShort(-1) // parentIndex
+        boneBuf.putShort(0) // lodParent
+        boneBuf.putFloat(0f) // culling
+        // Identity rot + zero pos bindPose
+        boneBuf.putFloat(1f).putFloat(0f).putFloat(0f)
+        boneBuf.putFloat(0f).putFloat(1f).putFloat(0f)
+        boneBuf.putFloat(0f).putFloat(0f).putFloat(1f)
+        boneBuf.putFloat(0f).putFloat(0f).putFloat(0f)
+        skinChunk.write(boneBuf.array())
+        skinChunk.write("Root\u0000".toByteArray(StandardCharsets.UTF_8))
+        writeChunkHdr("SKINNING", 1, skinChunk.toByteArray())
+
+        val mesh = RobloxMeshDecoder.decodeFileMesh(out.toByteArray())
+        assertNotNull(mesh)
+        assertNotNull(mesh!!.skinData)
+        assertEquals(6, mesh.indices.size)
+        assertEquals("Root", mesh.skinData!!.bones[0].name)
+
+        // Apply skeletal skinning with rotated child Bone "Root"
+        val meshPart = com.example.rbx.model.RbxInstance("mp", "MeshPart", "RigPart")
+        val bone = com.example.rbx.model.RbxInstance("b0", "Bone", "Root")
+        bone.cframe = CFrame.fromTranslation(0f, 5f, 0f)
+        meshPart.addChild(bone)
+        val deformed = DracoAndCsgDecoder.applySkeletalSkinning(mesh, meshPart)
+        assertTrue(deformed.boundsMax.y > 6.5f) // translated +5 along Y
+
+        // Build XOR-masked CSGPHS convex hull (box [-1..1]^3)
+        val csgRaw = ByteArrayOutputStream()
+        csgRaw.write("CSGPHS".toByteArray(StandardCharsets.US_ASCII))
+        csgRaw.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(2).putInt(1).array()) // ver=2, hullCount=1
+        val hullVerts = arrayOf(
+            Vec3(-1f, -1f, -1f), Vec3(1f, -1f, -1f), Vec3(1f, 1f, -1f), Vec3(-1f, 1f, -1f),
+            Vec3(-1f, -1f, 1f), Vec3(1f, -1f, 1f), Vec3(1f, 1f, 1f), Vec3(-1f, 1f, 1f)
+        )
+        val triIdx = intArrayOf(
+            0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7,
+            0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6,
+            0, 7, 3, 0, 4, 7, 1, 2, 6, 1, 6, 5
+        )
+        csgRaw.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(hullVerts.size).putInt(triIdx.size).array())
+        val hvBuf = ByteBuffer.allocate(hullVerts.size * 12).order(ByteOrder.LITTLE_ENDIAN)
+        hullVerts.forEach { v -> hvBuf.putFloat(v.x).putFloat(v.y).putFloat(v.z) }
+        csgRaw.write(hvBuf.array())
+        val hiBuf = ByteBuffer.allocate(triIdx.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+        triIdx.forEach { hiBuf.putInt(it) }
+        csgRaw.write(hiBuf.array())
+
+        val xorKey = intArrayOf(
+            86, 46, 110, 88, 49, 32, 48, 4, 52, 105, 12, 119, 12, 1, 94, 0,
+            26, 96, 55, 105, 29, 82, 43, 7, 79, 36, 89, 101, 83, 4, 122
+        )
+        val rawBytes = csgRaw.toByteArray()
+        val masked = ByteArray(rawBytes.size) { i -> (rawBytes[i].toInt() xor xorKey[i % xorKey.size]).toByte() }
+        val hulls = DracoAndCsgDecoder.decodeCsgPhysicsData(masked)
+        assertEquals(1, hulls.size)
+        val rayHit = DracoAndCsgDecoder.raycastConvexHullsLocal(Vec3(0f, 5f, 0f), Vec3(0f, -1f, 0f), hulls, 20f)
+        assertNotNull(rayHit)
+        assertEquals(4f, rayHit!!.first, 0.05f)
+        val push = DracoAndCsgDecoder.collideSphereWithHullsLocal(Vec3(0f, 1.3f, 0f), 0.6f, hulls)
+        assertNotNull(push)
+        assertEquals(0.3f, push!!.y, 0.05f)
+    }
+
+    @Test
+    fun testLuauPreemptiveYieldActorCollisionGroupsGuiTweensOrderedDsAndPlayers() {
+        val tempDir = java.nio.file.Files.createTempDirectory("bloxforge_adv_test").toFile()
+        try {
+            val xml = """
+                <roblox version="4">
+                  <Item class="Workspace">
+                    <Properties><string name="Name">Workspace</string></Properties>
+                    <Item class="Part">
+                      <Properties>
+                        <string name="Name">GhostWall</string>
+                        <bool name="Anchored">true</bool>
+                        <string name="CollisionGroup">Ghosts</string>
+                        <Vector3 name="size"><X>6</X><Y>6</Y><Z>2</Z></Vector3>
+                        <CoordinateFrame name="CFrame"><X>0</X><Y>3</Y><Z>-10</Z></CoordinateFrame>
+                      </Properties>
+                    </Item>
+                    <Item class="Part">
+                      <Properties>
+                        <string name="Name">SolidWall</string>
+                        <bool name="Anchored">true</bool>
+                        <Vector3 name="size"><X>6</X><Y>6</Y><Z>2</Z></Vector3>
+                        <CoordinateFrame name="CFrame"><X>0</X><Y>3</Y><Z>-20</Z></CoordinateFrame>
+                      </Properties>
+                    </Item>
+                    <Item class="Actor">
+                      <Properties><string name="Name">WorkerActor</string></Properties>
+                      <Item class="Script">
+                        <Properties>
+                          <string name="Name">ActorScript</string>
+                          <ProtectedString name="Source"><![CDATA[
+local actor = script.Parent
+actor:BindToMessageParallel("Compute", function(val)
+    task.synchronize()
+    _G.ActorResult = val * 3
+end)
+                          ]]></ProtectedString>
+                        </Properties>
+                      </Item>
+                    </Item>
+                    <Item class="Script">
+                      <Properties>
+                        <string name="Name">MainSuite</string>
+                        <ProtectedString name="Source"><![CDATA[
+local PhysicsService = game:GetService("PhysicsService")
+local TweenService = game:GetService("TweenService")
+local DataStoreService = game:GetService("DataStoreService")
+local Players = game:GetService("Players")
+local Rep = game:GetService("ReplicatedStorage")
+
+-- 1. Preemptive yielding across infinite loop without wait()
+_G.SpinTicks = 0
+task.spawn(function()
+    while true do
+        _G.SpinTicks += 1
+    end
+end)
+
+-- 2. %bxy and %f[set] Lua patterns
+local bal = string.match("fn(a(b)c) end", "%b()")
+local frontier = string.match("123abc456", "%f[%a]%a+")
+
+-- 3. CollisionGroup filtering on RaycastParams
+PhysicsService:RegisterCollisionGroup("Sensors")
+PhysicsService:RegisterCollisionGroup("Ghosts")
+PhysicsService:CollisionGroupSetCollidable("Sensors", "Ghosts", false)
+local rp = RaycastParams.new()
+rp.CollisionGroup = "Sensors"
+local rHit = workspace:Raycast(Vector3.new(0, 3, 0), Vector3.new(0, 0, -40), rp)
+local rayName = if rHit then rHit.Instance.Name else "NONE"
+
+-- 4. Actor SendMessage
+workspace:FindFirstChild("WorkerActor"):SendMessage("Compute", 14)
+
+-- 5. OrderedDataStore GetSortedAsync + Pages
+local ods = DataStoreService:GetOrderedDataStore("Ranks")
+ods:SetAsync("Alice", 50)
+ods:SetAsync("Bob", 120)
+ods:SetAsync("Cara", 90)
+local pages = ods:GetSortedAsync(false, 2)
+local topPage = pages:GetCurrentPage()
+
+-- 6. Virtual Player & RemoteEvent FireAllClients
+local bot = Players:CreateVirtualPlayer("Bot2")
+local clientPings = 0
+local ev = Instance.new("RemoteEvent", Rep)
+ev.Name = "Broadcast"
+ev.OnClientEvent:Connect(function(msg)
+    clientPings += 1
+end)
+ev:FireAllClients("hi")
+
+-- 7. GUI Tweening (UIStroke + UIScale)
+local sg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+local lbl = Instance.new("TextLabel", sg)
+local stroke = Instance.new("UIStroke", lbl)
+stroke.Thickness = 2
+local scale = Instance.new("UIScale", lbl)
+scale.Scale = 1
+TweenService:Create(stroke, TweenInfo.new(0.1), { Thickness = 6 }):Play()
+TweenService:Create(scale, TweenInfo.new(0.1), { Scale = 2 }):Play()
+
+task.delay(0.15, function()
+    local out = Instance.new("StringValue", workspace)
+    out.Name = "AdvOut"
+    out.Value = `{bal}|{frontier}|{rayName}|{_G.ActorResult}|{topPage[1].key}:{topPage[1].value}|{#Players:GetPlayers()}|{clientPings}|{stroke.Thickness >= 5}|{scale.Scale >= 1.9}|{_G.SpinTicks > 0}`
+end)
+                        ]]></ProtectedString>
+                      </Properties>
+                    </Item>
+                  </Item>
+                  <Item class="ReplicatedStorage"><Properties><string name="Name">ReplicatedStorage</string></Properties></Item>
+                </roblox>
+            """.trimIndent()
+
+            val place = RbxPlaceLoader.load("adv_luau", "Adv Luau", ByteArrayInputStream(xml.toByteArray()))
+            val physics = PhysicsWorld(place)
+            val errors = mutableListOf<String>()
+            val runtime = LuauRuntime(place, physics, { lvl, src, msg ->
+                if (lvl == com.example.rbx.engine.ConsoleEntry.Level.ERROR) errors.add("$src: $msg")
+            }, dataStoreDir = tempDir)
+            runtime.startAllScripts()
+            repeat(15) { runtime.step(0.016f) }
+            runtime.stop()
+
+            assertTrue("Unexpected errors: $errors", errors.isEmpty())
+            assertEquals(
+                "(a(b)c)|abc|SolidWall|42|Bob:120|2|1|true|true|true",
+                place.workspace.findFirstChild("AdvOut")?.valueData
+            )
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testExtendedPhysicsConstraintsRigidBodyTorqueAndCollisionGroups() {
+        val xml = """
+            <roblox version="4">
+              <Item class="Workspace">
+                <Properties><string name="Name">Workspace</string></Properties>
+                <Item class="Part" referent="FLOOR">
+                  <Properties>
+                    <string name="Name">Floor</string>
+                    <bool name="Anchored">true</bool>
+                    <Vector3 name="size"><X>100</X><Y>2</Y><Z>100</Z></Vector3>
+                    <CoordinateFrame name="CFrame"><X>0</X><Y>-1</Y><Z>0</Z></CoordinateFrame>
+                  </Properties>
+                </Item>
+                <Item class="Part" referent="GHOST_PAD">
+                  <Properties>
+                    <string name="Name">GhostPad</string>
+                    <bool name="Anchored">true</bool>
+                    <string name="CollisionGroup">Ghosts</string>
+                    <Vector3 name="size"><X>12</X><Y>2</Y><Z>12</Z></Vector3>
+                    <CoordinateFrame name="CFrame"><X>0</X><Y>4</Y><Z>0</Z></CoordinateFrame>
+                  </Properties>
+                </Item>
+                <Item class="Part" referent="SPINNER">
+                  <Properties>
+                    <string name="Name">TorqueBox</string>
+                    <bool name="Anchored">false</bool>
+                    <Vector3 name="size"><X>2</X><Y>2</Y><Z>2</Z></Vector3>
+                    <CoordinateFrame name="CFrame"><X>20</X><Y>10</Y><Z>0</Z></CoordinateFrame>
+                  </Properties>
+                  <Item class="Torque">
+                    <Properties>
+                      <string name="Name">SpinTorque</string>
+                      <Vector3 name="Torque"><X>0</X><Y>180</Y><Z>0</Z></Vector3>
+                    </Properties>
+                  </Item>
+                </Item>
+                <Item class="Part" referent="ANCHOR">
+                  <Properties>
+                    <string name="Name">Anchor</string>
+                    <bool name="Anchored">true</bool>
+                    <Vector3 name="size"><X>2</X><Y>2</Y><Z>2</Z></Vector3>
+                    <CoordinateFrame name="CFrame"><X>-20</X><Y>15</Y><Z>0</Z></CoordinateFrame>
+                  </Properties>
+                  <Item class="Attachment" referent="A0">
+                    <Properties><string name="Name">A0</string><Vector3 name="Position"><X>4</X><Y>0</Y><Z>0</Z></Vector3></Properties>
+                  </Item>
+                </Item>
+                <Item class="Part" referent="BOB">
+                  <Properties>
+                    <string name="Name">SocketBob</string>
+                    <bool name="Anchored">false</bool>
+                    <Vector3 name="size"><X>2</X><Y>2</Y><Z>2</Z></Vector3>
+                    <CoordinateFrame name="CFrame"><X>-10</X><Y>15</Y><Z>0</Z></CoordinateFrame>
+                  </Properties>
+                  <Item class="Attachment" referent="A1">
+                    <Properties><string name="Name">A1</string><Vector3 name="Position"><X>0</X><Y>0</Y><Z>0</Z></Vector3></Properties>
+                  </Item>
+                  <Item class="BallSocketConstraint">
+                    <Properties>
+                      <string name="Name">BallJoint</string>
+                      <Ref name="Attachment0">A0</Ref>
+                      <Ref name="Attachment1">A1</Ref>
+                    </Properties>
+                  </Item>
+                </Item>
+              </Item>
+            </roblox>
+        """.trimIndent()
+
+        val place = RbxPlaceLoader.load("rigid", "Rigid Constraints", ByteArrayInputStream(xml.toByteArray()))
+        place.setCollisionGroupsCollidable("Default", "Ghosts", false)
+        val physics = PhysicsWorld(place)
+        repeat(20) { physics.step(0.016f, 0f, 0f, 0f, false, false) }
+
+        val spinner = place.workspace.findFirstChild("TorqueBox")!!
+        val bob = place.workspace.findFirstChild("SocketBob")!!
+        val anchor = place.workspace.findFirstChild("Anchor")!!
+
+        // Torque should impart positive angular velocity around Y
+        assertTrue("Expected positive Y rotVelocity, got ${spinner.rotVelocity}", spinner.rotVelocity.y > 0.2f)
+        // Avatar drops past GhostPad since Default vs Ghosts is non-collidable (lands near Y=3.0 on Floor)
+        assertTrue("Avatar should pass through GhostPad cleanly, y=${physics.avatarPos.y}", physics.avatarPos.y < 4.5f)
+        // BallSocketConstraint pulls BOB from (-10, 15, 0) to pivot (-16, 15, 0) at distance 4.0 from ANCHOR
+        val dist = (bob.cframe.position - anchor.cframe.position).length()
+        assertTrue("Expected BallSocketConstraint to pull parts to pivot dist 4.0, dist=$dist", dist in 3.8f..4.2f)
+    }
+
+    @Test
+    fun testRichTextParserAndSurfaceTextureTiling() {
+        val annotated = parseRobloxRichText(
+            "<b>Bold</b> <font color=\"#FF0000\">Red</font>",
+            androidx.compose.ui.graphics.Color.White,
+            16f
+        )
+        assertEquals("Bold Red", annotated.text)
+        assertTrue(annotated.spanStyles.size >= 2)
+
+        val xml = """
+            <roblox version="4">
+              <Item class="Workspace"><Properties><string name="Name">Workspace</string></Properties>
+                <Item class="Part">
+                  <Properties><string name="Name">TiledPart</string></Properties>
+                  <Item class="Texture">
+                    <Properties>
+                      <string name="Name">BrickTex</string>
+                      <Content name="Texture"><url>rbxassetid://555</url></Content>
+                      <float name="StudsPerTileU">4.5</float>
+                      <float name="StudsPerTileV">3.0</float>
+                      <float name="OffsetStudsU">1.2</float>
+                      <token name="Face">1</token>
+                    </Properties>
+                  </Item>
+                </Item>
+              </Item>
+            </roblox>
+        """.trimIndent()
+        val place = RbxPlaceLoader.load("tex", "Tex Tile", ByteArrayInputStream(xml.toByteArray()))
+        val part = place.workspace.findFirstChild("TiledPart")!!
+        val texInfo = part.resolveEffectiveSurfaceTexInfo()
+        assertNotNull(texInfo)
+        assertEquals(4.5f, texInfo!!.studsPerTileU, 0.01f)
+        assertEquals(3.0f, texInfo.studsPerTileV, 0.01f)
+        assertEquals(1.2f, texInfo.offsetStudsU, 0.01f)
+        assertEquals(1, texInfo.faceToken)
+    }
+
+    private fun encodeAbc(op: Int, a: Int, b: Int, c: Int): Int =
+        (op and 0xFF) or ((a and 0xFF) shl 8) or ((b and 0xFF) shl 16) or ((c and 0xFF) shl 24)
+
+    private fun buildBytecodeV4(
+        strings: List<String>,
+        insns: IntArray,
+        constants: List<Pair<Int, Any?>>
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        fun writeVarInt(v: Int) {
+            var n = v
+            while (true) {
+                if ((n and 0x7F.inv()) == 0) {
+                    out.write(n)
+                    return
+                }
+                out.write((n and 0x7F) or 0x80)
+                n = n ushr 7
+            }
+        }
+        out.write(4) // version 4
+        out.write(1) // typesVersion 1
+        writeVarInt(strings.size)
+        for (s in strings) {
+            val sb = s.toByteArray(StandardCharsets.UTF_8)
+            writeVarInt(sb.size)
+            out.write(sb)
+        }
+        writeVarInt(1) // 1 proto
+        out.write(16) // maxStack
+        out.write(0) // numParams
+        out.write(0) // numUpvals
+        out.write(0) // isVararg
+        out.write(0) // flags
+        writeVarInt(0) // typeSize
+        writeVarInt(insns.size)
+        val ib = ByteBuffer.allocate(insns.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+        insns.forEach { ib.putInt(it) }
+        out.write(ib.array())
+        writeVarInt(constants.size)
+        for ((tag, value) in constants) {
+            out.write(tag)
+            when (tag) {
+                2 -> out.write(ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble((value as Number).toDouble()).array())
+                3 -> writeVarInt(value as Int)
+            }
+        }
+        writeVarInt(0) // childProtos
+        out.write(0) // debugInfo absent
+        out.write(0) // lineInfo absent
+        writeVarInt(0) // mainProtoId = 0
+        return out.toByteArray()
     }
 
     private fun writeChunk(out: ByteArrayOutputStream, name: String, payload: ByteArray) {

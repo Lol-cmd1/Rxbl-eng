@@ -232,14 +232,35 @@ class RbxAssetManager(private val context: Context) {
         failedKeys.add(assetId)
     }
 
+    @Volatile var robloxCookie: String = ""
+    @Volatile var openCloudApiKey: String = ""
+
+    fun configureAuth(cookie: String, apiKey: String = "") {
+        val cleanedCookie = cookie.trim()
+        val cleanedKey = apiKey.trim()
+        if (cleanedCookie != robloxCookie || cleanedKey != openCloudApiKey) {
+            robloxCookie = cleanedCookie
+            openCloudApiKey = cleanedKey
+            failedKeys.clear()
+        }
+    }
+
     private fun fetchFromPublicCdn(assetId: String): ByteArray? {
         return runCatching {
             val url = "https://assetdelivery.roblox.com/v1/asset/?id=$assetId"
-            val req = Request.Builder()
+            val builder = Request.Builder()
                 .url(url)
                 .header("User-Agent", "Roblox/WinInet")
-                .build()
-            httpClient.newCall(req).execute().use { resp ->
+            val cookie = robloxCookie.trim()
+            if (cookie.isNotEmpty()) {
+                val cookieHdr = if (cookie.startsWith(".ROBLOSECURITY=")) cookie else ".ROBLOSECURITY=$cookie"
+                builder.header("Cookie", cookieHdr)
+            }
+            val apiKey = openCloudApiKey.trim()
+            if (apiKey.isNotEmpty()) {
+                builder.header("x-api-key", apiKey)
+            }
+            httpClient.newCall(builder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@runCatching null
                 val bodyBytes = resp.body?.bytes() ?: return@runCatching null
                 // Some endpoints return a JSON descriptor with { "location": "https://..." }
@@ -255,6 +276,28 @@ class RbxAssetManager(private val context: Context) {
                     return@runCatching null
                 }
                 bodyBytes
+            }
+        }.getOrNull()
+    }
+
+    fun fetchRobloxJson(url: String): JSONObject? {
+        return runCatching {
+            val builder = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Roblox/WinInet")
+            val cookie = robloxCookie.trim()
+            if (cookie.isNotEmpty()) {
+                val cookieHdr = if (cookie.startsWith(".ROBLOSECURITY=")) cookie else ".ROBLOSECURITY=$cookie"
+                builder.header("Cookie", cookieHdr)
+            }
+            val apiKey = openCloudApiKey.trim()
+            if (apiKey.isNotEmpty()) {
+                builder.header("x-api-key", apiKey)
+            }
+            httpClient.newCall(builder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val text = resp.body?.string() ?: return@runCatching null
+                JSONObject(text)
             }
         }.getOrNull()
     }

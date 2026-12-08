@@ -28,7 +28,19 @@ class RbxAudioEngine(
     private val failedSoundIds = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile var masterVolume: Float = 0.8f
+        set(value) {
+            field = value
+            dspMixer.masterVolume = value
+        }
     @Volatile var isPaused: Boolean = false
+        set(value) {
+            field = value
+            dspMixer.isPaused = value
+        }
+
+    val dspMixer = AudioDspMixer()
+    private var prevListenerPos: Vec3 = Vec3.ZERO
+    private var hasPrevListener = false
 
     private val footstepSamples = buildFootstepPcm()
     private val jumpSamples = buildJumpPcm()
@@ -36,13 +48,34 @@ class RbxAudioEngine(
     private val deathSamples = buildDeathPcm()
     private val clickSamples = buildClickPcm()
 
-    fun syncSounds(sounds: List<RbxInstance>, cameraPos: Vec3) {
+    fun syncSounds(
+        sounds: List<RbxInstance>,
+        cameraPos: Vec3,
+        cameraRight: Vec3 = Vec3(1f, 0f, 0f),
+        dt: Float = 0.016f,
+        root: RbxInstance? = null
+    ) {
         if (isPaused || masterVolume <= 0.01f) {
             players.values.forEach { mp ->
                 runCatching { if (mp.isPlaying) mp.pause() }
             }
+            dspMixer.updateScene(cameraPos, cameraRight, Vec3.ZERO, emptyList())
             return
         }
+
+        val listenerVel = if (hasPrevListener && dt > 1e-4f) {
+            (cameraPos - prevListenerPos) * (1f / dt)
+        } else Vec3.ZERO
+        prevListenerPos = cameraPos
+        hasPrevListener = true
+
+        val listenerNode = root?.getDescendants()?.firstOrNull { it.className == "AudioListener" }
+        val effectivePos = listenerNode?.parent?.takeIf { it.isBasePart }?.cframe?.position ?: cameraPos
+        val dspSnapshots = AudioGraphCollector.collectDspSnapshots(sounds, root)
+        if (dspSnapshots.isNotEmpty()) {
+            dspMixer.startIfNeeded()
+        }
+        dspMixer.updateScene(effectivePos, cameraRight, listenerVel, dspSnapshots)
 
         for (sound in sounds) {
             if (!sound.soundPlaying || sound.soundId.isBlank()) {
@@ -60,11 +93,35 @@ class RbxAudioEngine(
                 continue
             }
 
-            val spatialGain = computeSpatialGain(sound, cameraPos)
-            val vol = (sound.soundVolume * masterVolume * spatialGain).coerceIn(0f, 1f)
+            val groupVol = sound.soundGroup?.soundVolume ?: 1f
+            val hostPart = sound.parent?.takeIf { it.isBasePart }
+            val (leftVol, rightVol) = if (hostPart != null) {
+                val toSrc = hostPart.cframe.position - effectivePos
+                val dist = toSrc.length()
+                val maxD = sound.rollOffMaxDistance.coerceAtLeast(10f)
+                if (dist >= maxD) {
+                    0f to 0f
+                } else {
+                    val atten = (1f - (dist / maxD)).coerceIn(0f, 1f) * sound.soundVolume * groupVol * masterVolume
+                    val dir = if (dist > 0.05f) toSrc / dist else Vec3.ZERO
+                    val pan = dir.dot(cameraRight).coerceIn(-1f, 1f)
+                    val l = (atten * (1f - pan * 0.5f)).coerceIn(0f, 1f)
+                    val r = (atten * (1f + pan * 0.5f)).coerceIn(0f, 1f)
+                    l to r
+                }
+            } else {
+                val v = (sound.soundVolume * groupVol * masterVolume).coerceIn(0f, 1f)
+                v to v
+            }
             runCatching {
-                mp.setVolume(vol, vol)
+                mp.setVolume(leftVol, rightVol)
                 mp.isLooping = sound.soundLooped
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && sound.soundPlaybackSpeed != 1f) {
+                    val params = mp.playbackParams
+                    if (kotlin.math.abs(params.speed - sound.soundPlaybackSpeed) > 0.05f) {
+                        mp.playbackParams = params.setSpeed(sound.soundPlaybackSpeed.coerceIn(0.25f, 3f))
+                    }
+                }
                 if (!mp.isPlaying) {
                     mp.start()
                 }
@@ -198,6 +255,7 @@ class RbxAudioEngine(
     }
 
     fun release() {
+        dspMixer.release()
         players.values.forEach { mp ->
             runCatching {
                 if (mp.isPlaying) mp.stop()

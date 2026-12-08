@@ -5,23 +5,30 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowColumn
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,6 +49,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -49,18 +57,29 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -69,18 +88,28 @@ import com.example.rbx.engine.ActivePromptUi
 import com.example.rbx.engine.EngineController
 import com.example.rbx.engine.EngineHudState
 import com.example.rbx.engine.RbxAssetManager
+import com.example.rbx.engine.ViewportFrameTextureCache
+import com.example.rbx.model.CFrame
+import com.example.rbx.model.Color3
 import com.example.rbx.model.RbxInstance
+import com.example.rbx.model.UDim2
+import com.example.rbx.model.Vec2
+import com.example.rbx.model.Vec3
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.tan
 
 /**
- * Renders live cloned PlayerGui ScreenGuis (ScrollingFrame, UIListLayout, UIGridLayout, UIPageLayout,
- * UITableLayout, UIAspectRatioConstraint, UIScale, UIGradient, UIPadding, TextBox, UICorner, UIStroke),
- * BillboardGuis, and perspective-projected 3D SurfaceGuis.
+ * Renders live cloned PlayerGui ScreenGuis (ScrollingFrame + AutomaticCanvasSize + Inertia,
+ * ViewportFrame 3D mini-scenes, RichText, UIListLayout + UIFlexItem, UIGridLayout, UIPageLayout,
+ * UITableLayout, UIAspectRatioConstraint, UISizeConstraint, UIScale, UIGradient, UIPadding,
+ * TextBox, UICorner, unclipped UIStroke, guiRotation), BillboardGuis, and perspective-projected
+ * 3D SurfaceGuis.
  */
 @Composable
 fun ExperienceGuiOverlay(
@@ -231,13 +260,17 @@ private fun GuiNodeRenderer(
     assetManager: RbxAssetManager,
     revision: Int,
     overrideWidthPx: Float? = null,
-    overrideHeightPx: Float? = null
+    overrideHeightPx: Float? = null,
+    flexModifier: Modifier = Modifier,
+    flexHorizontal: Boolean = false,
+    flexVertical: Boolean = false
 ) {
     if (!inst.guiVisible) return
 
     val uiScaleChild = inst.findFirstChildOfClass("UIScale")
     val scaleFactor = (uiScaleChild?.uiScale ?: 1f).coerceIn(0.1f, 5f)
     val aspectChild = inst.findFirstChildOfClass("UIAspectRatioConstraint")
+    val sizeConstraintChild = inst.findFirstChildOfClass("UISizeConstraint")
 
     var wPx = overrideWidthPx
         ?: (inst.guiSize.xScale * parentWidthPx + inst.guiSize.xOffset * density).coerceAtLeast(1f)
@@ -245,13 +278,31 @@ private fun GuiNodeRenderer(
         ?: (inst.guiSize.yScale * parentHeightPx + inst.guiSize.yOffset * density).coerceAtLeast(1f)
 
     if (aspectChild != null) {
-        val ratio = aspectChild.aspectRatio.coerceIn(0.1f, 10f)
-        if (wPx / hPx > ratio) {
-            wPx = hPx * ratio
+        val ratio = aspectChild.aspectRatio.coerceIn(0.05f, 20f)
+        if (aspectChild.aspectType.equals("ScaleWithParentSize", ignoreCase = true)) {
+            if (aspectChild.dominantAxis.equals("Height", ignoreCase = true)) {
+                wPx = hPx * ratio
+            } else {
+                hPx = wPx / ratio
+            }
         } else {
-            hPx = wPx / ratio
+            if (wPx / hPx > ratio) {
+                wPx = hPx * ratio
+            } else {
+                hPx = wPx / ratio
+            }
         }
     }
+
+    if (sizeConstraintChild != null) {
+        val minW = (sizeConstraintChild.minSize.x * density).coerceAtLeast(1f)
+        val maxW = (sizeConstraintChild.maxSize.x * density).coerceAtLeast(minW)
+        val minH = (sizeConstraintChild.minSize.y * density).coerceAtLeast(1f)
+        val maxH = (sizeConstraintChild.maxSize.y * density).coerceAtLeast(minH)
+        wPx = wPx.coerceIn(minW, maxW)
+        hPx = hPx.coerceIn(minH, maxH)
+    }
+
     wPx *= scaleFactor
     hPx *= scaleFactor
 
@@ -301,27 +352,100 @@ private fun GuiNodeRenderer(
     val isButton = inst.className == "TextButton" || inst.className == "ImageButton"
 
     var mod: Modifier = if (inManagedLayout) {
-        Modifier
+        flexModifier
     } else {
         Modifier.offset { IntOffset(xPx.roundToInt(), yPx.roundToInt()) }
     }
 
-    mod = mod
-        .size(width = (wPx / density).dp, height = (hPx / density).dp)
-        .let { if (isButton) it.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp) else it }
-        .clip(shape)
-        .background(bgBrush, shape)
+    mod = when {
+        flexHorizontal && flexVertical -> mod
+        flexHorizontal -> mod.height((hPx / density).dp)
+        flexVertical -> mod.width((wPx / density).dp)
+        else -> mod.size(width = (wPx / density).dp, height = (hPx / density).dp)
+    }
 
-    if (strokeChild != null) {
-        mod = mod.border(
-            BorderStroke(strokeChild.strokeThickness.dp, Color(strokeChild.strokeColor.toIntArgb())),
-            shape
-        )
+    val isCanvasGroup = inst.className == "CanvasGroup"
+    val dragDetector = inst.findFirstChildOfClass("DragDetector")?.takeIf { it.dragEnabled }
+
+    mod = mod
+        .let { if (isButton) it.defaultMinSize(minWidth = 48.dp, minHeight = 48.dp) else it }
+        .let {
+            if (isCanvasGroup || abs(inst.guiRotation) > 0.05f) {
+                it.graphicsLayer {
+                    if (abs(inst.guiRotation) > 0.05f) rotationZ = inst.guiRotation
+                    if (isCanvasGroup) {
+                        alpha = (1f - inst.groupTransparency).coerceIn(0f, 1f)
+                        compositingStrategy = CompositingStrategy.Offscreen
+                    }
+                }
+            } else it
+        }
+        .let {
+            if (isCanvasGroup && inst.groupColor != Color3.WHITE) {
+                val tint = Color(inst.groupColor.toIntArgb())
+                it.drawWithContent {
+                    drawContent()
+                    drawRect(color = tint, blendMode = BlendMode.Modulate)
+                }
+            } else it
+        }
+
+    // Apply border/UIStroke before inner clipping so strokes remain crisp and unclipped on rotated/clipped frames
+    val strokeAsBorder = strokeChild != null &&
+        (strokeChild.applyStrokeMode.equals("Border", ignoreCase = true) ||
+            inst.className !in setOf("TextLabel", "TextButton", "TextBox"))
+    if (strokeAsBorder && strokeChild != null) {
+        val strokeAlpha = (1f - strokeChild.strokeTransparency).coerceIn(0f, 1f)
+        if (strokeAlpha > 0.01f) {
+            mod = mod.border(
+                BorderStroke(strokeChild.strokeThickness.dp, Color(strokeChild.strokeColor.toIntArgb()).copy(alpha = strokeAlpha)),
+                shape
+            )
+        }
     } else if (inst.borderSizePixel > 0 && bgAlpha > 0.05f && cornerChild == null) {
         mod = mod.border(
-            BorderStroke(1.dp, Color(0x44000000)),
+            BorderStroke(inst.borderSizePixel.coerceIn(1, 6).dp, Color(inst.borderColor.toIntArgb()).copy(alpha = 0.72f)),
             shape
         )
+    }
+
+    mod = if (inst.clipsDescendants || cornerChild != null) {
+        mod.clip(shape).background(bgBrush, shape)
+    } else {
+        mod.background(bgBrush, shape)
+    }
+
+    if (dragDetector != null) {
+        mod = mod.pointerInput(dragDetector.id, parentWidthPx, parentHeightPx) {
+            detectDragGestures(
+                onDragStart = {
+                    controller.fireDragDetectorEvent(dragDetector.id, "DragStart", Vec2.ZERO)
+                },
+                onDragEnd = {
+                    controller.fireDragDetectorEvent(dragDetector.id, "DragEnd", Vec2.ZERO)
+                },
+                onDragCancel = {
+                    controller.fireDragDetectorEvent(dragDetector.id, "DragEnd", Vec2.ZERO)
+                },
+                onDrag = { change, dragAmount ->
+                    change.consume()
+                    val dxDp = (dragAmount.x / density).roundToInt()
+                    val dyDp = (dragAmount.y / density).roundToInt()
+                    val cur = inst.guiPosition
+                    inst.guiPosition = UDim2(
+                        xScale = cur.xScale,
+                        xOffset = cur.xOffset + dxDp,
+                        yScale = cur.yScale,
+                        yOffset = cur.yOffset + dyDp
+                    )
+                    controller.fireDragDetectorEvent(
+                        dragDetector.id,
+                        "DragContinue",
+                        Vec2(dragAmount.x / density, dragAmount.y / density)
+                    )
+                }
+            )
+        }
     }
 
     if (isButton) {
@@ -342,13 +466,18 @@ private fun GuiNodeRenderer(
         contentAlignment = Alignment.Center,
         modifier = mod
     ) {
+        // 3D ViewportFrame preview scene
+        if (inst.className == "ViewportFrame") {
+            ViewportFrameContent(inst = inst, revision = revision)
+        }
+
         // Image content
         if ((inst.className == "ImageLabel" || inst.className == "ImageButton") && inst.imageUrl.isNotBlank()) {
             val bmp = remember(inst.imageUrl, revision) {
                 assetManager.normalizeAssetId(inst.imageUrl)?.let { assetManager.decodedBitmaps[it] }
             }
             if (bmp != null) {
-                val imgTint = if (inst.imageColor != com.example.rbx.model.Color3.WHITE) {
+                val imgTint = if (inst.imageColor != Color3.WHITE) {
                     ColorFilter.tint(Color(inst.imageColor.toIntArgb()), BlendMode.Modulate)
                 } else null
                 Image(
@@ -362,7 +491,7 @@ private fun GuiNodeRenderer(
             }
         }
 
-        // Static text content (TextLabel / TextButton)
+        // Static / RichText text content (TextLabel / TextButton)
         if (inst.className == "TextLabel" || inst.className == "TextButton") {
             val fontSizeSp = if (inst.textScaled) {
                 ((hPx / density) * 0.42f).coerceIn(8f, 44f)
@@ -370,64 +499,104 @@ private fun GuiNodeRenderer(
                 (inst.textSize * scaleFactor).coerceIn(6f, 96f)
             }
             val textAlpha = (1f - inst.textTransparency).coerceIn(0f, 1f)
-            Text(
-                text = inst.labelText,
-                color = Color(inst.textColor.toIntArgb()).copy(alpha = textAlpha),
-                fontSize = fontSizeSp.sp,
-                fontWeight = if (isButton) FontWeight.Bold else FontWeight.SemiBold,
-                textAlign = TextAlign.Center,
-                maxLines = if (inst.textWrapped) 6 else 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = if (wPx / density > 44f) 6.dp else 2.dp)
-            )
+            val baseColor = Color(inst.textColor.toIntArgb()).copy(alpha = textAlpha)
+            val contextualStroke = strokeChild?.takeIf { !it.applyStrokeMode.equals("Border", ignoreCase = true) }
+            val textShadow = contextualStroke?.let { sc ->
+                val sa = (1f - sc.strokeTransparency).coerceIn(0f, 1f)
+                Shadow(
+                    color = Color(sc.strokeColor.toIntArgb()).copy(alpha = sa),
+                    offset = Offset(0f, 1f),
+                    blurRadius = (sc.strokeThickness * 2f).coerceIn(1f, 8f)
+                )
+            }
+            val textMod = Modifier.padding(horizontal = if (wPx / density > 44f) 6.dp else 2.dp)
+            if (inst.richText) {
+                val annotated = remember(inst.labelText, baseColor, fontSizeSp) {
+                    parseRobloxRichText(inst.labelText, baseColor, fontSizeSp)
+                }
+                Text(
+                    text = annotated,
+                    color = baseColor,
+                    fontSize = fontSizeSp.sp,
+                    style = TextStyle(shadow = textShadow),
+                    fontWeight = if (isButton) FontWeight.Bold else FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    maxLines = if (inst.textWrapped) 8 else 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = textMod
+                )
+            } else {
+                Text(
+                    text = inst.labelText,
+                    color = baseColor,
+                    fontSize = fontSizeSp.sp,
+                    style = TextStyle(shadow = textShadow),
+                    fontWeight = if (isButton) FontWeight.Bold else FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    maxLines = if (inst.textWrapped) 6 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = textMod
+                )
+            }
         }
 
-        // Interactive TextBox (BasicTextField synced with Luau Focused/FocusLost/Text)
+        // Interactive TextBox (BasicTextField synced with Luau Focused/FocusLost/Text + cursor/selection preservation)
         if (inst.className == "TextBox") {
             val focusManager = LocalFocusManager.current
-            var textValue by remember(inst.id, revision, inst.labelText) {
-                mutableStateOf(inst.labelText)
+            var fieldValue by remember(inst.id) {
+                mutableStateOf(TextFieldValue(inst.labelText))
+            }
+            LaunchedEffect(revision, inst.labelText) {
+                if (fieldValue.text != inst.labelText) {
+                    fieldValue = fieldValue.copy(text = inst.labelText)
+                }
             }
             var hadFocus by remember(inst.id) { mutableStateOf(false) }
             val safeTag = "gui_textbox_${inst.name.lowercase().replace(Regex("[^a-z0-9]+"), "_")}"
+            val isMultiLine = inst.textWrapped
 
             BasicTextField(
-                value = textValue,
+                value = fieldValue,
                 onValueChange = { next ->
                     if (inst.textEditable) {
-                        textValue = next
-                        controller.updateTextBoxText(inst.id, next)
+                        fieldValue = next
+                        controller.updateTextBoxText(inst.id, next.text)
                     }
                 },
                 enabled = inst.textEditable,
-                singleLine = !inst.textWrapped,
+                singleLine = !isMultiLine,
+                maxLines = if (isMultiLine) 12 else 1,
                 textStyle = TextStyle(
                     color = Color(inst.textColor.toIntArgb()),
                     fontSize = (inst.textSize * scaleFactor).coerceIn(8f, 48f).sp,
                     textAlign = TextAlign.Start
                 ),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardOptions = KeyboardOptions(
+                    imeAction = if (isMultiLine) ImeAction.Default else ImeAction.Done
+                ),
                 keyboardActions = KeyboardActions(
                     onDone = {
-                        focusManager.clearFocus()
-                        controller.fireTextBoxFocusLost(inst.id, enterPressed = true)
-                        hadFocus = false
+                        if (!isMultiLine) {
+                            focusManager.clearFocus()
+                            controller.fireTextBoxFocusLost(inst.id, enterPressed = true)
+                            hadFocus = false
+                        }
                     }
                 ),
                 cursorBrush = SolidColor(Color(inst.textColor.toIntArgb())),
                 decorationBox = { inner ->
                     Box(
-                        contentAlignment = Alignment.CenterStart,
+                        contentAlignment = if (isMultiLine) Alignment.TopStart else Alignment.CenterStart,
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
                     ) {
-                        if (textValue.isEmpty() && inst.placeholderText.isNotEmpty()) {
+                        if (fieldValue.text.isEmpty() && inst.placeholderText.isNotEmpty()) {
                             Text(
                                 text = inst.placeholderText,
                                 color = Color(inst.placeholderColor.toIntArgb()),
                                 fontSize = (inst.textSize * scaleFactor).coerceIn(8f, 48f).sp,
-                                maxLines = 1,
+                                maxLines = if (isMultiLine) 4 else 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
@@ -441,8 +610,8 @@ private fun GuiNodeRenderer(
                     .onFocusChanged { focusState ->
                         if (focusState.isFocused && !hadFocus) {
                             hadFocus = true
-                            if (inst.clearTextOnFocus && textValue.isNotEmpty()) {
-                                textValue = ""
+                            if (inst.clearTextOnFocus && fieldValue.text.isNotEmpty()) {
+                                fieldValue = TextFieldValue("")
                                 controller.updateTextBoxText(inst.id, "")
                             }
                             controller.fireTextBoxFocused(inst.id)
@@ -470,14 +639,45 @@ private fun GuiNodeRenderer(
                 )
 
             if (inst.className == "ScrollingFrame" && inst.scrollingEnabled) {
-                val canvasWPx = max(innerW, inst.canvasSize.xScale * innerW + inst.canvasSize.xOffset * density)
-                val canvasHPx = max(innerH, inst.canvasSize.yScale * innerH + inst.canvasSize.yOffset * density)
+                var canvasWPx = max(innerW, inst.canvasSize.xScale * innerW + inst.canvasSize.xOffset * density)
+                var canvasHPx = max(innerH, inst.canvasSize.yScale * innerH + inst.canvasSize.yOffset * density)
+
+                if (!inst.automaticCanvasSize.equals("None", ignoreCase = true)) {
+                    val autoExt = estimateAutoCanvasExtentPx(
+                        children = visualChildren,
+                        innerW = innerW,
+                        innerH = innerH,
+                        density = density,
+                        listLayout = listLayout,
+                        gridLayout = gridLayout
+                    )
+                    if (inst.automaticCanvasSize.contains("X", ignoreCase = true)) {
+                        canvasWPx = max(innerW, autoExt.first)
+                    }
+                    if (inst.automaticCanvasSize.contains("Y", ignoreCase = true)) {
+                        canvasHPx = max(innerH, autoExt.second)
+                    }
+                }
+
                 val needVert = canvasHPx > innerH + 2f || listLayout?.fillDirectionVertical == true || gridLayout != null
                 val needHoriz = canvasWPx > innerW + 2f || (listLayout != null && !listLayout.fillDirectionVertical)
 
+                val vScrollState = rememberScrollState((inst.canvasPosition.y * density).roundToInt().coerceAtLeast(0))
+                val hScrollState = rememberScrollState((inst.canvasPosition.x * density).roundToInt().coerceAtLeast(0))
+
+                LaunchedEffect(vScrollState.value, hScrollState.value) {
+                    inst.canvasPosition = Vec2(hScrollState.value / density, vScrollState.value / density)
+                }
+                LaunchedEffect(revision) {
+                    val targetY = (inst.canvasPosition.y * density).roundToInt().coerceAtLeast(0)
+                    val targetX = (inst.canvasPosition.x * density).roundToInt().coerceAtLeast(0)
+                    if (abs(targetY - vScrollState.value) > 4) vScrollState.scrollTo(targetY)
+                    if (abs(targetX - hScrollState.value) > 4) hScrollState.scrollTo(targetX)
+                }
+
                 var scrollMod = contentModifier
-                if (needVert) scrollMod = scrollMod.verticalScroll(rememberScrollState())
-                if (needHoriz) scrollMod = scrollMod.horizontalScroll(rememberScrollState())
+                if (needVert) scrollMod = scrollMod.verticalScroll(vScrollState)
+                if (needHoriz) scrollMod = scrollMod.horizontalScroll(hScrollState)
 
                 Box(modifier = scrollMod) {
                     Box(
@@ -520,6 +720,337 @@ private fun GuiNodeRenderer(
             }
         }
     }
+}
+
+private fun estimateAutoCanvasExtentPx(
+    children: List<RbxInstance>,
+    innerW: Float,
+    innerH: Float,
+    density: Float,
+    listLayout: RbxInstance?,
+    gridLayout: RbxInstance?
+): Pair<Float, Float> {
+    if (gridLayout != null) {
+        val cellW = (gridLayout.cellSize.xScale * innerW + gridLayout.cellSize.xOffset * density).coerceAtLeast(24f)
+        val cellH = (gridLayout.cellSize.yScale * innerH + gridLayout.cellSize.yOffset * density).coerceAtLeast(24f)
+        val padX = (gridLayout.cellPadding.xScale * innerW + gridLayout.cellPadding.xOffset * density).coerceAtLeast(0f)
+        val padY = (gridLayout.cellPadding.yScale * innerH + gridLayout.cellPadding.yOffset * density).coerceAtLeast(0f)
+        val cols = max(1, ((innerW + padX) / (cellW + padX)).toInt())
+        val rows = (children.size + cols - 1) / cols
+        return innerW to (rows * cellH + max(0, rows - 1) * padY)
+    }
+    if (listLayout != null) {
+        val padPx = listLayout.listPadding.resolve(if (listLayout.fillDirectionVertical) innerH else innerW, density).coerceAtLeast(0f)
+        var sumW = 0f
+        var sumH = 0f
+        var maxW = 0f
+        var maxH = 0f
+        for ((idx, c) in children.withIndex()) {
+            val cw = (c.guiSize.xScale * innerW + c.guiSize.xOffset * density).coerceAtLeast(1f)
+            val ch = (c.guiSize.yScale * innerH + c.guiSize.yOffset * density).coerceAtLeast(1f)
+            if (listLayout.fillDirectionVertical) {
+                sumH += ch + if (idx > 0) padPx else 0f
+                maxW = max(maxW, cw)
+            } else {
+                sumW += cw + if (idx > 0) padPx else 0f
+                maxH = max(maxH, ch)
+            }
+        }
+        return if (listLayout.fillDirectionVertical) maxW to sumH else sumW to maxH
+    }
+    var extX = 0f
+    var extY = 0f
+    for (c in children) {
+        val cw = (c.guiSize.xScale * innerW + c.guiSize.xOffset * density).coerceAtLeast(1f)
+        val ch = (c.guiSize.yScale * innerH + c.guiSize.yOffset * density).coerceAtLeast(1f)
+        val cx = c.guiPosition.xScale * innerW + c.guiPosition.xOffset * density - c.anchorPoint.x * cw
+        val cy = c.guiPosition.yScale * innerH + c.guiPosition.yOffset * density - c.anchorPoint.y * ch
+        extX = max(extX, cx + cw)
+        extY = max(extY, cy + ch)
+    }
+    return extX to extY
+}
+
+/**
+ * Live GPU-backed FBO ViewportFrame renderer with clean software 3D fallback when texture cache warms up.
+ */
+@Composable
+private fun ViewportFrameContent(inst: RbxInstance, revision: Int) {
+    val glBitmap = ViewportFrameTextureCache.bitmaps[inst.id]
+    if (glBitmap != null) {
+        Image(
+            bitmap = glBitmap.asImageBitmap(),
+            contentDescription = inst.name,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+        return
+    }
+
+    val parts = remember(inst.id, revision) {
+        inst.getDescendants().filter { it.isBasePart && it.transparency < 0.99f }
+    }
+    if (parts.isEmpty()) return
+
+    val camInst = inst.currentCamera ?: inst.findFirstChildOfClass("Camera")
+    val fovDeg = (camInst?.lightAngle ?: 55f).coerceIn(15f, 110f)
+
+    val camCf = remember(camInst?.cframe, parts, revision) {
+        if (camInst != null && camInst.cframe != CFrame.IDENTITY) {
+            camInst.cframe
+        } else {
+            var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE; var minZ = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE; var maxZ = -Float.MAX_VALUE
+            for (p in parts) {
+                val pos = p.cframe.position
+                val r = p.size.length() * 0.5f
+                minX = min(minX, pos.x - r); minY = min(minY, pos.y - r); minZ = min(minZ, pos.z - r)
+                maxX = max(maxX, pos.x + r); maxY = max(maxY, pos.y + r); maxZ = max(maxZ, pos.z + r)
+            }
+            val center = Vec3((minX + maxX) * 0.5f, (minY + maxY) * 0.5f, (minZ + maxZ) * 0.5f)
+            val span = Vec3(maxX - minX, maxY - minY, maxZ - minZ).length().coerceAtLeast(2f)
+            CFrame.lookAt(center + Vec3(span * 0.72f, span * 0.45f, span * 0.92f), center)
+        }
+    }
+
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        if (w <= 2f || h <= 2f) return@Canvas
+        val focal = (h * 0.5f) / tan(Math.toRadians(fovDeg * 0.5)).toFloat().coerceAtLeast(0.1f)
+        val sunDir = Vec3(0.45f, 0.78f, 0.43f).normalized()
+
+        data class ProjectedFace(
+            val depth: Float,
+            val p0: Offset,
+            val p1: Offset,
+            val p2: Offset,
+            val p3: Offset,
+            val fill: Color
+        )
+
+        val faces = ArrayList<ProjectedFace>(parts.size * 6)
+        val cubeCorners = arrayOf(
+            Vec3(-0.5f, -0.5f, -0.5f), Vec3(0.5f, -0.5f, -0.5f),
+            Vec3(0.5f, 0.5f, -0.5f), Vec3(-0.5f, 0.5f, -0.5f),
+            Vec3(-0.5f, -0.5f, 0.5f), Vec3(0.5f, -0.5f, 0.5f),
+            Vec3(0.5f, 0.5f, 0.5f), Vec3(-0.5f, 0.5f, 0.5f)
+        )
+        val faceIdx = arrayOf(
+            intArrayOf(0, 3, 2, 1), // -Z
+            intArrayOf(4, 5, 6, 7), // +Z
+            intArrayOf(3, 7, 6, 2), // +Y
+            intArrayOf(0, 1, 5, 4), // -Y
+            intArrayOf(1, 2, 6, 5), // +X
+            intArrayOf(0, 4, 7, 3)  // -X
+        )
+        val faceNorms = arrayOf(
+            Vec3(0f, 0f, -1f), Vec3(0f, 0f, 1f),
+            Vec3(0f, 1f, 0f), Vec3(0f, -1f, 0f),
+            Vec3(1f, 0f, 0f), Vec3(-1f, 0f, 0f)
+        )
+
+        for (part in parts) {
+            val worldPts = Array(8) { i ->
+                val c = cubeCorners[i]
+                part.cframe.pointToWorldSpace(Vec3(c.x * part.size.x, c.y * part.size.y, c.z * part.size.z))
+            }
+            val alpha = (1f - part.transparency).coerceIn(0f, 1f)
+            for (f in 0 until 6) {
+                val fi = faceIdx[f]
+                val worldNorm = part.cframe.vectorToWorldSpace(faceNorms[f]).normalized()
+                val centroidW = (worldPts[fi[0]] + worldPts[fi[2]]) * 0.5f
+                val toCam = (camCf.position - centroidW).normalized()
+                if (worldNorm.dot(toCam) <= 0f) continue
+
+                val camPts = Array(4) { k -> camCf.pointToObjectSpace(worldPts[fi[k]]) }
+                if (camPts.any { -it.z <= 0.1f }) continue
+                val proj = Array(4) { k ->
+                    val cp = camPts[k]
+                    val z = -cp.z
+                    Offset(w * 0.5f + (cp.x / z) * focal, h * 0.5f - (cp.y / z) * focal)
+                }
+                val avgZ = -(camPts[0].z + camPts[1].z + camPts[2].z + camPts[3].z) * 0.25f
+                val shade = (0.42f + 0.58f * max(0f, worldNorm.dot(sunDir))).coerceIn(0.32f, 1.05f)
+                val fillCol = Color(
+                    (part.color.r * shade).coerceIn(0f, 1f),
+                    (part.color.g * shade).coerceIn(0f, 1f),
+                    (part.color.b * shade).coerceIn(0f, 1f),
+                    alpha
+                )
+                faces.add(ProjectedFace(avgZ, proj[0], proj[1], proj[2], proj[3], fillCol))
+            }
+        }
+
+        faces.sortByDescending { it.depth }
+        val path = Path()
+        for (face in faces) {
+            path.reset()
+            path.moveTo(face.p0.x, face.p0.y)
+            path.lineTo(face.p1.x, face.p1.y)
+            path.lineTo(face.p2.x, face.p2.y)
+            path.lineTo(face.p3.x, face.p3.y)
+            path.close()
+            drawPath(path, color = face.fill)
+            drawPath(path, color = Color(0x33000000), style = Stroke(width = 1f))
+        }
+    }
+}
+
+/**
+ * Parses nested Roblox RichText XML tags (<b>, <i>, <u>, <s>, <br/>, <uppercase>/<uc>, <smallcaps>/<sc>,
+ * <font color="..." size="..." face="..." weight="..." transparency="...">, <stroke>) into a styled AnnotatedString.
+ */
+internal fun parseRobloxRichText(raw: String, baseColor: Color, baseFontSizeSp: Float): AnnotatedString {
+    if (!raw.contains('<') && !raw.contains('&')) return AnnotatedString(raw)
+
+    data class TagFrame(val tag: String, val uppercase: Boolean = false, val smallCaps: Boolean = false)
+
+    return buildAnnotatedString {
+        val tagStack = ArrayList<TagFrame>()
+        var i = 0
+        val len = raw.length
+
+        fun decodeEntity(ent: String): String = when (ent) {
+            "&lt;" -> "<"
+            "&gt;" -> ">"
+            "&amp;" -> "&"
+            "&quot;" -> "\""
+            "&apos;" -> "'"
+            "&nbsp;" -> " "
+            else -> ent
+        }
+
+        while (i < len) {
+            val ch = raw[i]
+            if (ch == '<') {
+                val closeIdx = raw.indexOf('>', i + 1)
+                if (closeIdx > i) {
+                    val tagContent = raw.substring(i + 1, closeIdx).trim()
+                    val lower = tagContent.lowercase()
+                    when {
+                        lower == "br" || lower == "br/" || lower == "br /" -> append('\n')
+                        lower.startsWith("/") -> {
+                            val closeTag = lower.removePrefix("/").trim()
+                            val matchIdx = tagStack.indexOfLast { it.tag == closeTag }
+                            if (matchIdx >= 0) {
+                                while (tagStack.size > matchIdx) {
+                                    tagStack.removeAt(tagStack.size - 1)
+                                    runCatching { pop() }
+                                }
+                            } else if (tagStack.isNotEmpty()) {
+                                tagStack.removeAt(tagStack.size - 1)
+                                runCatching { pop() }
+                            }
+                        }
+                        else -> {
+                            val spaceIdx = lower.indexOfFirst { it.isWhitespace() }
+                            val tagName = (if (spaceIdx >= 0) lower.substring(0, spaceIdx) else lower).removeSuffix("/")
+                            var isUc = false
+                            var isSc = false
+                            val span: SpanStyle? = when (tagName) {
+                                "b" -> SpanStyle(fontWeight = FontWeight.Bold)
+                                "i" -> SpanStyle(fontStyle = FontStyle.Italic)
+                                "u" -> SpanStyle(textDecoration = TextDecoration.Underline)
+                                "s" -> SpanStyle(textDecoration = TextDecoration.LineThrough)
+                                "mark" -> SpanStyle(background = Color(0x66FACC15))
+                                "uppercase", "uc" -> {
+                                    isUc = true
+                                    SpanStyle()
+                                }
+                                "smallcaps", "sc" -> {
+                                    isSc = true
+                                    SpanStyle(fontSize = (baseFontSizeSp * 0.85f).coerceIn(6f, 96f).sp)
+                                }
+                                "font" -> {
+                                    var col: Color = Color.Unspecified
+                                    var fSize = androidx.compose.ui.unit.TextUnit.Unspecified
+                                    var fFamily: FontFamily? = null
+                                    var fWeight: FontWeight? = null
+                                    Regex("""color\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                                        .find(tagContent)?.groupValues?.get(1)?.let { cVal ->
+                                            col = parseRichColor(cVal) ?: baseColor
+                                        }
+                                    Regex("""transparency\s*=\s*["'](\d+(?:\.\d+)?)["']""", RegexOption.IGNORE_CASE)
+                                        .find(tagContent)?.groupValues?.get(1)?.toFloatOrNull()?.let { tr ->
+                                            val base = if (col != Color.Unspecified) col else baseColor
+                                            col = base.copy(alpha = (1f - tr).coerceIn(0f, 1f))
+                                        }
+                                    Regex("""size\s*=\s*["'](\d+(?:\.\d+)?)["']""", RegexOption.IGNORE_CASE)
+                                        .find(tagContent)?.groupValues?.get(1)?.toFloatOrNull()?.let { sz ->
+                                            fSize = sz.coerceIn(6f, 96f).sp
+                                        }
+                                    Regex("""face\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                                        .find(tagContent)?.groupValues?.get(1)?.lowercase()?.let { face ->
+                                            fFamily = when {
+                                                "mono" in face || "code" in face -> FontFamily.Monospace
+                                                "serif" in face && "sans" !in face -> FontFamily.Serif
+                                                else -> FontFamily.SansSerif
+                                            }
+                                        }
+                                    Regex("""weight\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                                        .find(tagContent)?.groupValues?.get(1)?.lowercase()?.let { wStr ->
+                                            fWeight = when {
+                                                "heavy" in wStr || "black" in wStr -> FontWeight.Black
+                                                "bold" in wStr -> FontWeight.Bold
+                                                "semi" in wStr -> FontWeight.SemiBold
+                                                "light" in wStr -> FontWeight.Light
+                                                else -> FontWeight.Normal
+                                            }
+                                        }
+                                    SpanStyle(color = col, fontSize = fSize, fontFamily = fFamily, fontWeight = fWeight)
+                                }
+                                "stroke" -> {
+                                    var sCol = Color.Black
+                                    Regex("""color\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                                        .find(tagContent)?.groupValues?.get(1)?.let { cVal ->
+                                            sCol = parseRichColor(cVal) ?: Color.Black
+                                        }
+                                    val thick = Regex("""thickness\s*=\s*["'](\d+(?:\.\d+)?)["']""", RegexOption.IGNORE_CASE)
+                                        .find(tagContent)?.groupValues?.get(1)?.toFloatOrNull() ?: 1.5f
+                                    SpanStyle(shadow = Shadow(color = sCol, offset = Offset(0f, 1f), blurRadius = thick * 2f))
+                                }
+                                else -> null
+                            }
+                            if (!lower.endsWith("/") && span != null) {
+                                tagStack.add(TagFrame(tagName, isUc, isSc))
+                                pushStyle(span)
+                            }
+                        }
+                    }
+                    i = closeIdx + 1
+                    continue
+                }
+            } else if (ch == '&') {
+                val semi = raw.indexOf(';', i + 1)
+                if (semi in (i + 2)..(i + 8)) {
+                    val decoded = decodeEntity(raw.substring(i, semi + 1))
+                    append(
+                        if (tagStack.any { it.uppercase || it.smallCaps }) decoded.uppercase() else decoded
+                    )
+                    i = semi + 1
+                    continue
+                }
+            }
+            val outChar = if (tagStack.any { it.uppercase || it.smallCaps }) ch.uppercaseChar() else ch
+            append(outChar)
+            i++
+        }
+    }
+}
+
+private fun parseRichColor(raw: String): Color? {
+    val trimmed = raw.trim()
+    if (trimmed.startsWith("#")) {
+        return Color(Color3.fromHex(trimmed).toIntArgb())
+    }
+    if (trimmed.startsWith("rgb(", ignoreCase = true) && trimmed.endsWith(")")) {
+        val parts = trimmed.substring(4, trimmed.length - 1).split(",").mapNotNull { it.trim().toIntOrNull() }
+        if (parts.size >= 3) {
+            return Color(Color3.fromRgb(parts[0], parts[1], parts[2]).toIntArgb())
+        }
+    }
+    return null
 }
 
 @Composable
@@ -647,7 +1178,19 @@ private fun RenderChildCollection(
                 if (listLayout.fillDirectionVertical) containerHPx else containerWPx,
                 density
             ) / density).coerceAtLeast(0f).dp
-            if (listLayout.fillDirectionVertical) {
+            if (listLayout.listWraps) {
+                RenderWrappingListLayout(
+                    children = children,
+                    containerWPx = containerWPx,
+                    containerHPx = containerHPx,
+                    density = density,
+                    vertical = listLayout.fillDirectionVertical,
+                    padDp = padDp,
+                    controller = controller,
+                    assetManager = assetManager,
+                    revision = revision
+                )
+            } else if (listLayout.fillDirectionVertical) {
                 val hAlign = when (listLayout.horizontalAlignment) {
                     0 -> Alignment.CenterHorizontally
                     2 -> Alignment.End
@@ -664,7 +1207,23 @@ private fun RenderChildCollection(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     for (c in children) {
-                        GuiNodeRenderer(c, containerWPx, containerHPx, density, true, controller, assetManager, revision)
+                        val flexChild = c.findFirstChildOfClass("UIFlexItem")
+                        val isFlex = flexChild != null && (!flexChild.flexMode.equals("None", ignoreCase = true) || flexChild.growRatio > 0f)
+                        val flexMod = if (isFlex) {
+                            Modifier.weight((if (flexChild!!.growRatio > 0f) flexChild.growRatio else 1f).coerceIn(0.05f, 20f))
+                        } else Modifier
+                        GuiNodeRenderer(
+                            inst = c,
+                            parentWidthPx = containerWPx,
+                            parentHeightPx = containerHPx,
+                            density = density,
+                            inManagedLayout = true,
+                            controller = controller,
+                            assetManager = assetManager,
+                            revision = revision,
+                            flexModifier = flexMod,
+                            flexVertical = isFlex
+                        )
                     }
                 }
             } else {
@@ -684,7 +1243,23 @@ private fun RenderChildCollection(
                     modifier = Modifier.fillMaxSize()
                 ) {
                     for (c in children) {
-                        GuiNodeRenderer(c, containerWPx, containerHPx, density, true, controller, assetManager, revision)
+                        val flexChild = c.findFirstChildOfClass("UIFlexItem")
+                        val isFlex = flexChild != null && (!flexChild.flexMode.equals("None", ignoreCase = true) || flexChild.growRatio > 0f)
+                        val flexMod = if (isFlex) {
+                            Modifier.weight((if (flexChild!!.growRatio > 0f) flexChild.growRatio else 1f).coerceIn(0.05f, 20f))
+                        } else Modifier
+                        GuiNodeRenderer(
+                            inst = c,
+                            parentWidthPx = containerWPx,
+                            parentHeightPx = containerHPx,
+                            density = density,
+                            inManagedLayout = true,
+                            controller = controller,
+                            assetManager = assetManager,
+                            revision = revision,
+                            flexModifier = flexMod,
+                            flexHorizontal = isFlex
+                        )
                     }
                 }
             }
@@ -697,8 +1272,44 @@ private fun RenderChildCollection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RenderWrappingListLayout(
+    children: List<RbxInstance>,
+    containerWPx: Float,
+    containerHPx: Float,
+    density: Float,
+    vertical: Boolean,
+    padDp: androidx.compose.ui.unit.Dp,
+    controller: EngineController,
+    assetManager: RbxAssetManager,
+    revision: Int
+) {
+    if (vertical) {
+        FlowColumn(
+            verticalArrangement = Arrangement.spacedBy(padDp),
+            horizontalArrangement = Arrangement.spacedBy(padDp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            for (c in children) {
+                GuiNodeRenderer(c, containerWPx, containerHPx, density, true, controller, assetManager, revision)
+            }
+        }
+    } else {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(padDp),
+            verticalArrangement = Arrangement.spacedBy(padDp),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            for (c in children) {
+                GuiNodeRenderer(c, containerWPx, containerHPx, density, true, controller, assetManager, revision)
+            }
+        }
+    }
+}
+
 private fun isVisualGuiClass(className: String): Boolean = className in setOf(
-    "Frame", "ScrollingFrame", "TextLabel", "TextButton", "TextBox", "ImageLabel", "ImageButton"
+    "Frame", "CanvasGroup", "ScrollingFrame", "ViewportFrame", "TextLabel", "TextButton", "TextBox", "ImageLabel", "ImageButton"
 )
 
 @Composable

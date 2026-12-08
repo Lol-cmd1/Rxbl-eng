@@ -645,7 +645,10 @@ enum class RbxMaterial(val enumValue: Int, val shaderId: Int) {
     RoofShingles(2416, 2),
     Rubber(2432, 1),
     LeafyGrass(1284, 15),
-    Sandstone2(912, 6);
+    Sandstone2(912, 6),
+    Limestone(928, 6),
+    Basalt(944, 5),
+    Pavement(960, 6);
 
     companion object {
         fun fromEnumValue(value: Int): RbxMaterial =

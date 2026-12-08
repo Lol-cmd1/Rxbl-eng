@@ -32,7 +32,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
@@ -40,6 +48,8 @@ import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.PriorityQueue
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.resume
 import kotlin.math.PI
@@ -94,7 +104,10 @@ class LuauRuntime(
     private val onToolsChanged: () -> Unit = {},
     private val onEmitParticles: (RbxInstance, Int) -> Unit = { _, _ -> },
     dataStoreDir: File? = null,
-    private val onContextActionsChanged: () -> Unit = {}
+    private val onContextActionsChanged: () -> Unit = {},
+    private val assetManager: RbxAssetManager? = null,
+    private val multiplayerManager: MultiplayerSessionManager? = null,
+    private val onChatPosted: (String, String) -> Unit = { _, _ -> }
 ) {
 
     private val immediateDispatcher = object : CoroutineDispatcher() {
@@ -103,7 +116,33 @@ class LuauRuntime(
     private val scope = CoroutineScope(SupervisorJob() + immediateDispatcher)
 
     private var simTime = 0.0
-    private var opsBudget = 0
+    private val opsBudgetLocal = ThreadLocal<Int>()
+    private val sliceOpsLocal = ThreadLocal<Int>()
+    private val parallelDepthLocal = ThreadLocal<Int>()
+    private var opsBudget: Int
+        get() = opsBudgetLocal.get() ?: 0
+        set(v) { opsBudgetLocal.set(v) }
+    private var sliceOps: Int
+        get() = sliceOpsLocal.get() ?: 0
+        set(v) { sliceOpsLocal.set(v) }
+    private var parallelDepth: Int
+        get() = parallelDepthLocal.get() ?: 0
+        set(v) { parallelDepthLocal.set(v.coerceAtLeast(0)) }
+
+    private val sleepLock = Any()
+    private val pendingMainCallbacks = ConcurrentLinkedQueue<() -> Unit>()
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
+    @Volatile var httpEnabled: Boolean = true
+    @Volatile var streamingEnabled: Boolean = true
+    @Volatile var streamingMinRadius: Float = 64f
+    @Volatile var streamingTargetRadius: Float = 1024f
 
     private data class WakeEntry(val wakeTime: Double, val cont: CancellableContinuation<Double>) : Comparable<WakeEntry> {
         override fun compareTo(other: WakeEntry): Int = wakeTime.compareTo(other.wakeTime)
@@ -115,9 +154,9 @@ class LuauRuntime(
 
     private val sleepQueue = PriorityQueue<WakeEntry>()
     private val debrisQueue = PriorityQueue<DebrisEntry>()
-    private val sharedG = mutableMapOf<Any?, Any?>()
-    private val sharedTable = mutableMapOf<Any?, Any?>()
-    private val frozenTables: MutableSet<Any> = Collections.newSetFromMap(IdentityHashMap())
+    private val sharedG = Collections.synchronizedMap(mutableMapOf<Any?, Any?>())
+    private val sharedTable = Collections.synchronizedMap(mutableMapOf<Any?, Any?>())
+    private val frozenTables: MutableSet<Any> = Collections.synchronizedSet(Collections.newSetFromMap(IdentityHashMap()))
 
     private data class RbxEnumItem(val enumType: String, val name: String, val value: Int) {
         override fun toString(): String = "Enum.$enumType.$name"
@@ -150,14 +189,20 @@ class LuauRuntime(
     private val guiClickListeners = HashMap<String, MutableList<SignalEntry>>()
     private val promptListeners = HashMap<String, MutableList<SignalEntry>>()
     private val clickDetectorListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val dragStartListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val dragContinueListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val dragEndListeners = HashMap<String, MutableList<SignalEntry>>()
     private val toolEquippedListeners = HashMap<String, MutableList<SignalEntry>>()
     private val toolUnequippedListeners = HashMap<String, MutableList<SignalEntry>>()
     private val toolActivatedListeners = HashMap<String, MutableList<SignalEntry>>()
     private val remoteServerEventListeners = HashMap<String, MutableList<SignalEntry>>()
     private val remoteClientEventListeners = HashMap<String, MutableList<SignalEntry>>()
     private val remoteServerInvokeHandlers = HashMap<String, suspend (List<Any?>) -> Any?>()
+    private val remoteClientInvokeHandlers = HashMap<String, suspend (List<Any?>) -> Any?>()
     private val bindableEventListeners = HashMap<String, MutableList<SignalEntry>>()
     private val bindableInvokeHandlers = HashMap<String, suspend (List<Any?>) -> Any?>()
+    private val actorMessageBindings = HashMap<String, HashMap<String, MutableList<Pair<Boolean, suspend (List<Any?>) -> Any?>>>>()
+    private var parallelDepth = 0
     private val childAddedListeners = HashMap<String, MutableList<SignalEntry>>()
     private val childRemovedListeners = HashMap<String, MutableList<SignalEntry>>()
     private val descendantAddedListeners = HashMap<String, MutableList<SignalEntry>>()
@@ -185,8 +230,57 @@ class LuauRuntime(
     private val humanoidDiedListeners = mutableListOf<SignalEntry>()
     private val soundEndedListeners = HashMap<String, MutableList<SignalEntry>>()
     private val bindToCloseHandlers = mutableListOf<suspend (List<Any?>) -> Any?>()
+    private val scriptContextErrorListeners = mutableListOf<SignalEntry>()
+
+    init {
+        multiplayerManager?.let { mp ->
+            val prevJoin = mp.onRemotePlayerJoined
+            val prevLeave = mp.onRemotePlayerLeft
+            val prevRemote = mp.onRemoteEventReceived
+            mp.onRemotePlayerJoined = { rp ->
+                prevJoin?.invoke(rp)
+                pendingMainCallbacks.add {
+                    val pInst = ensureRemotePlayerInstance(rp)
+                    dispatchSignalList(playerAddedListeners, listOf(pInst), "Players")
+                }
+            }
+            mp.onRemotePlayerLeft = { name ->
+                prevLeave?.invoke(name)
+                pendingMainCallbacks.add {
+                    val removed = virtualPlayers.firstOrNull { it.name == name }
+                    if (removed != null) {
+                        virtualPlayers.remove(removed)
+                        dispatchSignalList(playerRemovingListeners, listOf(removed), "Players")
+                    }
+                }
+            }
+            mp.onRemoteEventReceived = { eventId, senderName, targetName, args ->
+                prevRemote?.invoke(eventId, senderName, targetName, args)
+                pendingMainCallbacks.add {
+                    if (targetName == null) {
+                        dispatchSignalList(remoteClientEventListeners[eventId], args, "RemoteEvent")
+                    }
+                    val senderPlayer = virtualPlayers.firstOrNull { it.name == senderName } ?: localPlayerInstance
+                    dispatchSignalList(remoteServerEventListeners[eventId], listOf(senderPlayer) + args, "RemoteEvent")
+                }
+            }
+        }
+    }
+
+    private fun ensureRemotePlayerInstance(rp: RemotePlayerState): RbxInstance {
+        virtualPlayers.firstOrNull { it.name == rp.name }?.let { existing ->
+            existing.attributes["UserId"] = rp.userId.toDouble()
+            existing.attributes["DisplayName"] = rp.displayName
+            return existing
+        }
+        return RbxInstance("PLAYER_${rp.userId}", "Player", rp.name).apply {
+            attributes["UserId"] = rp.userId.toDouble()
+            attributes["DisplayName"] = rp.displayName
+        }.also { virtualPlayers.add(it) }
+    }
 
     private val localPlayerInstance = RbxInstance("PLAYER_1", "Player", "Builder")
+    private val virtualPlayers = mutableListOf<RbxInstance>()
     private val playerGuiFolder = RbxInstance("PLAYER_GUI_1", "PlayerGui", "PlayerGui").also {
         localPlayerInstance.addChild(it)
     }
@@ -206,7 +300,7 @@ class LuauRuntime(
     private val requiringModules = HashSet<String>()
     private val metatables = IdentityHashMap<Any, MutableMap<Any?, Any?>>()
     private val activeTweens = mutableListOf<TweenProxy>()
-    private val dataStoreManager = LuauDataStoreManager(dataStoreDir)
+    val dataStoreManager = LuauDataStoreManager(dataStoreDir)
     private val collectionAddedListeners = HashMap<String, MutableList<SignalEntry>>()
     private val collectionRemovedListeners = HashMap<String, MutableList<SignalEntry>>()
     val boundContextActions = LinkedHashMap<String, BoundContextAction>()
@@ -218,7 +312,7 @@ class LuauRuntime(
     private val textBoxFocusLostListeners = HashMap<String, MutableList<SignalEntry>>()
     private val coroutineStack = ArrayDeque<CoroutineProxy>()
     private var humanoidWasDead = false
-    private val animationEngine = AnimationEngine()
+    val animationEngine = AnimationEngine()
     private val localAvatarAnimatorInstance = RbxInstance("AVATAR_ANIMATOR_1", "Animator", "Animator")
     private val localCharacterModel = RbxInstance("CHAR_LOCAL", "Model", "Builder")
     private val localCharHumanoid = RbxInstance("CHAR_HUM", "Humanoid", "Humanoid").also { hum ->
@@ -291,25 +385,94 @@ class LuauRuntime(
         return false
     }
 
+    private val vmHost = object : LuauVmHost {
+        override suspend fun getGlobal(env: Any?, name: String): Any? = (env as? Env)?.get(name)
+        override suspend fun setGlobal(env: Any?, name: String, value: Any?) { (env as? Env)?.set(name, value) }
+        override suspend fun getTable(obj: Any?, key: Any?): Any? = getProperty(obj, key)
+        override suspend fun setTable(obj: Any?, key: Any?, value: Any?) = setProperty(obj, key, value)
+        override suspend fun callValue(callable: Any?, args: List<Any?>): Any? = callCallable(callable, args)
+        override suspend fun binaryOp(op: String, lhs: Any?, rhs: Any?): Any? = evalBinary(op, lhs, rhs)
+        override suspend fun unaryMinus(v: Any?): Any? {
+            val unm = v?.let { metatables[it]?.get("__unm") }
+            if (unm != null) return callCallable(unm, listOf(v))
+            return when (v) {
+                is Number -> -v.toDouble()
+                is Vec3 -> -v
+                else -> 0.0
+            }
+        }
+        override suspend fun unaryLength(v: Any?): Any? {
+            val lenFn = v?.let { metatables[it]?.get("__len") }
+            if (lenFn != null) return callCallable(lenFn, listOf(v))
+            return when (v) {
+                is String -> v.length.toDouble()
+                is Map<*, *> -> luaArrayLen(v).toDouble()
+                is LuauBuffer -> v.size.toDouble()
+                else -> 0.0
+            }
+        }
+        override suspend fun toStringValue(v: Any?): String = luaToStringMeta(v)
+        override fun unpackMulti(v: Any?): List<Any?> = when (v) {
+            is MultiReturn -> v.values
+            null -> emptyList()
+            else -> listOf(v)
+        }
+        override fun packMulti(values: List<Any?>): Any? = when (values.size) {
+            0 -> null
+            1 -> values[0]
+            else -> MultiReturn(values)
+        }
+        override suspend fun getIterMeta(obj: Any?): Any? = obj?.let { metatables[it]?.get("__iter") }
+        override suspend fun makeNativeIterForMap(map: Map<*, *>): Any {
+            val entries = map.entries.toList()
+            var idx = 0
+            return NativeFn {
+                if (idx < entries.size) {
+                    val e = entries[idx++]
+                    MultiReturn(listOf(e.key, e.value))
+                } else emptyList<Any?>()
+            }
+        }
+        override fun isNativeFn(v: Any?): Boolean = v is NativeFn
+        override suspend fun tickStep(isBackwardJump: Boolean) {
+            tickBudget(allowPreempt = isBackwardJump)
+        }
+    }
+
     private fun runScriptInstance(script: RbxInstance) {
         if (script.scriptDisabled) return
+        val scriptName = script.name
         if (script.scriptSource.isBlank()) {
-            val bc = script.scriptBytecode
-            if (bc != null) {
-                val summary = LuauBytecodeInspector.inspect(bc)
-                val info = if (summary != null) {
-                    "Compiled Luau bytecode v${summary.version} (${summary.stringCount} strings); source stripped by Studio"
-                } else {
-                    "Binary Luau bytecode blob (${bc.size} bytes) without embedded source"
+            val bc = script.scriptBytecode ?: return
+            val module = LuauBytecodeVm.decode(bc)
+            if (module == null || module.mainProtoId !in module.protos.indices) {
+                onConsoleLog(ConsoleEntry.Level.WARN, scriptName, "Invalid or unsupported Luau bytecode blob (${bc.size} bytes)")
+                return
+            }
+            scope.launch {
+                try {
+                    opsBudget = 0
+                    sliceOps = 0
+                    val env = createRootEnv(script)
+                    val mainClosure = LuauBytecodeClosure(
+                        proto = module.protos[module.mainProtoId],
+                        module = module,
+                        upvals = emptyArray(),
+                        env = env
+                    )
+                    LuauBytecodeVm.executeModule(module, env, vmHost)
+                } catch (e: Exception) {
+                    if (e !is kotlinx.coroutines.CancellationException) {
+                        onConsoleLog(ConsoleEntry.Level.ERROR, scriptName, e.message ?: "Bytecode VM error")
+                    }
                 }
-                onConsoleLog(ConsoleEntry.Level.WARN, script.name, info)
             }
             return
         }
-        val scriptName = script.name
         scope.launch {
             try {
                 opsBudget = 0
+                sliceOps = 0
                 val stmts = Parser(Lexer(script.scriptSource).tokenize()).parseBlock()
                 val env = createRootEnv(script)
                 evalBlock(stmts, env)
@@ -320,7 +483,9 @@ class LuauRuntime(
             } catch (_: ReturnException) {
                 // top-level return
             } catch (e: Exception) {
-                onConsoleLog(ConsoleEntry.Level.ERROR, scriptName, e.message ?: "Runtime error")
+                if (e !is kotlinx.coroutines.CancellationException) {
+                    onConsoleLog(ConsoleEntry.Level.ERROR, scriptName, e.message ?: "Runtime error")
+                }
             }
         }
     }
@@ -533,6 +698,16 @@ class LuauRuntime(
         dispatchSignalList(clickDetectorListeners[detectorId], listOf(localPlayerInstance), "ClickDetector")
     }
 
+    fun fireDragDetectorEvent(detectorId: String, eventName: String, deltaPx: com.example.rbx.model.Vec2) {
+        val args = listOf(localPlayerInstance, com.example.rbx.model.Vec3(deltaPx.x, deltaPx.y, 0f))
+        when (eventName) {
+            "DragStart" -> dispatchSignalList(dragStartListeners[detectorId], args, "DragDetector")
+            "DragContinue" -> dispatchSignalList(dragContinueListeners[detectorId], args, "DragDetector")
+            "DragEnd" -> dispatchSignalList(dragEndListeners[detectorId], args, "DragDetector")
+        }
+        onGuiChanged()
+    }
+
     fun fireJumpRequest() {
         dispatchSignalList(uisJumpRequestListeners, emptyList(), "UserInputService")
     }
@@ -609,6 +784,11 @@ class LuauRuntime(
     fun step(dt: Float) {
         simTime += dt
         opsBudget = 0
+        sliceOps = 0
+        while (true) {
+            val cb = pendingMainCallbacks.poll() ?: break
+            cb()
+        }
         syncLocalCharacterModel()
 
         // Detect Humanoid Died / Respawn state transitions
@@ -623,11 +803,16 @@ class LuauRuntime(
             dispatchSignalList(characterAddedListeners, listOf(localCharacterModel), "Player")
         }
 
-        // Resume sleeping task.wait() / wait() coroutines
-        while (sleepQueue.isNotEmpty() && sleepQueue.peek()!!.wakeTime <= simTime) {
-            val item = sleepQueue.poll()!!
+        // Resume sleeping task.wait() / wait() / preempted loop coroutines
+        while (true) {
+            val item = synchronized(sleepLock) {
+                if (sleepQueue.isNotEmpty() && sleepQueue.peek()!!.wakeTime <= simTime) {
+                    sleepQueue.poll()
+                } else null
+            } ?: break
             if (item.cont.isActive) {
                 opsBudget = 0
+                sliceOps = 0
                 item.cont.resume(dt.toDouble())
             }
         }
@@ -648,8 +833,12 @@ class LuauRuntime(
         physics.avatarPoseOverrides = animationEngine.activeAvatarPoseOverrides
 
         // Drain scheduled Debris:AddItem removals
-        while (debrisQueue.isNotEmpty() && debrisQueue.peek()!!.destroyTime <= simTime) {
-            val expired = debrisQueue.poll()!!
+        while (true) {
+            val expired = synchronized(debrisQueue) {
+                if (debrisQueue.isNotEmpty() && debrisQueue.peek()!!.destroyTime <= simTime) {
+                    debrisQueue.poll()
+                } else null
+            } ?: break
             if (expired.target.parent != null) {
                 destroyRbxInstance(expired.target)
             }
@@ -668,8 +857,9 @@ class LuauRuntime(
             }
         }
         scope.cancel()
-        sleepQueue.clear()
-        debrisQueue.clear()
+        pendingMainCallbacks.clear()
+        synchronized(sleepLock) { sleepQueue.clear() }
+        synchronized(debrisQueue) { debrisQueue.clear() }
         sharedG.clear()
         sharedTable.clear()
         frozenTables.clear()
@@ -678,14 +868,23 @@ class LuauRuntime(
         guiClickListeners.clear()
         promptListeners.clear()
         clickDetectorListeners.clear()
+        dragStartListeners.clear()
+        dragContinueListeners.clear()
+        dragEndListeners.clear()
         toolEquippedListeners.clear()
         toolUnequippedListeners.clear()
         toolActivatedListeners.clear()
         remoteServerEventListeners.clear()
         remoteClientEventListeners.clear()
         remoteServerInvokeHandlers.clear()
+        remoteClientInvokeHandlers.clear()
         bindableEventListeners.clear()
         bindableInvokeHandlers.clear()
+        actorMessageBindings.clear()
+        parallelDepth = 0
+        virtualPlayers.clear()
+        LuauSharedTableRegistry.clearAll()
+        scriptContextErrorListeners.clear()
         childAddedListeners.clear()
         childRemovedListeners.clear()
         descendantAddedListeners.clear()
@@ -805,8 +1004,27 @@ class LuauRuntime(
     private object PhysicsServiceProxy
     private object HapticServiceProxy
     private object GroupServiceProxy
+    private object SharedTableRegistryProxy
+    private object ScriptContextProxy
     private object MouseProxy
-    private data class DataStoreProxy(val storeName: String)
+    private data class DataStoreProxy(val storeName: String, val isOrdered: Boolean = false)
+    private class OrderedPagesProxy(private val pages: List<List<LuauDataStoreManager.OrderedEntry>>) {
+        var pageIndex: Int = 0
+        val isFinished: Boolean get() = pageIndex >= pages.lastIndex
+        fun currentPage(): MutableMap<Any?, Any?> {
+            val out = mutableMapOf<Any?, Any?>()
+            pages.getOrNull(pageIndex)?.forEachIndexed { idx, entry ->
+                out[(idx + 1).toDouble()] = mutableMapOf<Any?, Any?>(
+                    "key" to entry.key,
+                    "value" to entry.value
+                )
+            }
+            return out
+        }
+        fun advance() {
+            if (!isFinished) pageIndex++
+        }
+    }
     private class PathProxy(
         val agentRadius: Float = 2.0f,
         val canJump: Boolean = true
@@ -816,12 +1034,14 @@ class LuauRuntime(
     }
     private data class RaycastParamsProxy(
         var filterList: MutableList<RbxInstance> = mutableListOf(),
-        var isInclude: Boolean = false
+        var isInclude: Boolean = false,
+        var collisionGroup: String = "Default"
     )
     private data class OverlapParamsProxy(
         var filterList: MutableList<RbxInstance> = mutableListOf(),
         var isInclude: Boolean = false,
-        var maxParts: Int = 0
+        var maxParts: Int = 0,
+        var collisionGroup: String = "Default"
     )
     private data class DateTimeProxy(val millis: Long)
     private class TaskHandle(var job: Job? = null)
@@ -936,15 +1156,24 @@ class LuauRuntime(
                     "Position" -> if (target.isGuiElement) target.guiPosition else target.cframe.position
                     "CFrame" -> target.cframe
                     "Size" -> if (target.isGuiElement) target.guiSize else target.size
-                    "Color" -> target.color
-                    "Transparency" -> target.transparency.toDouble()
+                    "Color" -> when (target.className) {
+                        "UIStroke" -> target.strokeColor
+                        "UIGradient" -> target.gradientColors.firstOrNull()?.value ?: Color3.WHITE
+                        else -> target.color
+                    }
+                    "Transparency" -> if (target.className == "UIStroke") target.strokeTransparency.toDouble() else target.transparency.toDouble()
+                    "Thickness" -> target.strokeThickness.toDouble()
+                    "CornerRadius" -> target.cornerRadius
+                    "Scale" -> target.uiScale.toDouble()
                     "BackgroundColor3" -> target.backgroundColor
                     "BackgroundTransparency" -> target.backgroundTransparency.toDouble()
+                    "BorderColor3" -> target.borderColor
                     "TextColor3" -> target.textColor
                     "TextTransparency" -> target.textTransparency.toDouble()
                     "ImageTransparency" -> target.imageTransparency.toDouble()
                     "ImageColor3" -> target.imageColor
-                    "Rotation" -> target.gradientRotation.toDouble()
+                    "CanvasPosition" -> target.canvasPosition
+                    "Rotation" -> if (target.className == "UIGradient") target.gradientRotation.toDouble() else target.guiRotation.toDouble()
                     "Volume" -> target.soundVolume.toDouble()
                     "Value" -> target.valueData
                     else -> null
@@ -982,16 +1211,48 @@ class LuauRuntime(
                         target.guiSize = LuauTweenHelper.lerpUDim2(start, goal, eased)
                         guiDirty = true
                     }
-                    k == "Color" && start is Color3 && goal is Color3 ->
-                        target.color = LuauTweenHelper.lerpColor3(start, goal, eased)
-                    k == "Transparency" && start is Number && goal is Number ->
-                        target.transparency = (start.toFloat() + (goal.toFloat() - start.toFloat()) * eased).coerceIn(0f, 1f)
+                    k == "Color" && start is Color3 && goal is Color3 -> {
+                        val lerped = LuauTweenHelper.lerpColor3(start, goal, eased)
+                        when (target.className) {
+                            "UIStroke" -> { target.strokeColor = lerped; guiDirty = true }
+                            "UIGradient" -> { target.gradientColors = ColorSequence.single(lerped).keypoints; guiDirty = true }
+                            else -> target.color = lerped
+                        }
+                    }
+                    k == "Transparency" && start is Number && goal is Number -> {
+                        val v = (start.toFloat() + (goal.toFloat() - start.toFloat()) * eased).coerceIn(0f, 1f)
+                        if (target.className == "UIStroke") {
+                            target.strokeTransparency = v
+                            guiDirty = true
+                        } else {
+                            target.transparency = v
+                        }
+                    }
+                    k == "Thickness" && start is Number && goal is Number -> {
+                        target.strokeThickness = (start.toFloat() + (goal.toFloat() - start.toFloat()) * eased).coerceAtLeast(0f)
+                        guiDirty = true
+                    }
+                    k == "CornerRadius" && start is UDim && goal is UDim -> {
+                        target.cornerRadius = UDim(
+                            start.scale + (goal.scale - start.scale) * eased,
+                            (start.offset + (goal.offset - start.offset) * eased).toInt()
+                        )
+                        guiDirty = true
+                    }
+                    k == "Scale" && start is Number && goal is Number -> {
+                        target.uiScale = (start.toFloat() + (goal.toFloat() - start.toFloat()) * eased).coerceIn(0.05f, 10f)
+                        guiDirty = true
+                    }
                     k == "BackgroundColor3" && start is Color3 && goal is Color3 -> {
                         target.backgroundColor = LuauTweenHelper.lerpColor3(start, goal, eased)
                         guiDirty = true
                     }
                     k == "BackgroundTransparency" && start is Number && goal is Number -> {
                         target.backgroundTransparency = (start.toFloat() + (goal.toFloat() - start.toFloat()) * eased).coerceIn(0f, 1f)
+                        guiDirty = true
+                    }
+                    k == "BorderColor3" && start is Color3 && goal is Color3 -> {
+                        target.borderColor = LuauTweenHelper.lerpColor3(start, goal, eased)
                         guiDirty = true
                     }
                     k == "TextColor3" && start is Color3 && goal is Color3 -> {
@@ -1010,8 +1271,20 @@ class LuauRuntime(
                         target.imageColor = LuauTweenHelper.lerpColor3(start, goal, eased)
                         guiDirty = true
                     }
+                    k == "CanvasPosition" && start is Vec2 && goal is Vec2 -> {
+                        target.canvasPosition = Vec2(
+                            start.x + (goal.x - start.x) * eased,
+                            start.y + (goal.y - start.y) * eased
+                        )
+                        guiDirty = true
+                    }
                     k == "Rotation" && start is Number && goal is Number -> {
-                        target.gradientRotation = start.toFloat() + (goal.toFloat() - start.toFloat()) * eased
+                        val rot = start.toFloat() + (goal.toFloat() - start.toFloat()) * eased
+                        if (target.className == "UIGradient") {
+                            target.gradientRotation = rot
+                        } else {
+                            target.guiRotation = rot
+                        }
                         guiDirty = true
                     }
                     k == "Volume" && start is Number && goal is Number -> {
@@ -1061,11 +1334,25 @@ class LuauRuntime(
         requiringModules.add(inst.id)
         try {
             if (inst.scriptSource.isBlank()) {
+                val bc = inst.scriptBytecode
+                if (bc != null) {
+                    val module = LuauBytecodeVm.decode(bc)
+                    if (module != null && module.mainProtoId in module.protos.indices) {
+                        opsBudget = 0
+                        sliceOps = 0
+                        val env = createRootEnv(inst)
+                        val closure = LuauBytecodeClosure(module.protos[module.mainProtoId], module, emptyArray(), env)
+                        val exported = LuauBytecodeVm.executeModule(module, env, vmHost)
+                        moduleCache[inst.id] = exported
+                        return exported
+                    }
+                }
                 val empty = mutableMapOf<Any?, Any?>()
                 moduleCache[inst.id] = empty
                 return empty
             }
             opsBudget = 0
+            sliceOps = 0
             val stmts = Parser(Lexer(inst.scriptSource).tokenize()).parseBlock()
             val env = createRootEnv(inst)
             var exported: Any? = null
@@ -1145,7 +1432,7 @@ class LuauRuntime(
                 is Boolean -> "boolean"
                 is String -> "string"
                 is MutableMap<*, *>, is Map<*, *> -> "table"
-                is ScriptFn, is NativeFn -> "function"
+                is ScriptFn, is NativeFn, is LuauBytecodeClosure -> "function"
                 is CoroutineProxy, is TaskHandle -> "thread"
                 else -> "userdata"
             }
@@ -1157,7 +1444,7 @@ class LuauRuntime(
                 is Boolean -> "boolean"
                 is String -> "string"
                 is Map<*, *> -> "table"
-                is ScriptFn, is NativeFn -> "function"
+                is ScriptFn, is NativeFn, is LuauBytecodeClosure -> "function"
                 is CoroutineProxy, is TaskHandle -> "thread"
                 is Vec3 -> "Vector3"
                 is Vec2 -> "Vector2"
@@ -1178,6 +1465,7 @@ class LuauRuntime(
                 is ConnectionProxy -> "RBXScriptConnection"
                 is DateTimeProxy -> "DateTime"
                 is LuauBuffer -> "buffer"
+                is LuauSharedTable -> "SharedTable"
                 is LuauRandom -> "Random"
                 is RbxBrickColor -> "BrickColor"
                 is RbxRay -> "Ray"
@@ -1310,7 +1598,7 @@ class LuauRuntime(
         val waitFn = NativeFn { args ->
             val sec = ((args.firstOrNull() as? Number)?.toDouble() ?: 0.016).coerceAtLeast(0.016)
             suspendCancellableCoroutine<Double> { cont ->
-                sleepQueue.add(WakeEntry(simTime + sec, cont))
+                synchronized(sleepLock) { sleepQueue.add(WakeEntry(simTime + sec, cont)) }
             }
         }
         env.defineLocal("wait", waitFn)
@@ -1322,7 +1610,7 @@ class LuauRuntime(
             handle.job = scope.launch {
                 try {
                     suspendCancellableCoroutine<Double> { cont ->
-                        sleepQueue.add(WakeEntry(simTime + sec, cont))
+                        synchronized(sleepLock) { sleepQueue.add(WakeEntry(simTime + sec, cont)) }
                     }
                     opsBudget = 0
                     callCallable(fn, callArgs)
@@ -1376,7 +1664,7 @@ class LuauRuntime(
                 handle.job = scope.launch {
                     try {
                         suspendCancellableCoroutine<Double> { cont ->
-                            sleepQueue.add(WakeEntry(simTime + sec, cont))
+                            synchronized(sleepLock) { sleepQueue.add(WakeEntry(simTime + sec, cont)) }
                         }
                         opsBudget = 0
                         callCallable(fn, callArgs)
@@ -1398,8 +1686,24 @@ class LuauRuntime(
                 }
                 null
             },
-            "synchronize" to NativeFn { null },
-            "desynchronize" to NativeFn { null }
+            "synchronize" to NativeFn {
+                if (parallelDepth > 0) parallelDepth -= 1
+                suspendCancellableCoroutine<Unit> { cont ->
+                    pendingMainCallbacks.add {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+                }
+                null
+            },
+            "desynchronize" to NativeFn {
+                parallelDepth += 1
+                suspendCancellableCoroutine<Unit> { cont ->
+                    kotlinx.coroutines.Dispatchers.Default.dispatch(cont.context) {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+                }
+                null
+            }
         ))
 
         env.defineLocal("pairs", NativeFn { args ->
@@ -1431,6 +1735,8 @@ class LuauRuntime(
         env.defineLocal("coroutine", buildCoroutineLib())
         env.defineLocal("buffer", buildBufferLib())
         env.defineLocal("debug", buildDebugLib())
+        env.defineLocal("SharedTable", buildSharedTableLib())
+        env.defineLocal("vector", buildVectorLib())
 
         env.defineLocal("os", mutableMapOf<String, Any?>(
             "clock" to NativeFn { simTime },
@@ -2507,8 +2813,12 @@ class LuauRuntime(
                 "Running" to "Running",
                 "Jumping" to "Jumping",
                 "Freefall" to "Freefall",
+                "Climbing" to "Climbing",
                 "Seated" to "Seated",
                 "PlatformStanding" to "PlatformStanding",
+                "Ragdoll" to "Ragdoll",
+                "FallingDown" to "FallingDown",
+                "GettingUp" to "GettingUp",
                 "Swimming" to "Swimming",
                 "Dead" to "Dead"
             ),
@@ -2558,7 +2868,18 @@ class LuauRuntime(
                 "SourceSansSemibold" to "SourceSansSemibold", "Gotham" to "Gotham",
                 "GothamBold" to "GothamBold", "Code" to "Code", "RobotoMono" to "RobotoMono"
             ),
-            "MouseBehavior" to mapOf("Default" to "Default", "LockCenter" to "LockCenter", "LockCurrentPosition" to "LockCurrentPosition")
+            "MouseBehavior" to mapOf("Default" to "Default", "LockCenter" to "LockCenter", "LockCurrentPosition" to "LockCurrentPosition"),
+            "ApplyStrokeMode" to mapOf("Contextual" to "Contextual", "Border" to "Border"),
+            "AspectType" to mapOf("FitWithinMaxSize" to "FitWithinMaxSize", "ScaleWithParentSize" to "ScaleWithParentSize"),
+            "DominantAxis" to mapOf("Width" to "Width", "Height" to "Height"),
+            "UIFlexMode" to mapOf("None" to "None", "Grow" to "Grow", "Shrink" to "Shrink", "Fill" to "Fill", "Custom" to "Custom"),
+            "HttpContentType" to mapOf(
+                "ApplicationJson" to "application/json",
+                "ApplicationXml" to "application/xml",
+                "ApplicationUrlEncoded" to "application/x-www-form-urlencoded",
+                "TextPlain" to "text/plain",
+                "TextXml" to "text/xml"
+            )
         )
     }
 
@@ -2713,6 +3034,7 @@ class LuauRuntime(
     private suspend fun callCallable(callable: Any?, args: List<Any?>): Any? {
         return when (callable) {
             is NativeFn -> callable.fn(args)
+            is LuauBytecodeClosure -> LuauBytecodeVm.executeClosure(callable, args, vmHost)
             is ScriptFn -> {
                 val fnEnv = Env(callable.closure)
                 for (i in callable.params.indices) {
@@ -2736,8 +3058,118 @@ class LuauRuntime(
         }
     }
 
+    private fun buildSharedTableLib(): Map<String, Any?> = mutableMapOf(
+        "new" to NativeFn { args ->
+            val src = args.firstOrNull() as? Map<*, *> ?: emptyMap<Any?, Any?>()
+            LuauSharedTable(src, isFrozen = false)
+        },
+        "clone" to NativeFn { args ->
+            val st = args.firstOrNull() as? LuauSharedTable ?: return@NativeFn LuauSharedTable()
+            st.clone(args.getOrNull(1) as? Boolean ?: false)
+        },
+        "cloneAndFreeze" to NativeFn { args ->
+            val st = args.firstOrNull() as? LuauSharedTable ?: return@NativeFn LuauSharedTable(isFrozen = true)
+            val snap = st.entriesSnapshot().toMap()
+            LuauSharedTable(snap, isFrozen = true)
+        },
+        "clear" to NativeFn { args ->
+            (args.firstOrNull() as? LuauSharedTable)?.clear()
+            null
+        },
+        "increment" to NativeFn { args ->
+            val st = args.getOrNull(0) as? LuauSharedTable ?: return@NativeFn 0.0
+            val key = args.getOrNull(1)
+            val delta = (args.getOrNull(2) as? Number)?.toDouble() ?: 1.0
+            st.increment(key, delta)
+        },
+        "update" to NativeFn { args ->
+            val st = args.getOrNull(0) as? LuauSharedTable ?: return@NativeFn null
+            val key = args.getOrNull(1)
+            val fn = args.getOrNull(2)
+            val prev = st.get(key)
+            val next = if (fn != null) callCallable(fn, listOf(prev)) else prev
+            st.set(key, next)
+            next
+        },
+        "size" to NativeFn { args ->
+            (args.firstOrNull() as? LuauSharedTable)?.size()?.toDouble() ?: 0.0
+        },
+        "isFrozen" to NativeFn { args ->
+            (args.firstOrNull() as? LuauSharedTable)?.isFrozen ?: false
+        }
+    )
+
+    private fun buildVectorLib(): Map<String, Any?> = mutableMapOf(
+        "zero" to Vec3.ZERO,
+        "one" to Vec3.ONE,
+        "create" to NativeFn { args ->
+            LuauVectorMath.create(
+                (args.getOrNull(0) as? Number)?.toFloat() ?: 0f,
+                (args.getOrNull(1) as? Number)?.toFloat() ?: 0f,
+                (args.getOrNull(2) as? Number)?.toFloat() ?: 0f
+            )
+        },
+        "magnitude" to NativeFn { args ->
+            LuauVectorMath.magnitude(args.firstOrNull() as? Vec3 ?: Vec3.ZERO)
+        },
+        "normalize" to NativeFn { args ->
+            LuauVectorMath.normalize(args.firstOrNull() as? Vec3 ?: Vec3.ZERO)
+        },
+        "dot" to NativeFn { args ->
+            LuauVectorMath.dot(
+                args.getOrNull(0) as? Vec3 ?: Vec3.ZERO,
+                args.getOrNull(1) as? Vec3 ?: Vec3.ZERO
+            )
+        },
+        "cross" to NativeFn { args ->
+            LuauVectorMath.cross(
+                args.getOrNull(0) as? Vec3 ?: Vec3.ZERO,
+                args.getOrNull(1) as? Vec3 ?: Vec3.ZERO
+            )
+        },
+        "lerp" to NativeFn { args ->
+            LuauVectorMath.lerp(
+                args.getOrNull(0) as? Vec3 ?: Vec3.ZERO,
+                args.getOrNull(1) as? Vec3 ?: Vec3.ZERO,
+                (args.getOrNull(2) as? Number)?.toFloat() ?: 0f
+            )
+        },
+        "floor" to NativeFn { args -> LuauVectorMath.floorVec(args.firstOrNull() as? Vec3 ?: Vec3.ZERO) },
+        "ceil" to NativeFn { args -> LuauVectorMath.ceilVec(args.firstOrNull() as? Vec3 ?: Vec3.ZERO) },
+        "abs" to NativeFn { args -> LuauVectorMath.absVec(args.firstOrNull() as? Vec3 ?: Vec3.ZERO) },
+        "min" to NativeFn { args ->
+            LuauVectorMath.minVec(
+                args.getOrNull(0) as? Vec3 ?: Vec3.ZERO,
+                args.getOrNull(1) as? Vec3 ?: Vec3.ZERO
+            )
+        },
+        "max" to NativeFn { args ->
+            LuauVectorMath.maxVec(
+                args.getOrNull(0) as? Vec3 ?: Vec3.ZERO,
+                args.getOrNull(1) as? Vec3 ?: Vec3.ZERO
+            )
+        },
+        "clamp" to NativeFn { args ->
+            LuauVectorMath.clampVec(
+                args.getOrNull(0) as? Vec3 ?: Vec3.ZERO,
+                args.getOrNull(1) as? Vec3 ?: Vec3.ZERO,
+                args.getOrNull(2) as? Vec3 ?: Vec3.ONE
+            )
+        },
+        "angle" to NativeFn { args ->
+            LuauVectorMath.angle(
+                args.getOrNull(0) as? Vec3 ?: Vec3.ZERO,
+                args.getOrNull(1) as? Vec3 ?: Vec3.ZERO,
+                args.getOrNull(2) as? Vec3
+            )
+        }
+    )
+
     private suspend fun getProperty(obj: Any?, key: Any?): Any? {
         val k = key?.toString() ?: return null
+        if (obj is LuauSharedTable) {
+            return obj.get(key)
+        }
         return when (obj) {
             is Map<*, *> -> {
                 val direct = obj[key] ?: obj[k]
@@ -2963,6 +3395,7 @@ class LuauRuntime(
                     t
                 }
                 "FilterType" -> if (obj.isInclude) "Include" else "Exclude"
+                "CollisionGroup" -> obj.collisionGroup
                 "AddToFilter" -> NativeFn { args ->
                     when (val item = args.firstOrNull()) {
                         is RbxInstance -> obj.filterList.add(item)
@@ -2980,6 +3413,7 @@ class LuauRuntime(
                 }
                 "FilterType" -> if (obj.isInclude) "Include" else "Exclude"
                 "MaxParts" -> obj.maxParts.toDouble()
+                "CollisionGroup" -> obj.collisionGroup
                 "AddToFilter" -> NativeFn { args ->
                     when (val item = args.firstOrNull()) {
                         is RbxInstance -> obj.filterList.add(item)
@@ -2998,10 +3432,33 @@ class LuauRuntime(
                 else -> null
             }
             is HttpServiceProxy -> when (k) {
+                "HttpEnabled" -> httpEnabled
                 "GenerateGUID" -> NativeFn { args -> LuauHttpService.generateGuid(args.firstOrNull() as? Boolean ?: true) }
                 "JSONEncode" -> NativeFn { args -> LuauHttpService.jsonEncode(args.firstOrNull()) }
                 "JSONDecode" -> NativeFn { args -> LuauHttpService.jsonDecode(args.firstOrNull()?.toString() ?: "null") }
                 "UrlEncode" -> NativeFn { args -> LuauHttpService.urlEncode(args.firstOrNull()?.toString() ?: "") }
+                "GetAsync" -> NativeFn { args ->
+                    val url = args.getOrNull(0)?.toString() ?: throw IllegalArgumentException("Missing URL")
+                    val headers = args.getOrNull(2) as? Map<*, *>
+                    performHttpAsync("GET", url, null, null, headers).second
+                }
+                "PostAsync" -> NativeFn { args ->
+                    val url = args.getOrNull(0)?.toString() ?: throw IllegalArgumentException("Missing URL")
+                    val data = args.getOrNull(1)?.toString() ?: ""
+                    val contentType = args.getOrNull(2)?.toString() ?: "application/json"
+                    val headers = args.getOrNull(4) as? Map<*, *>
+                    performHttpAsync("POST", url, data, contentType, headers).second
+                }
+                "RequestAsync" -> NativeFn { args ->
+                    val reqTbl = args.firstOrNull() as? Map<*, *> ?: throw IllegalArgumentException("Request table expected")
+                    val url = reqTbl["Url"]?.toString() ?: throw IllegalArgumentException("Missing Url")
+                    val method = reqTbl["Method"]?.toString()?.uppercase() ?: "GET"
+                    val body = reqTbl["Body"]?.toString()
+                    val headers = reqTbl["Headers"] as? Map<*, *>
+                    val ct = headers?.entries?.firstOrNull { it.key?.toString().equals("Content-Type", ignoreCase = true) }?.value?.toString()
+                    val (respTbl, _) = performHttpAsync(method, url, body, ct, headers)
+                    respTbl
+                }
                 else -> null
             }
             is ContentProviderProxy -> when (k) {
@@ -3040,7 +3497,29 @@ class LuauRuntime(
             is TextChatServiceProxy -> when (k) {
                 "ChatVersion" -> "TextChatService"
                 "MessageReceived" -> SignalProxy(textChatMessageReceivedListeners)
-                "DisplayBubble" -> NativeFn { null }
+                "DisplayBubble" -> NativeFn { args ->
+                    val adornee = args.getOrNull(0) as? RbxInstance
+                    val msg = args.getOrNull(1)?.toString() ?: ""
+                    if (adornee != null && msg.isNotBlank()) {
+                        val b = RbxInstance("BUBBLE_${System.nanoTime()}", "BillboardGui", "ChatBubble").apply {
+                            this.adornee = adornee
+                            this.studsOffset = Vec3(0f, 2.5f, 0f)
+                            this.guiSize = UDim2(0f, 180, 0f, 38)
+                        }
+                        val lbl = RbxInstance("BUBBLE_LBL_${System.nanoTime()}", "TextLabel", "BubbleLabel").apply {
+                            labelText = msg
+                            textSize = 13f
+                            backgroundColor = Color3.WHITE
+                            textColor = Color3.fromRgb(25, 28, 34)
+                            guiSize = UDim2(1f, 0, 1f, 0)
+                        }
+                        b.addChild(lbl)
+                        attachInstanceToParent(b, playerGuiFolder)
+                        synchronized(debrisQueue) { debrisQueue.add(DebrisEntry(simTime + 4.5, b)) }
+                        onChatPosted(adornee.name, msg)
+                    }
+                    null
+                }
                 "FindFirstChild", "WaitForChild" -> NativeFn { args ->
                     val childName = args.firstOrNull()?.toString() ?: ""
                     place.root.findFirstChild("TextChatService")?.findFirstChild(childName)
@@ -3052,8 +3531,33 @@ class LuauRuntime(
                 }
                 else -> place.root.findFirstChild("TextChatService")?.findFirstChild(k)
             }
+            is SharedTableRegistryProxy -> when (k) {
+                "GetSharedTable" -> NativeFn { args ->
+                    LuauSharedTableRegistry.getOrCreate(args.firstOrNull()?.toString() ?: "Default")
+                }
+                "SetSharedTable" -> NativeFn { args ->
+                    val n = args.getOrNull(0)?.toString() ?: "Default"
+                    val st = args.getOrNull(1) as? LuauSharedTable
+                    LuauSharedTableRegistry.set(n, st)
+                    null
+                }
+                else -> null
+            }
+            is ScriptContextProxy -> when (k) {
+                "Error" -> SignalProxy(scriptContextErrorListeners)
+                "ScriptsDisabled" -> false
+                else -> null
+            }
             is ChatServiceProxy -> when (k) {
-                "Chat" -> NativeFn { null }
+                "Chat" -> NativeFn { args ->
+                    val partOrHead = args.getOrNull(0) as? RbxInstance
+                    val msg = args.getOrNull(1)?.toString() ?: ""
+                    if (msg.isNotBlank()) {
+                        multiplayerManager?.broadcastChat(localPlayerInstance.name, msg)
+                        onChatPosted(partOrHead?.name ?: localPlayerInstance.name, msg)
+                    }
+                    null
+                }
                 "FilterStringAsync" -> NativeFn { args -> args.getOrNull(0)?.toString() ?: "" }
                 "FilterStringForBroadcast" -> NativeFn { args -> args.getOrNull(0)?.toString() ?: "" }
                 else -> place.root.findFirstChild("Chat")?.findFirstChild(k)
@@ -3071,12 +3575,8 @@ class LuauRuntime(
                 "AwardBadge" -> NativeFn { true }
                 "UserHasBadgeAsync" -> NativeFn { true }
                 "GetBadgeInfoAsync" -> NativeFn { args ->
-                    mutableMapOf<Any?, Any?>(
-                        "Name" to "Badge",
-                        "Description" to "",
-                        "IsEnabled" to true,
-                        "IconImageId" to 0.0
-                    )
+                    val badgeId = (args.firstOrNull() as? Number)?.toLong() ?: 0L
+                    RobloxWebApiHelper.fetchBadgeInfo(assetManager, badgeId)
                 }
                 else -> null
             }
@@ -3107,8 +3607,60 @@ class LuauRuntime(
                 else -> null
             }
             is PhysicsServiceProxy -> when (k) {
-                "RegisterCollisionGroup", "CreateCollisionGroup", "CollisionGroupSetCollidable", "SetPartCollisionGroup" -> NativeFn { null }
-                "CollisionGroupsAreCollidable", "IsCollisionGroupRegistered" -> NativeFn { true }
+                "RegisterCollisionGroup", "CreateCollisionGroup" -> NativeFn { args ->
+                    val name = args.firstOrNull()?.toString() ?: ""
+                    if (name.isNotBlank()) place.registerCollisionGroup(name)
+                    null
+                }
+                "UnregisterCollisionGroup", "RemoveCollisionGroup" -> NativeFn { args ->
+                    val name = args.firstOrNull()?.toString() ?: ""
+                    if (name.isNotBlank()) place.unregisterCollisionGroup(name)
+                    null
+                }
+                "RenameCollisionGroup" -> NativeFn { args ->
+                    val oldName = args.getOrNull(0)?.toString() ?: ""
+                    val newName = args.getOrNull(1)?.toString() ?: ""
+                    if (oldName.isNotBlank() && newName.isNotBlank() && oldName != "Default") {
+                        place.registerCollisionGroup(newName)
+                        for (part in place.allParts) {
+                            if (part.collisionGroup == oldName) part.collisionGroup = newName
+                        }
+                        place.unregisterCollisionGroup(oldName)
+                    }
+                    null
+                }
+                "CollisionGroupSetCollidable" -> NativeFn { args ->
+                    val g1 = args.getOrNull(0)?.toString() ?: "Default"
+                    val g2 = args.getOrNull(1)?.toString() ?: "Default"
+                    val collidable = args.getOrNull(2) as? Boolean ?: true
+                    place.setCollisionGroupsCollidable(g1, g2, collidable)
+                    null
+                }
+                "CollisionGroupsAreCollidable" -> NativeFn { args ->
+                    val g1 = args.getOrNull(0)?.toString() ?: "Default"
+                    val g2 = args.getOrNull(1)?.toString() ?: "Default"
+                    place.areCollisionGroupsCollidable(g1, g2)
+                }
+                "IsCollisionGroupRegistered" -> NativeFn { args ->
+                    val name = args.firstOrNull()?.toString() ?: ""
+                    place.isCollisionGroupRegistered(name)
+                }
+                "GetRegisteredCollisionGroups" -> NativeFn {
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    place.getRegisteredCollisionGroups().forEachIndexed { idx, gName ->
+                        tbl[(idx + 1).toDouble()] = mutableMapOf<Any?, Any?>("name" to gName)
+                    }
+                    tbl
+                }
+                "SetPartCollisionGroup" -> NativeFn { args ->
+                    val part = args.getOrNull(0) as? RbxInstance
+                    val gName = args.getOrNull(1)?.toString() ?: "Default"
+                    if (part != null) {
+                        place.registerCollisionGroup(gName)
+                        part.collisionGroup = gName
+                    }
+                    null
+                }
                 else -> null
             }
             is HapticServiceProxy -> when (k) {
@@ -3119,11 +3671,8 @@ class LuauRuntime(
             is GroupServiceProxy -> when (k) {
                 "GetGroupsAsync" -> NativeFn { mutableMapOf<Any?, Any?>() }
                 "GetGroupInfoAsync" -> NativeFn { args ->
-                    mutableMapOf<Any?, Any?>(
-                        "Id" to ((args.getOrNull(0) as? Number)?.toDouble() ?: 0.0),
-                        "Name" to "Group",
-                        "Roles" to mutableMapOf<Any?, Any?>()
-                    )
+                    val groupId = (args.firstOrNull() as? Number)?.toLong() ?: 0L
+                    RobloxWebApiHelper.fetchGroupInfo(assetManager, groupId)
                 }
                 else -> null
             }
@@ -3190,7 +3739,7 @@ class LuauRuntime(
                         if (lifetime <= 0.0) {
                             destroyRbxInstance(item)
                         } else {
-                            debrisQueue.add(DebrisEntry(simTime + lifetime, item))
+                            synchronized(debrisQueue) { debrisQueue.add(DebrisEntry(simTime + lifetime, item)) }
                         }
                     }
                     null
@@ -3273,8 +3822,11 @@ class LuauRuntime(
                 else -> null
             }
             is DataStoreServiceProxy -> when (k) {
-                "GetDataStore", "GetOrderedDataStore" -> NativeFn { args ->
-                    DataStoreProxy(args.firstOrNull()?.toString() ?: "GlobalStore")
+                "GetDataStore" -> NativeFn { args ->
+                    DataStoreProxy(args.firstOrNull()?.toString() ?: "GlobalStore", isOrdered = false)
+                }
+                "GetOrderedDataStore" -> NativeFn { args ->
+                    DataStoreProxy(args.firstOrNull()?.toString() ?: "OrderedStore", isOrdered = true)
                 }
                 else -> null
             }
@@ -3306,9 +3858,29 @@ class LuauRuntime(
                     dataStoreManager.setAsync(obj.storeName, key, updated)
                     updated
                 }
+                "GetSortedAsync" -> NativeFn { args ->
+                    val ascending = args.getOrNull(0) as? Boolean ?: false
+                    val pageSize = (args.getOrNull(1) as? Number)?.toInt() ?: 50
+                    val minVal = (args.getOrNull(2) as? Number)?.toDouble()
+                    val maxVal = (args.getOrNull(3) as? Number)?.toDouble()
+                    OrderedPagesProxy(dataStoreManager.getSortedAsync(obj.storeName, ascending, pageSize, minVal, maxVal))
+                }
+                else -> null
+            }
+            is OrderedPagesProxy -> when (k) {
+                "IsFinished" -> obj.isFinished
+                "GetCurrentPage" -> NativeFn { obj.currentPage() }
+                "AdvanceToNextPageAsync" -> NativeFn {
+                    obj.advance()
+                    null
+                }
                 else -> null
             }
             is MarketplaceServiceProxy -> when (k) {
+                "GetProductInfo" -> NativeFn { args ->
+                    val assetId = (args.getOrNull(0) as? Number)?.toLong() ?: 0L
+                    RobloxWebApiHelper.fetchProductInfo(assetManager, assetId)
+                }
                 "PromptGamePassPurchase" -> NativeFn { args ->
                     val passId = (args.getOrNull(1) as? Number)?.toLong() ?: 0L
                     ownedGamePasses.add(passId)
@@ -3488,7 +4060,24 @@ class LuauRuntime(
                 "PlayerAdded" -> SignalProxy(playerAddedListeners)
                 "PlayerRemoving" -> SignalProxy(playerRemovingListeners)
                 "GetPlayers" -> NativeFn {
-                    mutableMapOf<Any?, Any?>(1.0 to localPlayerInstance)
+                    multiplayerManager?.getRemotePlayers()?.forEach { ensureRemotePlayerInstance(it) }
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    tbl[1.0] = localPlayerInstance
+                    virtualPlayers.forEachIndexed { idx, vp ->
+                        tbl[(idx + 2).toDouble()] = vp
+                    }
+                    tbl
+                }
+                "CreateVirtualPlayer" -> NativeFn { args ->
+                    val vpName = args.firstOrNull()?.toString()?.ifBlank { null }
+                        ?: "Player${virtualPlayers.size + 2}"
+                    val uid = (virtualPlayers.size + 2).toLong()
+                    val vp = RbxInstance("PLAYER_${uid}", "Player", vpName).apply {
+                        attributes["UserId"] = uid.toDouble()
+                    }
+                    virtualPlayers.add(vp)
+                    dispatchSignalList(playerAddedListeners, listOf(vp), "Players")
+                    vp
                 }
                 "GetPlayerFromCharacter" -> NativeFn { args ->
                     val c = args.firstOrNull()
@@ -3496,7 +4085,11 @@ class LuauRuntime(
                 }
                 "GetPlayerByUserId" -> NativeFn { args ->
                     val uid = (args.firstOrNull() as? Number)?.toLong()
-                    if (uid == 1L) localPlayerInstance else null
+                    when {
+                        uid == 1L -> localPlayerInstance
+                        uid != null -> virtualPlayers.firstOrNull { (it.attributes["UserId"] as? Number)?.toLong() == uid }
+                        else -> null
+                    }
                 }
                 else -> null
             }
@@ -3523,6 +4116,11 @@ class LuauRuntime(
                 "Animator" -> localAvatarAnimatorInstance
                 "Died" -> SignalProxy(humanoidDiedListeners)
                 "GetState" -> NativeFn { physics.getHumanoidState() }
+                "ChangeState" -> NativeFn { args ->
+                    val st = args.firstOrNull()?.toString() ?: ""
+                    if (st.isNotBlank()) physics.changeHumanoidState(st)
+                    null
+                }
                 "MoveTo" -> NativeFn { args ->
                     val dest = args.getOrNull(0) as? Vec3
                     if (dest != null) physics.moveTo(dest)
@@ -3643,6 +4241,11 @@ class LuauRuntime(
                         "Animator" -> localAvatarAnimatorInstance
                         "Died" -> SignalProxy(humanoidDiedListeners)
                         "GetState" -> NativeFn { physics.getHumanoidState() }
+                        "ChangeState" -> NativeFn { args ->
+                            val st = args.firstOrNull()?.toString() ?: ""
+                            if (st.isNotBlank()) physics.changeHumanoidState(st)
+                            null
+                        }
                         "MoveTo" -> NativeFn { args ->
                             val dest = args.getOrNull(0) as? Vec3
                             if (dest != null) physics.moveTo(dest)
@@ -3687,13 +4290,25 @@ class LuauRuntime(
                 "Gravity" -> if (obj === place.workspace) place.gravity.toDouble() else obj.findFirstChild("Gravity")
                 "FallenPartsDestroyHeight" -> if (obj === place.workspace) place.fallenPartsDestroyHeight.toDouble() else obj.findFirstChild("FallenPartsDestroyHeight")
                 "DistributedGameTime" -> if (obj === place.workspace) simTime else obj.findFirstChild("DistributedGameTime")
+                "StreamingEnabled" -> if (obj === place.workspace) streamingEnabled else obj.findFirstChild("StreamingEnabled")
+                "StreamingMinRadius" -> if (obj === place.workspace) streamingMinRadius.toDouble() else obj.findFirstChild("StreamingMinRadius")
+                "StreamingTargetRadius" -> if (obj === place.workspace) streamingTargetRadius.toDouble() else obj.findFirstChild("StreamingTargetRadius")
                 "GetServerTimeNow" -> NativeFn { System.currentTimeMillis() / 1000.0 }
                 "Character" -> if (obj === localPlayerInstance) localCharacterModel else obj.findFirstChild("Character")
                 "CharacterAdded" -> if (obj === localPlayerInstance) SignalProxy(characterAddedListeners) else null
                 "CharacterRemoving" -> if (obj === localPlayerInstance) SignalProxy(characterRemovingListeners) else null
-                "UserId" -> if (obj === localPlayerInstance) 1.0 else obj.findFirstChild("UserId")
-                "DisplayName" -> if (obj === localPlayerInstance) obj.name else obj.findFirstChild("DisplayName")
+                "UserId" -> if (obj === localPlayerInstance) 1.0 else (obj.attributes["UserId"] ?: obj.findFirstChild("UserId"))
+                "DisplayName" -> if (obj === localPlayerInstance) obj.name else (obj.attributes["DisplayName"] ?: obj.findFirstChild("DisplayName"))
                 "AccountAge" -> if (obj === localPlayerInstance) 1000.0 else obj.findFirstChild("AccountAge")
+                "RequestStreamAroundAsync" -> if (obj === localPlayerInstance) {
+                    NativeFn { args ->
+                        val targetPos = args.firstOrNull() as? Vec3
+                        if (targetPos != null) {
+                            physics.teleportAvatarTo(physics.avatarPos)
+                        }
+                        null
+                    }
+                } else obj.findFirstChild("RequestStreamAroundAsync")
                 "DistanceFromCharacter" -> if (obj === localPlayerInstance) {
                     NativeFn { args ->
                         val pt = args.firstOrNull() as? Vec3 ?: Vec3.ZERO
@@ -3850,13 +4465,103 @@ class LuauRuntime(
                 }
                 "BrickColor" -> RbxBrickColor.fromColor3(obj.color)
                 "Material" -> obj.material
-                "Transparency" -> obj.transparency.toDouble()
+                "Transparency" -> if (obj.className == "UIStroke") obj.strokeTransparency.toDouble() else obj.transparency.toDouble()
+                "Thickness" -> obj.strokeThickness.toDouble()
+                "ApplyStrokeMode" -> obj.applyStrokeMode
+                "CornerRadius" -> obj.cornerRadius
                 "Reflectance" -> obj.reflectance.toDouble()
                 "Anchored" -> obj.anchored
                 "CanCollide" -> obj.canCollide
                 "CanTouch" -> obj.canTouch
                 "CanQuery" -> obj.canQuery
                 "CastShadow" -> obj.castShadow
+                "CollisionGroup" -> obj.collisionGroup
+                "MaxAngle" -> obj.upperAngle.toDouble()
+                "UpperAngle" -> obj.upperAngle.toDouble()
+                "LowerAngle" -> obj.lowerAngle.toDouble()
+                "TwistLimitsEnabled" -> obj.limitsEnabled
+                "TwistLowerAngle" -> obj.lowerAngle.toDouble()
+                "TwistUpperAngle" -> obj.upperAngle.toDouble()
+                "LimitsEnabled" -> obj.limitsEnabled
+                "LowerLimit" -> obj.lowerLimit.toDouble()
+                "UpperLimit" -> obj.upperLimit.toDouble()
+                "TargetPosition" -> obj.targetPosition.toDouble()
+                "TargetAngle" -> obj.targetAngle.toDouble()
+                "RelativeTo" -> obj.relativeTo
+                "ApplyAtCenterOfMass" -> obj.applyAtCenterOfMass
+                "Responsiveness" -> obj.responsiveness.toDouble()
+                "RigidityEnabled" -> obj.rigidityEnabled
+                "StudsPerTileU" -> obj.studsPerTileU.toDouble()
+                "StudsPerTileV" -> obj.studsPerTileV.toDouble()
+                "OffsetStudsU" -> obj.offsetStudsU.toDouble()
+                "OffsetStudsV" -> obj.offsetStudsV.toDouble()
+                "Texture" -> obj.textureId
+                "SendMessage" -> if (obj.className == "Actor") {
+                    NativeFn { args ->
+                        val topic = args.getOrNull(0)?.toString() ?: ""
+                        val payload = if (args.size > 1) args.drop(1) else emptyList()
+                        val bindings = actorMessageBindings[obj.id]?.get(topic)?.toList()
+                        if (!bindings.isNullOrEmpty()) {
+                            for ((isParallel, handler) in bindings) {
+                                val disp = if (isParallel) kotlinx.coroutines.Dispatchers.Default else immediateDispatcher
+                                scope.launch(disp) {
+                                    if (isParallel) parallelDepth += 1
+                                    try {
+                                        opsBudget = 0
+                                        sliceOps = 0
+                                        handler(payload)
+                                    } finally {
+                                        if (isParallel && parallelDepth > 0) parallelDepth -= 1
+                                    }
+                                }
+                            }
+                        }
+                        null
+                    }
+                } else obj.findFirstChild("SendMessage")
+                "BindToMessage", "BindToMessageParallel" -> if (obj.className == "Actor") {
+                    NativeFn { args ->
+                        val topic = args.getOrNull(0)?.toString() ?: ""
+                        val fn = args.getOrNull(1) ?: return@NativeFn null
+                        val isParallel = k == "BindToMessageParallel"
+                        val list = actorMessageBindings.getOrPut(obj.id) { HashMap() }
+                            .getOrPut(topic) { mutableListOf() }
+                        val pair: Pair<Boolean, suspend (List<Any?>) -> Any?> = isParallel to { callArgs -> callCallable(fn, callArgs) }
+                        list.add(pair)
+                        val sig = SignalEntry(fn = pair.second)
+                        ConnectionProxy(sig, mutableListOf(sig).also { _ -> })
+                    }
+                } else obj.findFirstChild(k)
+                "SetNetworkOwner" -> if (obj.isBasePart) {
+                    NativeFn { args ->
+                        val target = args.firstOrNull() as? RbxInstance
+                        multiplayerManager?.setNetworkOwner(obj.id, target?.name)
+                        null
+                    }
+                } else obj.findFirstChild("SetNetworkOwner")
+                "GetNetworkOwner" -> if (obj.isBasePart) {
+                    NativeFn {
+                        val ownerName = multiplayerManager?.getNetworkOwner(obj.id) ?: return@NativeFn null
+                        if (ownerName == "Server") null
+                        else if (ownerName == localPlayerInstance.name) localPlayerInstance
+                        else virtualPlayers.firstOrNull { it.name == ownerName }
+                    }
+                } else obj.findFirstChild("GetNetworkOwner")
+                "SendAsync" -> if (obj.className == "TextChannel") {
+                    NativeFn { args ->
+                        val text = args.getOrNull(0)?.toString() ?: ""
+                        if (text.isNotBlank()) {
+                            multiplayerManager?.broadcastChat(localPlayerInstance.name, text)
+                            onChatPosted(localPlayerInstance.name, text)
+                            dispatchSignalList(
+                                textChatMessageReceivedListeners,
+                                listOf(mutableMapOf<Any?, Any?>("Text" to text, "PrefixText" to localPlayerInstance.name)),
+                                "TextChatService"
+                            )
+                        }
+                        null
+                    }
+                } else obj.findFirstChild("SendAsync")
                 "PivotOffset" -> obj.pivotOffset
                 "Orientation" -> {
                     val (rx, ry, rz) = obj.cframe.toOrientation()
@@ -3873,6 +4578,21 @@ class LuauRuntime(
                     if (imp != null && !obj.anchored) {
                         val mass = max(0.01f, obj.size.x * obj.size.y * obj.size.z * obj.density)
                         obj.velocity += imp / mass
+                    }
+                    null
+                }
+                "ApplyImpulseAtPosition" -> NativeFn { args ->
+                    val imp = args.getOrNull(0) as? Vec3
+                    val worldPos = args.getOrNull(1) as? Vec3
+                    if (imp != null && !obj.anchored) {
+                        val mass = max(0.01f, obj.size.x * obj.size.y * obj.size.z * obj.density)
+                        obj.velocity += imp / mass
+                        if (worldPos != null) {
+                            val r = worldPos - obj.cframe.position
+                            val torqueImp = r.cross(imp)
+                            val inertiaApprox = max(0.01f, mass * (obj.size.x * obj.size.x + obj.size.y * obj.size.y + obj.size.z * obj.size.z) / 12f)
+                            obj.rotVelocity += torqueImp / inertiaApprox
+                        }
                     }
                     null
                 }
@@ -3911,20 +4631,32 @@ class LuauRuntime(
                 "FocusLost" -> SignalProxy(textBoxFocusLostListeners.getOrPut(obj.id) { mutableListOf() })
                 "LayoutOrder" -> obj.layoutOrder.toDouble()
                 "CanvasSize" -> if (obj.className == "SurfaceGui") obj.surfaceCanvasSize else obj.canvasSize
+                "AutomaticCanvasSize" -> obj.automaticCanvasSize
                 "CanvasPosition" -> obj.canvasPosition
                 "ScrollingEnabled" -> obj.scrollingEnabled
                 "CellSize" -> obj.cellSize
                 "CellPadding" -> obj.cellPadding
                 "AspectRatio" -> obj.aspectRatio.toDouble()
+                "AspectType" -> obj.aspectType
+                "DominantAxis" -> obj.dominantAxis
+                "MinSize" -> obj.minSize
+                "MaxSize" -> obj.maxSize
+                "FlexMode" -> obj.flexMode
+                "GrowRatio" -> obj.growRatio.toDouble()
+                "ShrinkRatio" -> obj.shrinkRatio.toDouble()
                 "Scale" -> obj.uiScale.toDouble()
-                "Rotation" -> if (obj.isBasePart) {
-                    val (rx, ry, rz) = obj.cframe.toEulerAnglesXYZ()
-                    Vec3(
-                        Math.toDegrees(rx.toDouble()).toFloat(),
-                        Math.toDegrees(ry.toDouble()).toFloat(),
-                        Math.toDegrees(rz.toDouble()).toFloat()
-                    )
-                } else obj.gradientRotation.toDouble()
+                "Rotation" -> when {
+                    obj.isBasePart -> {
+                        val (rx, ry, rz) = obj.cframe.toEulerAnglesXYZ()
+                        Vec3(
+                            Math.toDegrees(rx.toDouble()).toFloat(),
+                            Math.toDegrees(ry.toDouble()).toFloat(),
+                            Math.toDegrees(rz.toDouble()).toFloat()
+                        )
+                    }
+                    obj.className == "UIGradient" -> obj.gradientRotation.toDouble()
+                    else -> obj.guiRotation.toDouble()
+                }
                 "PaddingTop" -> obj.paddingTop
                 "PaddingBottom" -> obj.paddingBottom
                 "PaddingLeft" -> obj.paddingLeft
@@ -4044,6 +4776,9 @@ class LuauRuntime(
                 "MaxActivationDistance" -> if (obj.className == "ClickDetector") obj.clickMaxDistance.toDouble() else obj.maxActivationDistance.toDouble()
                 "Triggered" -> SignalProxy(promptListeners.getOrPut(obj.id) { mutableListOf() })
                 "MouseClick" -> SignalProxy(clickDetectorListeners.getOrPut(obj.id) { mutableListOf() })
+                "DragStart" -> SignalProxy(dragStartListeners.getOrPut(obj.id) { mutableListOf() })
+                "DragContinue" -> SignalProxy(dragContinueListeners.getOrPut(obj.id) { mutableListOf() })
+                "DragEnd" -> SignalProxy(dragEndListeners.getOrPut(obj.id) { mutableListOf() })
                 "ToolTip" -> obj.toolTip
                 "CanBeDropped" -> obj.canBeDropped
                 "RequiresHandle" -> obj.requiresHandle
@@ -4057,23 +4792,41 @@ class LuauRuntime(
                     null
                 }
                 "FireServer" -> NativeFn { args ->
+                    multiplayerManager?.sendRemoteEvent(obj.id, null, args)
                     dispatchSignalList(remoteServerEventListeners[obj.id], listOf(localPlayerInstance) + args, obj.name)
                     null
                 }
                 "FireClient" -> NativeFn { args ->
+                    val targetPlayer = args.getOrNull(0) as? RbxInstance
                     val payload = if (args.size > 1) args.drop(1) else emptyList()
-                    dispatchSignalList(remoteClientEventListeners[obj.id], payload, obj.name)
+                    multiplayerManager?.sendRemoteEvent(obj.id, targetPlayer?.name, payload)
+                    if (targetPlayer == null || targetPlayer === localPlayerInstance) {
+                        dispatchSignalList(remoteClientEventListeners[obj.id], payload, obj.name)
+                    } else {
+                        dispatchSignalList(remoteClientEventListeners["${obj.id}:${targetPlayer.id}"], payload, obj.name)
+                    }
                     null
                 }
                 "FireAllClients" -> NativeFn { args ->
+                    multiplayerManager?.sendRemoteEvent(obj.id, null, args)
                     dispatchSignalList(remoteClientEventListeners[obj.id], args, obj.name)
+                    for (vp in virtualPlayers) {
+                        dispatchSignalList(remoteClientEventListeners["${obj.id}:${vp.id}"], args, obj.name)
+                    }
                     null
                 }
                 "OnServerEvent" -> SignalProxy(remoteServerEventListeners.getOrPut(obj.id) { mutableListOf() })
                 "OnClientEvent" -> SignalProxy(remoteClientEventListeners.getOrPut(obj.id) { mutableListOf() })
                 "InvokeServer" -> NativeFn { args ->
+                    multiplayerManager?.sendRemoteEvent(obj.id, null, args)
                     val handler = remoteServerInvokeHandlers[obj.id]
                     handler?.invoke(listOf(localPlayerInstance) + args)
+                }
+                "InvokeClient" -> NativeFn { args ->
+                    val targetPlayer = args.getOrNull(0) as? RbxInstance
+                    val payload = if (args.size > 1) args.drop(1) else emptyList()
+                    multiplayerManager?.sendRemoteEvent(obj.id, targetPlayer?.name, payload)
+                    remoteClientInvokeHandlers[obj.id]?.invoke(payload)
                 }
                 "Fire" -> NativeFn { args ->
                     dispatchSignalList(bindableEventListeners[obj.id], args, obj.name)
@@ -4166,7 +4919,8 @@ class LuauRuntime(
                         origin = origin,
                         direction = dir,
                         filterList = params?.filterList ?: emptyList(),
-                        isInclude = params?.isInclude ?: false
+                        isInclude = params?.isInclude ?: false,
+                        collisionGroup = params?.collisionGroup ?: "Default"
                     )
                 }
                 "Spherecast" -> NativeFn { args ->
@@ -4180,7 +4934,8 @@ class LuauRuntime(
                         radius = radius,
                         direction = dir,
                         filterList = params?.filterList ?: emptyList(),
-                        isInclude = params?.isInclude ?: false
+                        isInclude = params?.isInclude ?: false,
+                        collisionGroup = params?.collisionGroup ?: "Default"
                     )
                 }
                 "Blockcast" -> NativeFn { args ->
@@ -4194,7 +4949,8 @@ class LuauRuntime(
                         size = sz,
                         direction = dir,
                         filterList = params?.filterList ?: emptyList(),
-                        isInclude = params?.isInclude ?: false
+                        isInclude = params?.isInclude ?: false,
+                        collisionGroup = params?.collisionGroup ?: "Default"
                     )
                 }
                 "GetPartBoundsInBox" -> NativeFn { args ->
@@ -4207,7 +4963,8 @@ class LuauRuntime(
                         boxSize = sz,
                         filterList = op?.filterList ?: emptyList(),
                         isInclude = op?.isInclude ?: false,
-                        maxParts = op?.maxParts ?: 0
+                        maxParts = op?.maxParts ?: 0,
+                        collisionGroup = op?.collisionGroup ?: "Default"
                     )
                     val tbl = mutableMapOf<Any?, Any?>()
                     found.forEachIndexed { idx, p -> tbl[(idx + 1).toDouble()] = p }
@@ -4223,7 +4980,8 @@ class LuauRuntime(
                         radius = radius,
                         filterList = op?.filterList ?: emptyList(),
                         isInclude = op?.isInclude ?: false,
-                        maxParts = op?.maxParts ?: 0
+                        maxParts = op?.maxParts ?: 0,
+                        collisionGroup = op?.collisionGroup ?: "Default"
                     )
                     val tbl = mutableMapOf<Any?, Any?>()
                     found.forEachIndexed { idx, p -> tbl[(idx + 1).toDouble()] = p }
@@ -4237,7 +4995,8 @@ class LuauRuntime(
                         sourcePart = part,
                         filterList = op?.filterList ?: emptyList(),
                         isInclude = op?.isInclude ?: false,
-                        maxParts = op?.maxParts ?: 0
+                        maxParts = op?.maxParts ?: 0,
+                        collisionGroup = op?.collisionGroup
                     )
                     val tbl = mutableMapOf<Any?, Any?>()
                     found.forEachIndexed { idx, p -> tbl[(idx + 1).toDouble()] = p }
@@ -4263,16 +5022,23 @@ class LuauRuntime(
                 } else obj.findFirstChild("WaterWaveSize")
                 "Clear" -> if (obj.className == "Terrain") {
                     NativeFn {
+                        place.terrainVoxelEngine.clear()
                         obj.children.filter { "TerrainVoxel" in it.partTags }.forEach { destroyRbxInstance(it) }
                         null
                     }
                 } else obj.findFirstChild("Clear")
-                "FillBlock", "FillBall", "FillCylinder", "FillWedge" -> if (obj.className == "Terrain") {
+                "FillBlock", "FillBall", "FillCylinder", "FillWedge", "FillRegion" -> if (obj.className == "Terrain") {
                     NativeFn { args ->
                         spawnTerrainVolume(obj, k, args)
                         null
                     }
                 } else obj.findFirstChild(k)
+                "ReadVoxels" -> if (obj.className == "Terrain") {
+                    NativeFn { args -> readTerrainVoxels(args) }
+                } else obj.findFirstChild("ReadVoxels")
+                "WriteVoxels" -> if (obj.className == "Terrain") {
+                    NativeFn { args -> writeTerrainVoxels(args); null }
+                } else obj.findFirstChild("WriteVoxels")
                 "GetService" -> NativeFn { args ->
                     when (val svc = args.firstOrNull()?.toString()) {
                         "Workspace" -> place.workspace
@@ -4304,6 +5070,8 @@ class LuauRuntime(
                         "PhysicsService" -> PhysicsServiceProxy
                         "HapticService" -> HapticServiceProxy
                         "GroupService" -> GroupServiceProxy
+                        "SharedTableRegistry" -> SharedTableRegistryProxy
+                        "ScriptContext" -> ScriptContextProxy
                         "StarterPack" -> place.starterPack ?: RbxInstance("STARTER_PACK_EMPTY", "StarterPack", "StarterPack")
                         "StarterGui" -> place.starterGui ?: RbxInstance("STARTER_GUI_EMPTY", "StarterGui", "StarterGui")
                         "StarterPlayer" -> place.starterPlayer ?: RbxInstance("STARTER_PLAYER_EMPTY", "StarterPlayer", "StarterPlayer")
@@ -4347,7 +5115,9 @@ class LuauRuntime(
                         if (timeoutSec != null) {
                             scope.launch {
                                 suspendCancellableCoroutine<Double> { tCont ->
-                                    sleepQueue.add(WakeEntry(simTime + timeoutSec.coerceAtLeast(0.016), tCont))
+                                    synchronized(sleepLock) {
+                                        sleepQueue.add(WakeEntry(simTime + timeoutSec.coerceAtLeast(0.016), tCont))
+                                    }
                                 }
                                 if (cont.isActive) {
                                     queue.remove(entry)
@@ -4466,6 +5236,10 @@ class LuauRuntime(
 
     private suspend fun setProperty(obj: Any?, key: Any?, value: Any?) {
         val k = key?.toString() ?: return
+        if (obj is LuauSharedTable) {
+            obj.set(key, value)
+            return
+        }
         when (obj) {
             is MutableMap<*, *> -> {
                 if (obj in frozenTables) {
@@ -4495,6 +5269,7 @@ class LuauRuntime(
                     val s = value?.toString() ?: "Exclude"
                     obj.isInclude = s.contains("Include", ignoreCase = true) || s.contains("White", ignoreCase = true)
                 }
+                "CollisionGroup" -> obj.collisionGroup = value?.toString() ?: "Default"
             }
             is OverlapParamsProxy -> when (k) {
                 "FilterDescendantsInstances" -> {
@@ -4507,6 +5282,7 @@ class LuauRuntime(
                     obj.isInclude = s.contains("Include", ignoreCase = true) || s.contains("White", ignoreCase = true)
                 }
                 "MaxParts" -> obj.maxParts = ((value as? Number)?.toInt() ?: 0).coerceAtLeast(0)
+                "CollisionGroup" -> obj.collisionGroup = value?.toString() ?: "Default"
             }
             is CameraProxy -> when (k) {
                 "CFrame" -> if (value is CFrame) obj.customCFrame = value
@@ -4576,6 +5352,15 @@ class LuauRuntime(
                     "FallenPartsDestroyHeight" -> if (obj === place.workspace) {
                         place.fallenPartsDestroyHeight = (value as? Number)?.toFloat() ?: -500f
                     }
+                    "StreamingEnabled" -> if (obj === place.workspace) {
+                        streamingEnabled = (value as? Boolean) ?: true
+                    }
+                    "StreamingMinRadius" -> if (obj === place.workspace) {
+                        streamingMinRadius = ((value as? Number)?.toFloat() ?: 64f).coerceAtLeast(16f)
+                    }
+                    "StreamingTargetRadius" -> if (obj === place.workspace) {
+                        streamingTargetRadius = ((value as? Number)?.toFloat() ?: 1024f).coerceAtLeast(64f)
+                    }
                     "PrimaryPart" -> if (obj.className == "Model") {
                         obj.primaryPart = value as? RbxInstance
                     }
@@ -4593,6 +5378,9 @@ class LuauRuntime(
                     }
                     "OnServerInvoke" -> {
                         remoteServerInvokeHandlers[obj.id] = { callArgs -> callCallable(value, callArgs) }
+                    }
+                    "OnClientInvoke" -> {
+                        remoteClientInvokeHandlers[obj.id] = { callArgs -> callCallable(value, callArgs) }
                     }
                     "OnInvoke" -> {
                         bindableInvokeHandlers[obj.id] = { callArgs -> callCallable(value, callArgs) }
@@ -4776,13 +5564,59 @@ class LuauRuntime(
                         is RbxMaterial -> obj.material = value
                         is String -> obj.material = RbxMaterial.fromName(value)
                     }
-                    "Transparency" -> obj.transparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                    "Transparency" -> if (obj.className == "UIStroke") {
+                        obj.strokeTransparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                        onGuiChanged()
+                    } else {
+                        obj.transparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                    }
+                    "Thickness" -> {
+                        obj.strokeThickness = ((value as? Number)?.toFloat() ?: 1.5f).coerceAtLeast(0f)
+                        onGuiChanged()
+                    }
+                    "ApplyStrokeMode" -> {
+                        obj.applyStrokeMode = value?.toString()?.substringAfterLast('.') ?: "Contextual"
+                        onGuiChanged()
+                    }
+                    "CornerRadius" -> if (value is UDim) {
+                        obj.cornerRadius = value
+                        onGuiChanged()
+                    }
                     "Reflectance" -> obj.reflectance = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
                     "Anchored" -> obj.anchored = (value as? Boolean) ?: true
                     "CanCollide" -> obj.canCollide = (value as? Boolean) ?: true
                     "CanTouch" -> obj.canTouch = (value as? Boolean) ?: true
                     "CanQuery" -> obj.canQuery = (value as? Boolean) ?: true
                     "CastShadow" -> obj.castShadow = (value as? Boolean) ?: true
+                    "CollisionGroup" -> {
+                        val g = value?.toString() ?: "Default"
+                        place.registerCollisionGroup(g)
+                        obj.collisionGroup = g
+                    }
+                    "MaxAngle" -> obj.upperAngle = ((value as? Number)?.toFloat() ?: 45f).coerceIn(0f, 180f)
+                    "UpperAngle" -> obj.upperAngle = ((value as? Number)?.toFloat() ?: 45f).coerceIn(0f, 180f)
+                    "LowerAngle" -> obj.lowerAngle = ((value as? Number)?.toFloat() ?: -45f).coerceIn(-180f, 0f)
+                    "TwistLimitsEnabled" -> obj.limitsEnabled = (value as? Boolean) ?: false
+                    "TwistLowerAngle" -> obj.lowerAngle = (value as? Number)?.toFloat() ?: -45f
+                    "TwistUpperAngle" -> obj.upperAngle = (value as? Number)?.toFloat() ?: 45f
+                    "LimitsEnabled" -> obj.limitsEnabled = (value as? Boolean) ?: false
+                    "LowerLimit" -> obj.lowerLimit = (value as? Number)?.toFloat() ?: -5f
+                    "UpperLimit" -> obj.upperLimit = (value as? Number)?.toFloat() ?: 5f
+                    "TargetPosition" -> obj.targetPosition = (value as? Number)?.toFloat() ?: 0f
+                    "TargetAngle" -> obj.targetAngle = (value as? Number)?.toFloat() ?: 0f
+                    "RelativeTo" -> obj.relativeTo = value?.toString()?.substringAfterLast('.') ?: "Attachment0"
+                    "ApplyAtCenterOfMass" -> obj.applyAtCenterOfMass = (value as? Boolean) ?: true
+                    "Responsiveness" -> obj.responsiveness = ((value as? Number)?.toFloat() ?: 10f).coerceIn(0.1f, 200f)
+                    "RigidityEnabled" -> obj.rigidityEnabled = (value as? Boolean) ?: false
+                    "StudsPerTileU" -> obj.studsPerTileU = ((value as? Number)?.toFloat() ?: 4f).coerceAtLeast(0.05f)
+                    "StudsPerTileV" -> obj.studsPerTileV = ((value as? Number)?.toFloat() ?: 4f).coerceAtLeast(0.05f)
+                    "OffsetStudsU" -> obj.offsetStudsU = (value as? Number)?.toFloat() ?: 0f
+                    "OffsetStudsV" -> obj.offsetStudsV = (value as? Number)?.toFloat() ?: 0f
+                    "Texture" -> obj.textureId = value?.toString() ?: ""
+                    "CurrentCamera" -> {
+                        obj.currentCamera = value as? RbxInstance
+                        onGuiChanged()
+                    }
                     "Enabled" -> when {
                         obj.isGuiElement -> {
                             obj.guiEnabled = (value as? Boolean) ?: true
@@ -4821,7 +5655,36 @@ class LuauRuntime(
                             obj.lightEnabled = en
                             place.lighting.sunRaysIntensity = if (en) obj.sunRaysIntensity else 0f
                         }
+                        obj.className == "DepthOfFieldEffect" -> {
+                            val en = (value as? Boolean) ?: true
+                            obj.lightEnabled = en
+                            place.lighting.dofEnabled = en
+                            place.lighting.dofFocusDistance = obj.dofFocusDistance
+                            place.lighting.dofInFocusRadius = obj.dofInFocusRadius
+                            place.lighting.dofFarIntensity = if (en) obj.dofFarIntensity else 0f
+                            place.lighting.dofNearIntensity = if (en) obj.dofNearIntensity else 0f
+                        }
                         else -> obj.lightEnabled = (value as? Boolean) ?: true
+                    }
+                    "FocusDistance" -> if (obj.className == "DepthOfFieldEffect") {
+                        obj.dofFocusDistance = ((value as? Number)?.toFloat() ?: 24f).coerceAtLeast(1f)
+                        if (obj.lightEnabled) place.lighting.dofFocusDistance = obj.dofFocusDistance
+                    }
+                    "InFocusRadius" -> if (obj.className == "DepthOfFieldEffect") {
+                        obj.dofInFocusRadius = ((value as? Number)?.toFloat() ?: 16f).coerceAtLeast(1f)
+                        if (obj.lightEnabled) place.lighting.dofInFocusRadius = obj.dofInFocusRadius
+                    }
+                    "FarIntensity" -> if (obj.className == "DepthOfFieldEffect") {
+                        obj.dofFarIntensity = ((value as? Number)?.toFloat() ?: 0.25f).coerceIn(0f, 1f)
+                        if (obj.lightEnabled) place.lighting.dofFarIntensity = obj.dofFarIntensity
+                    }
+                    "NearIntensity" -> if (obj.className == "DepthOfFieldEffect") {
+                        obj.dofNearIntensity = ((value as? Number)?.toFloat() ?: 0.1f).coerceIn(0f, 1f)
+                        if (obj.lightEnabled) place.lighting.dofNearIntensity = obj.dofNearIntensity
+                    }
+                    "DepthMode" -> if (obj.className == "Highlight") {
+                        val s = value?.toString() ?: "AlwaysOnTop"
+                        obj.highlightAlwaysOnTop = !s.contains("Occluded", ignoreCase = true)
                     }
                     "Brightness" -> if (obj.className == "ColorCorrectionEffect") {
                         obj.ccBrightness = (value as? Number)?.toFloat() ?: 0f
@@ -4891,6 +5754,13 @@ class LuauRuntime(
                         obj.canvasSize = value
                         onGuiChanged()
                     }
+                    "AutomaticCanvasSize" -> {
+                        obj.automaticCanvasSize = when (value) {
+                            is Number -> when (value.toInt()) { 1 -> "X"; 2 -> "Y"; 3 -> "XY"; else -> "None" }
+                            else -> value?.toString()?.substringAfterLast('.') ?: "None"
+                        }
+                        onGuiChanged()
+                    }
                     "CanvasPosition" -> if (value is Vec2) {
                         obj.canvasPosition = value
                         onGuiChanged()
@@ -4911,6 +5781,34 @@ class LuauRuntime(
                         obj.aspectRatio = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 20f)
                         onGuiChanged()
                     }
+                    "AspectType" -> {
+                        obj.aspectType = value?.toString()?.substringAfterLast('.') ?: "FitWithinMaxSize"
+                        onGuiChanged()
+                    }
+                    "DominantAxis" -> {
+                        obj.dominantAxis = value?.toString()?.substringAfterLast('.') ?: "Width"
+                        onGuiChanged()
+                    }
+                    "MinSize" -> if (value is Vec2) {
+                        obj.minSize = value
+                        onGuiChanged()
+                    }
+                    "MaxSize" -> if (value is Vec2) {
+                        obj.maxSize = value
+                        onGuiChanged()
+                    }
+                    "FlexMode" -> {
+                        obj.flexMode = value?.toString()?.substringAfterLast('.') ?: "None"
+                        onGuiChanged()
+                    }
+                    "GrowRatio" -> {
+                        obj.growRatio = ((value as? Number)?.toFloat() ?: 0f).coerceAtLeast(0f)
+                        onGuiChanged()
+                    }
+                    "ShrinkRatio" -> {
+                        obj.shrinkRatio = ((value as? Number)?.toFloat() ?: 0f).coerceAtLeast(0f)
+                        onGuiChanged()
+                    }
                     "Scale" -> {
                         obj.uiScale = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 10f)
                         onGuiChanged()
@@ -4923,8 +5821,11 @@ class LuauRuntime(
                                 Math.toRadians(value.z.toDouble()).toFloat()
                             )
                             obj.cframe = cf.copy(position = obj.cframe.position)
-                        } else {
+                        } else if (obj.className == "UIGradient") {
                             obj.gradientRotation = (value as? Number)?.toFloat() ?: 0f
+                            onGuiChanged()
+                        } else {
+                            obj.guiRotation = (value as? Number)?.toFloat() ?: 0f
                             onGuiChanged()
                         }
                     }
@@ -5116,11 +6017,13 @@ class LuauRuntime(
         val shape: PartShape
         val cf: CFrame
         val sz: Vec3
+        val voxels = place.terrainVoxelEngine
         when (method) {
             "FillBall" -> {
                 val center = args.getOrNull(0) as? Vec3 ?: return
                 val radius = ((args.getOrNull(1) as? Number)?.toFloat() ?: 4f).coerceAtLeast(0.5f)
                 mat = (args.getOrNull(2) as? RbxMaterial) ?: RbxMaterial.fromName(args.getOrNull(2)?.toString() ?: "Grass")
+                voxels.fillBall(center, radius, mat)
                 shape = PartShape.Ball
                 cf = CFrame.fromTranslation(center.x, center.y, center.z)
                 sz = Vec3(radius * 2f, radius * 2f, radius * 2f)
@@ -5130,17 +6033,40 @@ class LuauRuntime(
                 val height = ((args.getOrNull(1) as? Number)?.toFloat() ?: 4f).coerceAtLeast(0.5f)
                 val radius = ((args.getOrNull(2) as? Number)?.toFloat() ?: 4f).coerceAtLeast(0.5f)
                 mat = (args.getOrNull(3) as? RbxMaterial) ?: RbxMaterial.fromName(args.getOrNull(3)?.toString() ?: "Grass")
+                voxels.fillCylinder(baseCf, height, radius, mat)
                 shape = PartShape.Cylinder
                 cf = baseCf * CFrame.fromAnglesXYZ(0f, 0f, (PI * 0.5).toFloat())
                 sz = Vec3(height, radius * 2f, radius * 2f)
             }
-            else -> {
+            "FillWedge" -> {
                 cf = args.getOrNull(0) as? CFrame ?: return
                 sz = args.getOrNull(1) as? Vec3 ?: Vec3(8f, 4f, 8f)
                 mat = (args.getOrNull(2) as? RbxMaterial) ?: RbxMaterial.fromName(args.getOrNull(2)?.toString() ?: "Grass")
-                shape = if (method == "FillWedge") PartShape.Wedge else PartShape.Block
+                voxels.fillWedge(cf, sz, mat)
+                shape = PartShape.Wedge
+            }
+            else -> {
+                // FillBlock / FillRegion
+                val regionArg = args.getOrNull(0)
+                if (method == "FillRegion" && regionArg is Map<*, *>) {
+                    val minV = regionArg["Min"] as? Vec3 ?: Vec3.ZERO
+                    val maxV = regionArg["Max"] as? Vec3 ?: Vec3(8f, 4f, 8f)
+                    cf = CFrame.fromTranslation((minV.x + maxV.x) * 0.5f, (minV.y + maxV.y) * 0.5f, (minV.z + maxV.z) * 0.5f)
+                    sz = Vec3(abs(maxV.x - minV.x), abs(maxV.y - minV.y), abs(maxV.z - minV.z))
+                    val res = (args.getOrNull(1) as? Number)?.toFloat() ?: 4f
+                    val mArg = if (args.size > 2) args.getOrNull(2) else args.getOrNull(1)
+                    mat = (mArg as? RbxMaterial) ?: RbxMaterial.fromName(mArg?.toString() ?: "Grass")
+                    voxels.fillBlock(cf, sz, mat)
+                } else {
+                    cf = regionArg as? CFrame ?: return
+                    sz = args.getOrNull(1) as? Vec3 ?: Vec3(8f, 4f, 8f)
+                    mat = (args.getOrNull(2) as? RbxMaterial) ?: RbxMaterial.fromName(args.getOrNull(2)?.toString() ?: "Grass")
+                    voxels.fillBlock(cf, sz, mat)
+                }
+                shape = PartShape.Block
             }
         }
+        // Lightweight non-colliding/invisible marker so Terrain:GetChildren() stays compatible with place scripts
         val part = RbxInstance("TERRAIN_${System.nanoTime()}", "Part", "TerrainVoxel").apply {
             isBasePart = true
             cframe = cf
@@ -5149,17 +6075,160 @@ class LuauRuntime(
             material = mat
             this.shape = shape
             anchored = true
-            canCollide = mat != RbxMaterial.Water
-            transparency = if (mat == RbxMaterial.Water) 0.35f else 0f
+            canCollide = false
+            transparency = 1f
             color = terrainColorForMaterial(mat)
             partTags.add("TerrainVoxel")
         }
         attachInstanceToParent(part, terrain)
     }
 
-    private fun tickBudget() {
-        if (++opsBudget > 1_500_000) {
-            throw IllegalStateException("Script execution budget exceeded (missing wait() in loop?)")
+    private fun parseRegionBounds(regionArg: Any?): Pair<Vec3, Vec3> {
+        return if (regionArg is Map<*, *>) {
+            val mn = regionArg["Min"] as? Vec3 ?: (regionArg["Position"] as? Vec3 ?: Vec3.ZERO)
+            val mx = regionArg["Max"] as? Vec3 ?: (mn + ((regionArg["Size"] as? Vec3) ?: Vec3(8f, 8f, 8f)))
+            mn to mx
+        } else {
+            Vec3.ZERO to Vec3(8f, 8f, 8f)
+        }
+    }
+
+    private fun readTerrainVoxels(args: List<Any?>): MultiReturn {
+        val (minW, maxW) = parseRegionBounds(args.getOrNull(0))
+        val (mats, occs) = place.terrainVoxelEngine.readVoxels(minW, maxW)
+        val sx = mats.size
+        val sy = mats.firstOrNull()?.size ?: 0
+        val sz = mats.firstOrNull()?.firstOrNull()?.size ?: 0
+        val matTbl = mutableMapOf<Any?, Any?>()
+        val occTbl = mutableMapOf<Any?, Any?>()
+        for (x in 0 until sx) {
+            val matY = mutableMapOf<Any?, Any?>()
+            val occY = mutableMapOf<Any?, Any?>()
+            for (y in 0 until sy) {
+                val matZ = mutableMapOf<Any?, Any?>()
+                val occZ = mutableMapOf<Any?, Any?>()
+                for (z in 0 until sz) {
+                    matZ[(z + 1).toDouble()] = mats[x][y][z]
+                    occZ[(z + 1).toDouble()] = occs[x][y][z].toDouble()
+                }
+                matY[(y + 1).toDouble()] = matZ
+                occY[(y + 1).toDouble()] = occZ
+            }
+            matTbl[(x + 1).toDouble()] = matY
+            occTbl[(x + 1).toDouble()] = occY
+        }
+        matTbl["Size"] = Vec3(sx.toFloat(), sy.toFloat(), sz.toFloat())
+        return MultiReturn(listOf(matTbl, occTbl))
+    }
+
+    private fun writeTerrainVoxels(args: List<Any?>) {
+        val (minW, _) = parseRegionBounds(args.getOrNull(0))
+        val matTbl = args.getOrNull(2) as? Map<*, *> ?: return
+        val occTbl = args.getOrNull(3) as? Map<*, *> ?: return
+        val sx = luaArrayLen(matTbl)
+        val firstY = matTbl[1.0] as? Map<*, *>
+        val sy = if (firstY != null) luaArrayLen(firstY) else 0
+        val firstZ = firstY?.get(1.0) as? Map<*, *>
+        val sz = if (firstZ != null) luaArrayLen(firstZ) else 0
+        if (sx <= 0 || sy <= 0 || sz <= 0) return
+        val mats = Array(sx) { x ->
+            val my = matTbl[(x + 1).toDouble()] as? Map<*, *>
+            Array(sy) { y ->
+                val mz = my?.get((y + 1).toDouble()) as? Map<*, *>
+                Array(sz) { z ->
+                    val raw = mz?.get((z + 1).toDouble())
+                    (raw as? RbxMaterial) ?: RbxMaterial.fromName(raw?.toString() ?: "Air")
+                }
+            }
+        }
+        val occs = Array(sx) { x ->
+            val oy = occTbl[(x + 1).toDouble()] as? Map<*, *>
+            Array(sy) { y ->
+                val oz = oy?.get((y + 1).toDouble()) as? Map<*, *>
+                FloatArray(sz) { z ->
+                    ((oz?.get((z + 1).toDouble()) as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                }
+            }
+        }
+        place.terrainVoxelEngine.writeVoxels(minW, mats, occs)
+    }
+
+    private suspend fun performHttpAsync(
+        method: String,
+        url: String,
+        bodyText: String?,
+        contentType: String?,
+        headers: Map<*, *>?
+    ): Pair<MutableMap<Any?, Any?>, String> {
+        if (!httpEnabled) {
+            throw IllegalStateException("HttpService.HttpEnabled is false")
+        }
+        return suspendCancellableCoroutine { cont ->
+            val reqBuilder = Request.Builder().url(url)
+            headers?.forEach { (hk, hv) ->
+                if (hk != null && hv != null) reqBuilder.header(hk.toString(), hv.toString())
+            }
+            val ct = (contentType ?: "application/json; charset=utf-8").toMediaType()
+            when (method) {
+                "POST", "PUT", "PATCH", "DELETE" -> reqBuilder.method(method, (bodyText ?: "").toRequestBody(ct))
+                else -> reqBuilder.get()
+            }
+            val call = httpClient.newCall(reqBuilder.build())
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    pendingMainCallbacks.add {
+                        if (cont.isActive) {
+                            cont.resumeWith(Result.failure(IllegalStateException("HttpService request failed: ${e.message}")))
+                        }
+                    }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val code = response.code
+                    val statusMsg = response.message
+                    val ok = response.isSuccessful
+                    val respBody = runCatching { response.body?.string() ?: "" }.getOrDefault("")
+                    val hdrMap = mutableMapOf<Any?, Any?>()
+                    for (name in response.headers.names()) {
+                        hdrMap[name.lowercase(Locale.US)] = response.headers[name] ?: ""
+                    }
+                    response.close()
+                    val tbl = mutableMapOf<Any?, Any?>(
+                        "Success" to ok,
+                        "StatusCode" to code.toDouble(),
+                        "StatusMessage" to statusMsg,
+                        "Body" to respBody,
+                        "Headers" to hdrMap
+                    )
+                    pendingMainCallbacks.add {
+                        if (cont.isActive) {
+                            cont.resume(tbl to respBody)
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    private suspend fun tickBudget(allowPreempt: Boolean = true) {
+        opsBudget++
+        sliceOps++
+        if (allowPreempt && sliceOps >= 40_000 && coroutineStack.isEmpty()) {
+            sliceOps = 0
+            if (parallelDepth > 0) {
+                kotlinx.coroutines.yield()
+            } else {
+                suspendCancellableCoroutine<Double> { cont ->
+                    synchronized(sleepLock) {
+                        sleepQueue.add(WakeEntry(simTime + 0.001, cont))
+                    }
+                }
+            }
+            return
+        }
+        if (opsBudget > 2_500_000) {
+            throw IllegalStateException("Script execution budget exceeded")
         }
     }
 
@@ -5181,7 +6250,7 @@ class LuauRuntime(
 
     private suspend fun evalBlock(stmts: List<Stmt>, env: Env) {
         for (s in stmts) {
-            tickBudget()
+            tickBudget(allowPreempt = false)
             when (s) {
                 is Stmt.NoOp -> {}
                 is Stmt.DoBlock -> evalBlock(s.body, Env(env))
@@ -5235,7 +6304,7 @@ class LuauRuntime(
                 }
                 is Stmt.While -> {
                     while (isTruthy(evalExpr(s.cond, env))) {
-                        tickBudget()
+                        tickBudget(allowPreempt = true)
                         try {
                             evalBlock(s.body, Env(env))
                         } catch (_: ContinueException) {
@@ -5247,7 +6316,7 @@ class LuauRuntime(
                 }
                 is Stmt.RepeatUntil -> {
                     do {
-                        tickBudget()
+                        tickBudget(allowPreempt = true)
                         val loopEnv = Env(env)
                         try {
                             evalBlock(s.body, loopEnv)
@@ -5264,7 +6333,7 @@ class LuauRuntime(
                     val step = (s.step?.let { evalExpr(it, env) } as? Number)?.toDouble() ?: 1.0
                     var i = start
                     while ((step > 0 && i <= stop) || (step < 0 && i >= stop)) {
-                        tickBudget()
+                        tickBudget(allowPreempt = true)
                         val loopEnv = Env(env)
                         loopEnv.defineLocal(s.varName, i)
                         try {
@@ -5289,7 +6358,7 @@ class LuauRuntime(
                     if (iter is Map<*, *>) {
                         // Luau generalized table iteration
                         for ((k, v) in iter.entries.toList()) {
-                            tickBudget()
+                            tickBudget(allowPreempt = true)
                             val loopEnv = Env(env)
                             if (s.vars.isNotEmpty()) loopEnv.defineLocal(s.vars[0], k)
                             if (s.vars.size > 1) loopEnv.defineLocal(s.vars[1], v)
@@ -5305,7 +6374,7 @@ class LuauRuntime(
                         val state = evaled.getOrNull(1)
                         var controlVar = evaled.getOrNull(2)
                         while (true) {
-                            tickBudget()
+                            tickBudget(allowPreempt = true)
                             val res = callCallable(iter, listOf(state, controlVar))
                             val pair = when (res) {
                                 is MultiReturn -> res.values
@@ -5363,7 +6432,7 @@ class LuauRuntime(
     }
 
     private suspend fun evalExpr(expr: Expr, env: Env): Any? {
-        tickBudget()
+        tickBudget(allowPreempt = false)
         return when (expr) {
             is Expr.Lit -> expr.value
             is Expr.Ident -> env.get(expr.name)
@@ -6290,7 +7359,11 @@ class LuauRuntime(
 
         private val CONSTRAINT_CLASSES = setOf(
             "WeldConstraint", "Weld", "Motor6D", "HingeConstraint", "RopeConstraint", "SpringConstraint",
-            "AlignPosition", "AlignOrientation", "LinearVelocity", "BodyVelocity", "BodyForce"
+            "BallSocketConstraint", "PrismaticConstraint", "CylindricalConstraint",
+            "PlaneConstraint", "RigidConstraint", "RodConstraint", "TorsionSpringConstraint",
+            "UniversalConstraint", "LineForce", "NoCollisionConstraint", "IKControl",
+            "AlignPosition", "AlignOrientation", "LinearVelocity", "AngularVelocity",
+            "BodyVelocity", "BodyForce", "VectorForce", "Torque"
         )
     }
 }

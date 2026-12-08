@@ -191,6 +191,8 @@ object LuaPatternMatcher {
         data class EscapedClass(val code: Char) : Atom
         data class CharSet(val negated: Boolean, val items: List<Atom>, val ranges: List<Pair<Char, Char>>) : Atom
         data class BackRef(val index: Int) : Atom
+        data class Balanced(val open: Char, val close: Char) : Atom
+        data class Frontier(val set: Atom) : Atom
     }
 
     private data class PatNode(
@@ -236,7 +238,7 @@ object LuaPatternMatcher {
             }
             if (atom.negated) !hit else hit
         }
-        is Atom.BackRef -> false
+        is Atom.BackRef, is Atom.Balanced, is Atom.Frontier -> false
     }
 
     private fun compile(pat: String): CompiledPattern {
@@ -311,21 +313,35 @@ object LuaPatternMatcher {
                     nodes.add(PatNode(null, captureOp = -1, captureSlot = slot))
                 }
                 else -> {
+                    var allowQuantifier = true
                     val atom: Atom = when (ch) {
                         '.' -> { i++; Atom.AnyChar }
                         '%' -> {
                             i++
-                            if (i < pat.length && pat[i] in '1'..'9') {
-                                val ref = pat[i++] - '0'
-                                Atom.BackRef(ref - 1)
-                            } else {
-                                readEscapedAtom()
+                            when {
+                                i < pat.length && pat[i] in '1'..'9' -> {
+                                    val ref = pat[i++] - '0'
+                                    Atom.BackRef(ref - 1)
+                                }
+                                i + 2 < pat.length && pat[i] == 'b' -> {
+                                    val openC = pat[i + 1]
+                                    val closeC = pat[i + 2]
+                                    i += 3
+                                    allowQuantifier = false
+                                    Atom.Balanced(openC, closeC)
+                                }
+                                i + 1 < pat.length && pat[i] == 'f' && pat[i + 1] == '[' -> {
+                                    i += 2
+                                    allowQuantifier = false
+                                    Atom.Frontier(readSetAtom())
+                                }
+                                else -> readEscapedAtom()
                             }
                         }
                         '[' -> { i++; readSetAtom() }
                         else -> { i++; Atom.Literal(ch) }
                     }
-                    val quant = if (i < pat.length && pat[i] in "*+-?") {
+                    val quant = if (allowQuantifier && i < pat.length && pat[i] in "*+-?") {
                         pat[i++]
                     } else '1'
                     nodes.add(PatNode(atom, quantifier = quant))
@@ -380,6 +396,30 @@ object LuaPatternMatcher {
                 if (refIdx !in 0 until compiled.captureCount || capStarts[refIdx] < 0 || capEnds[refIdx] < 0) return null
                 val captured = s.substring(capStarts[refIdx], capEnds[refIdx])
                 return if (s.startsWith(captured, strPos)) matchNode(nodeIdx + 1, strPos + captured.length) else null
+            }
+
+            if (node.atom is Atom.Balanced) {
+                if (strPos >= s.length || s[strPos] != node.atom.open) return null
+                var count = 1
+                var p = strPos + 1
+                while (p < s.length) {
+                    val ch = s[p++]
+                    if (ch == node.atom.close) {
+                        count--
+                        if (count == 0) return matchNode(nodeIdx + 1, p)
+                    } else if (ch == node.atom.open) {
+                        count++
+                    }
+                }
+                return null
+            }
+
+            if (node.atom is Atom.Frontier) {
+                val prevCh = if (strPos > 0) s[strPos - 1] else '\u0000'
+                val curCh = if (strPos < s.length) s[strPos] else '\u0000'
+                val prevIn = matchAtom(node.atom.set, prevCh)
+                val curIn = matchAtom(node.atom.set, curCh)
+                return if (!prevIn && curIn) matchNode(nodeIdx + 1, strPos) else null
             }
 
             return when (node.quantifier) {
@@ -996,11 +1036,14 @@ object LuauSpatialQuery {
         boxSize: Vec3,
         filterList: List<RbxInstance> = emptyList(),
         isInclude: Boolean = false,
-        maxParts: Int = 0
+        maxParts: Int = 0,
+        collisionGroup: String = "Default"
     ): List<RbxInstance> {
         val results = mutableListOf<RbxInstance>()
         for (part in place.allParts) {
+            if (part.name == "TerrainVoxel" && part.parent?.className == "Terrain" && place.terrainVoxelEngine.hasVoxels) continue
             if (!part.canQuery && !isInclude) continue
+            if (!place.areCollisionGroupsCollidable(collisionGroup, part.collisionGroup)) continue
             val matched = filterList.any { root -> part === root || part.isDescendantOf(root) }
             if (isInclude && !matched) continue
             if (!isInclude && matched) continue
@@ -1019,12 +1062,15 @@ object LuauSpatialQuery {
         radius: Float,
         filterList: List<RbxInstance> = emptyList(),
         isInclude: Boolean = false,
-        maxParts: Int = 0
+        maxParts: Int = 0,
+        collisionGroup: String = "Default"
     ): List<RbxInstance> {
         val r = radius.coerceAtLeast(0f)
         val results = mutableListOf<RbxInstance>()
         for (part in place.allParts) {
+            if (part.name == "TerrainVoxel" && part.parent?.className == "Terrain" && place.terrainVoxelEngine.hasVoxels) continue
             if (!part.canQuery && !isInclude) continue
+            if (!place.areCollisionGroupsCollidable(collisionGroup, part.collisionGroup)) continue
             val matched = filterList.any { root -> part === root || part.isDescendantOf(root) }
             if (isInclude && !matched) continue
             if (!isInclude && matched) continue
@@ -1042,12 +1088,16 @@ object LuauSpatialQuery {
         sourcePart: RbxInstance,
         filterList: List<RbxInstance> = emptyList(),
         isInclude: Boolean = false,
-        maxParts: Int = 0
+        maxParts: Int = 0,
+        collisionGroup: String? = null
     ): List<RbxInstance> {
+        val queryGroup = collisionGroup ?: sourcePart.collisionGroup
         val results = mutableListOf<RbxInstance>()
         for (part in place.allParts) {
             if (part === sourcePart) continue
+            if (part.name == "TerrainVoxel" && part.parent?.className == "Terrain" && place.terrainVoxelEngine.hasVoxels) continue
             if (!part.canQuery && !isInclude) continue
+            if (!place.areCollisionGroupsCollidable(queryGroup, part.collisionGroup)) continue
             val matched = filterList.any { root -> part === root || part.isDescendantOf(root) }
             if (isInclude && !matched) continue
             if (!isInclude && matched) continue

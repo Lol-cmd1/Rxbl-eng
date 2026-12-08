@@ -1,5 +1,6 @@
 package com.example.rbx.parser
 
+import com.example.rbx.model.CFrame
 import com.example.rbx.model.RbxInstance
 import com.example.rbx.model.Vec3
 import java.nio.ByteBuffer
@@ -16,7 +17,8 @@ data class DecodedMesh(
     val vertices: FloatArray,
     val indices: IntArray,
     val boundsMin: Vec3,
-    val boundsMax: Vec3
+    val boundsMax: Vec3,
+    val skinData: MeshSkinData? = null
 ) {
     val boundsSize: Vec3
         get() = Vec3(
@@ -30,7 +32,7 @@ data class DecodedMesh(
 }
 
 /**
- * Decodes Roblox FileMesh (.mesh v1.00-v5.00) and UnionOperation CSGMDL blobs + ChildData fallback.
+ * Decodes Roblox FileMesh (.mesh v1.00-v7.00) and UnionOperation CSGMDL blobs + ChildData fallback.
  */
 object RobloxMeshDecoder {
 
@@ -62,6 +64,8 @@ object RobloxMeshDecoder {
                 verLine.startsWith("version 3.") -> parseBinaryV3(bytes, bodyStart)
                 verLine.startsWith("version 4.") -> parseBinaryV4Or5(bytes, bodyStart, isV5 = false)
                 verLine.startsWith("version 5.") -> parseBinaryV4Or5(bytes, bodyStart, isV5 = true)
+                verLine.startsWith("version 6.") || verLine.startsWith("version 7.") ->
+                    DracoAndCsgDecoder.parseBinaryV6OrV7(bytes, bodyStart)
                 else -> null
             }
         }.getOrNull()
@@ -152,7 +156,7 @@ object RobloxMeshDecoder {
         val numFaces = buf.int
         val numLods = buf.short.toInt() and 0xFFFF
         val numBones = buf.short.toInt() and 0xFFFF
-        buf.int // sizeofBoneNames
+        val sizeofBoneNames = buf.int.coerceIn(0, 128_000)
         buf.short // numSubsets
         buf.get() // numHighQualityLods
         buf.get() // unused
@@ -162,17 +166,81 @@ object RobloxMeshDecoder {
         }
         if (numVerts <= 0 || numFaces <= 0 || numVerts > 250_000 || numFaces > 500_000) return null
         buf.position(offset + headerSize)
-        val boneBytes = if (numBones > 0) numVerts * 8 else 0
-        val mesh = readVerticesAndFaces(buf, numVerts, 40, numFaces, 12, boneSkipBytes = boneBytes)
-        if (mesh != null && numLods >= 2 && buf.remaining() >= 8) {
+
+        val vertStartPos = buf.position()
+        val mesh = readVerticesAndFaces(buf, numVerts, 40, numFaces, 12, boneSkipBytes = if (numBones > 0) numVerts * 8 else 0)
+            ?: return null
+
+        var finalIndices = mesh.indices
+        val lodTableStart = buf.position()
+        if (numLods >= 2 && buf.remaining() >= 8) {
             val lod0Start = buf.int
             val lod0End = buf.int
             if (lod0Start == 0 && lod0End in 1..numFaces) {
-                return mesh.copy(indices = mesh.indices.copyOf(lod0End * 3))
+                finalIndices = mesh.indices.copyOf(lod0End * 3)
             }
         }
-        return mesh
+
+        var skinData: MeshSkinData? = null
+        if (numBones > 0) {
+            val bonesTablePos = lodTableStart + numLods * 4
+            if (bonesTablePos + numBones * 60 + sizeofBoneNames <= bytes.size) {
+                // Read per-vertex bone indices & weights right after vertex array
+                buf.position(vertStartPos + numVerts * 40)
+                val bIndices = IntArray(numVerts * 4)
+                val bWeights = FloatArray(numVerts * 4)
+                for (i in 0 until numVerts) {
+                    val b0 = buf.get().toInt() and 0xFF
+                    val b1 = buf.get().toInt() and 0xFF
+                    val b2 = buf.get().toInt() and 0xFF
+                    val b3 = buf.get().toInt() and 0xFF
+                    val w0 = (buf.get().toInt() and 0xFF) / 255f
+                    val w1 = (buf.get().toInt() and 0xFF) / 255f
+                    val w2 = (buf.get().toInt() and 0xFF) / 255f
+                    val w3 = (buf.get().toInt() and 0xFF) / 255f
+                    val sum = w0 + w1 + w2 + w3
+                    val inv = if (sum > 1e-4f) 1f / sum else 1f
+                    val off = i * 4
+                    bIndices[off] = b0; bIndices[off + 1] = b1; bIndices[off + 2] = b2; bIndices[off + 3] = b3
+                    bWeights[off] = w0 * inv; bWeights[off + 1] = w1 * inv; bWeights[off + 2] = w2 * inv; bWeights[off + 3] = w3 * inv
+                }
+
+                buf.position(bonesTablePos)
+                val rawBones = ArrayList<DracoAndCsgDecoder.RawBone>(numBones)
+                repeat(numBones) {
+                    val nameIdx = buf.int
+                    val parentIdx = buf.short.toInt()
+                    buf.short // lodParent
+                    buf.float // culling
+                    val m = FloatArray(9) { buf.float }
+                    val px = buf.float; val py = buf.float; val pz = buf.float
+                    rawBones.add(
+                        DracoAndCsgDecoder.RawBone(
+                            nameIdx, parentIdx,
+                            CFrame(Vec3(px, py, pz), m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8])
+                        )
+                    )
+                }
+                val boneNameBytes = ByteArray(sizeofBoneNames)
+                buf.get(boneNameBytes)
+                val bones = rawBones.mapIndexed { idx, rb ->
+                    MeshBone(DracoAndCsgDecoder.readCString(boneNameBytes, rb.nameOffset, "Bone_$idx"), rb.parentIndex, rb.bindPose)
+                }
+                skinData = MeshSkinData(bones, bIndices, bWeights)
+            }
+        }
+
+        return mesh.copy(indices = finalIndices, skinData = skinData)
     }
+
+    fun readVerticesAndFacesPublic(
+        buf: ByteBuffer,
+        numVerts: Int,
+        vertSize: Int,
+        numFaces: Int,
+        faceSize: Int,
+        boneSkipBytes: Int
+    ): DecodedMesh? = readVerticesAndFaces(buf, numVerts, vertSize, numFaces, faceSize, boneSkipBytes)
 
     private fun readVerticesAndFaces(
         buf: ByteBuffer,
@@ -232,16 +300,23 @@ object RobloxMeshDecoder {
         val unmasked = ByteArray(raw.size) { i ->
             (raw[i].toInt() xor CSG_XOR_KEY[i % CSG_XOR_KEY.size]).toByte()
         }
-        // Check if cleartext starts with CSGMDL
-        val magic = String(unmasked, 0, 6, StandardCharsets.US_ASCII)
-        val data = if (magic == "CSGMDL") unmasked else raw
-        if (String(data, 0, 6, StandardCharsets.US_ASCII) != "CSGMDL") return null
+        // Check if cleartext starts with CSGMDL or CSGK
+        val magic6 = String(unmasked, 0, 6, StandardCharsets.US_ASCII)
+        val data = if (magic6 == "CSGMDL" || magic6.startsWith("CSGK")) unmasked else raw
+        val header6 = String(data, 0, 6, StandardCharsets.US_ASCII)
+        if (header6.startsWith("CSGK")) {
+            return DracoAndCsgDecoder.decodeCsgV6OrCsgkMesh(data)
+        }
+        if (header6 != "CSGMDL") return null
 
         return runCatching {
             val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
             buf.position(6)
             val version = buf.int
-            if (version != 2 && version != 3 && version != 4 && version != 5) return@runCatching null
+            if (version >= 6) {
+                return@runCatching DracoAndCsgDecoder.decodeCsgV6OrCsgkMesh(data)
+            }
+            if (version !in 2..5) return@runCatching null
 
             // CSGMDL v2/v3 layout: skip 16-byte hash (or 32-byte in v4+) and probe vertex block
             // Search for standard CSG Mesh2 stride marker (84 bytes/vertex or vertexCount followed by 84u)

@@ -29,7 +29,8 @@ object RbxlBinaryParser {
     private val BINARY_BLOB_PROPS = setOf(
         "MeshData", "MeshData2", "ChildData", "PhysicsData",
         "Bytecode", "ScriptBytecode", "Tags", "AttributesSerialize",
-        "SmoothGrid", "MaterialColors", "PhysicsGrid", "VoxelGridAssetContentMap"
+        "SmoothGrid", "MaterialColors", "PhysicsGrid", "VoxelGridAssetContentMap",
+        "ValuesAndTimes", "MarkerValues", "CollisionGroupData"
     )
 
     fun isBinaryRbxl(bytes: ByteArray): Boolean {
@@ -67,6 +68,7 @@ object RbxlBinaryParser {
         val instancesByRef = HashMap<Int, RbxInstance>(instanceCount.coerceAtLeast(16))
         val instancesByClass = HashMap<Int, List<RbxInstance>>(classCount.coerceAtLeast(8))
         val sharedStrings = mutableListOf<ByteArray>()
+        val sharedStringsByMd5 = HashMap<String, ByteArray>()
         val refBindings = mutableListOf<Triple<RbxInstance, String, Int>>()
         val metaEntries = HashMap<String, String>()
 
@@ -127,8 +129,12 @@ object RbxlBinaryParser {
                         val count = pBuf.int
                         repeat(count) {
                             if (pBuf.remaining() >= 20) {
-                                pBuf.position(pBuf.position() + 16) // MD5
-                                sharedStrings.add(readRawBytes(pBuf))
+                                val md5Bytes = ByteArray(16)
+                                pBuf.get(md5Bytes)
+                                val md5Hex = md5Bytes.joinToString("") { "%02x".format(it) }
+                                val raw = readRawBytes(pBuf)
+                                val deduped = sharedStringsByMd5.getOrPut(md5Hex) { raw }
+                                sharedStrings.add(deduped)
                             }
                         }
                     }
@@ -504,9 +510,18 @@ object RbxlBinaryParser {
                 }
             }
             0x1F -> buf.position(buf.position() + count * 16)
-            0x20 -> { // Font
+            0x20 -> { // Font (Family, Weight, Style, CachedFaceId)
                 for (i in 0 until count) {
-                    readRawBytes(buf); buf.short; buf.get(); readRawBytes(buf)
+                    val family = readUtf8String(buf)
+                    val weight = if (buf.remaining() >= 2) buf.short.toInt() and 0xFFFF else 400
+                    val style = if (buf.hasRemaining()) buf.get().toInt() and 0xFF else 0
+                    val cachedFaceId = readUtf8String(buf)
+                    targets[i].properties[propName] = mapOf(
+                        "Family" to family,
+                        "Weight" to weight,
+                        "Style" to style,
+                        "CachedFaceId" to cachedFaceId
+                    )
                 }
             }
             0x21 -> { // SecurityCapabilities (interleaved int64 array)
@@ -543,7 +558,20 @@ object RbxlBinaryParser {
                     }
                 }
             }
-            0x23 -> { // AssetContentMap / NetAssetRef (graceful no-crash consume)
+            0x23 -> { // AssetContentMap / NetAssetRef
+                if (buf.remaining() >= 4) {
+                    val entries = buf.int.coerceIn(0, count * 8 + 64)
+                    val resolved = HashMap<String, String>(entries)
+                    repeat(entries) {
+                        if (buf.remaining() < 8) return@repeat
+                        val k = readUtf8String(buf)
+                        val v = readUtf8String(buf)
+                        if (k.isNotEmpty()) resolved[k] = v
+                    }
+                    if (resolved.isNotEmpty()) {
+                        targets.firstOrNull()?.properties?.put(propName, resolved)
+                    }
+                }
                 buf.position(buf.limit())
             }
         }
