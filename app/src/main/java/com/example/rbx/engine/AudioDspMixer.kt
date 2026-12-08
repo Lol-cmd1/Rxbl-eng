@@ -28,7 +28,15 @@ data class SpatialAudioSourceSnapshot(
     val reverbWetDb: Float = -18f,
     val reverbDecaySec: Float = 1.0f,
     val compressorThresholdDb: Float = -18f,
-    val compressorRatio: Float = 3f
+    val compressorRatio: Float = 3f,
+    val distortionLevel: Float = 0f,
+    val echoDelaySec: Float = 0.4f,
+    val echoFeedback: Float = 0f,
+    val echoWetDb: Float = -60f,
+    val tremoloFreqHz: Float = 0f,
+    val tremoloDepth: Float = 0f,
+    val pitchShiftOctave: Float = 1f,
+    val occlusionFactor: Float = 0f
 )
 
 data class StereoDspFrame(
@@ -55,14 +63,17 @@ class AudioDspMixer(
         private set
 
     private val sourcePhases = HashMap<String, Double>()
-    private val delayLineL = FloatArray((sampleRate * 0.18f).toInt().coerceAtLeast(1024))
-    private val delayLineR = FloatArray((sampleRate * 0.18f).toInt().coerceAtLeast(1024))
+    private val delayLineL = FloatArray((sampleRate * 0.6f).toInt().coerceAtLeast(1024))
+    private val delayLineR = FloatArray((sampleRate * 0.6f).toInt().coerceAtLeast(1024))
     private var delayIdx = 0
     private var lowLpL = 0f
     private var lowLpR = 0f
+    private var occlLpL = 0f
+    private var occlLpR = 0f
     private var prevInL = 0f
     private var prevInR = 0f
     private var envFollower = 0f
+    private var tremoloPhase = 0.0
 
     @Volatile private var running = false
     private var streamThread: Thread? = null
@@ -156,7 +167,7 @@ class AudioDspMixer(
         val dist = toSource.length()
         val maxD = src.rollOffMaxDistance.coerceAtLeast(5f)
         if (dist >= maxD) return StereoDspFrame(0f, 0f, src.playbackSpeed)
-        val atten = (1f - dist / maxD).pow(1.4f).coerceIn(0f, 1f) * src.volume * masterVolume
+        val atten = (1f - dist / maxD).pow(1.4f).coerceIn(0f, 1f) * src.volume * masterVolume * (1f - src.occlusionFactor * 0.62f)
         val dir = if (dist > 0.05f) toSource / dist else Vec3.ZERO
         // Stereo constant-power pan along listener right axis
         val pan = dir.dot(listenerRight).coerceIn(-1f, 1f)
@@ -164,12 +175,12 @@ class AudioDspMixer(
         val left = cos(angle) * atten
         val right = sin(angle) * atten
 
-        // Doppler pitch factor along line-of-sight
+        // Doppler pitch factor along line-of-sight * PitchShiftSoundEffect octave
         val speedOfSound = 343f
         val vr = listenerVel.dot(dir)
         val vs = src.velocity.dot(dir)
         val doppler = ((speedOfSound - vr) / (speedOfSound - vs).coerceAtLeast(40f)).coerceIn(0.65f, 1.5f)
-        return StereoDspFrame(left, right, (src.playbackSpeed * doppler).coerceIn(0.25f, 3.0f))
+        return StereoDspFrame(left, right, (src.playbackSpeed * src.pitchShiftOctave * doppler).coerceIn(0.25f, 4.0f))
     }
 
     fun mixStereoBlock(outInterleaved: ShortArray, frameCount: Int) {
@@ -183,6 +194,13 @@ class AudioDspMixer(
         var wetGain = 0f
         var compThreshDb = -18f
         var compRatio = 3f
+        var maxDistortion = 0f
+        var echoTapSamples = 4096
+        var echoFb = 0f
+        var echoWet = 0f
+        var tremFreq = 0f
+        var tremDepth = 0f
+        var maxOcclusion = 0f
         if (srcs.isNotEmpty()) {
             maxEqL = srcs.maxOf { it.eqLowDb }
             maxEqM = srcs.maxOf { it.eqMidDb }
@@ -190,6 +208,13 @@ class AudioDspMixer(
             wetGain = srcs.maxOf { 10f.pow((it.reverbWetDb / 20f).coerceIn(-4f, 0f)) }
             compThreshDb = srcs.minOf { it.compressorThresholdDb }
             compRatio = srcs.maxOf { it.compressorRatio }
+            maxDistortion = srcs.maxOf { it.distortionLevel }
+            echoTapSamples = (srcs.maxOf { it.echoDelaySec } * sampleRate).toInt().coerceIn(256, delayLineL.size - 1)
+            echoFb = srcs.maxOf { it.echoFeedback }.coerceIn(0f, 0.9f)
+            echoWet = srcs.maxOf { if (it.echoWetDb <= -50f) 0f else 10f.pow((it.echoWetDb / 20f).coerceIn(-4f, 0.5f)) }
+            tremFreq = srcs.maxOf { it.tremoloFreqHz }
+            tremDepth = srcs.maxOf { it.tremoloDepth }.coerceIn(0f, 1f)
+            maxOcclusion = srcs.maxOf { it.occlusionFactor }.coerceIn(0f, 1f)
         }
         val lowMul = 10f.pow(maxEqL / 20f).coerceIn(0.15f, 3.0f)
         val midMul = 10f.pow(maxEqM / 20f).coerceIn(0.15f, 3.0f)
@@ -210,6 +235,13 @@ class AudioDspMixer(
                 sumR += sample * dsp.rightGain
             }
 
+            // DistortionSoundEffect waveshaper
+            if (maxDistortion > 0.01f) {
+                val drive = 1f + maxDistortion * 10f
+                sumL = kotlin.math.tanh((sumL * drive).toDouble()).toFloat()
+                sumR = kotlin.math.tanh((sumR * drive).toDouble()).toFloat()
+            }
+
             // 3-band crossover EQ filter
             lowLpL += 0.085f * (sumL - lowLpL)
             lowLpR += 0.085f * (sumR - lowLpR)
@@ -222,13 +254,32 @@ class AudioDspMixer(
             var procL = lowLpL * lowMul + midL * midMul + hpL * highMul
             var procR = lowLpR * lowMul + midR * midMul + hpR * highMul
 
-            // Multi-tap stereo Reverb feedback delay
+            // Occlusion low-pass muffling when geometry blocks direct line-of-sight
+            if (maxOcclusion > 0.05f) {
+                val lpAlpha = (0.45f - maxOcclusion * 0.36f).coerceIn(0.05f, 0.5f)
+                occlLpL += lpAlpha * (procL - occlLpL)
+                occlLpR += lpAlpha * (procR - occlLpR)
+                procL = procL * (1f - maxOcclusion * 0.75f) + occlLpL * (maxOcclusion * 0.75f)
+                procR = procR * (1f - maxOcclusion * 0.75f) + occlLpR * (maxOcclusion * 0.75f)
+            }
+
+            // TremoloSoundEffect AM LFO
+            if (tremFreq > 0.05f && tremDepth > 0.01f) {
+                tremoloPhase = (tremoloPhase + 2.0 * PI * tremFreq * dt) % (2.0 * PI)
+                val lfo = 1f - tremDepth * (0.5f + 0.5f * sin(tremoloPhase).toFloat())
+                procL *= lfo
+                procR *= lfo
+            }
+
+            // Multi-tap stereo Reverb + programmable Echo delay
             val revIdx = (delayIdx + delayLineL.size - 1764) % delayLineL.size
             val revTap2 = (delayIdx + delayLineL.size - 3100) % delayLineL.size
-            val wetL = (delayLineL[revIdx] * 0.55f + delayLineR[revTap2] * 0.35f) * wetGain
-            val wetR = (delayLineR[revIdx] * 0.55f + delayLineL[revTap2] * 0.35f) * wetGain
-            delayLineL[delayIdx] = (procL + wetR * 0.38f).coerceIn(-1.5f, 1.5f)
-            delayLineR[delayIdx] = (procR + wetL * 0.38f).coerceIn(-1.5f, 1.5f)
+            val echoIdx = (delayIdx + delayLineL.size - echoTapSamples) % delayLineL.size
+            val wetL = (delayLineL[revIdx] * 0.55f + delayLineR[revTap2] * 0.35f) * wetGain + delayLineL[echoIdx] * echoWet
+            val wetR = (delayLineR[revIdx] * 0.55f + delayLineL[revTap2] * 0.35f) * wetGain + delayLineR[echoIdx] * echoWet
+            val fbFactor = maxOf(0.38f, echoFb)
+            delayLineL[delayIdx] = (procL + delayLineR[echoIdx] * fbFactor * 0.65f + wetR * 0.28f).coerceIn(-1.5f, 1.5f)
+            delayLineR[delayIdx] = (procR + delayLineL[echoIdx] * fbFactor * 0.65f + wetL * 0.28f).coerceIn(-1.5f, 1.5f)
             delayIdx = (delayIdx + 1) % delayLineL.size
             procL += wetL
             procR += wetR
@@ -263,13 +314,18 @@ class AudioDspMixer(
 object AudioGraphCollector {
     fun collectDspSnapshots(
         sounds: List<RbxInstance>,
-        root: RbxInstance?
+        root: RbxInstance?,
+        listenerPos: Vec3 = Vec3.ZERO,
+        occlusionCheck: ((Vec3, Vec3, RbxInstance?) -> Float)? = null,
+        preIndexedEmitters: List<RbxInstance>? = null,
+        preIndexedWires: List<RbxInstance>? = null
     ): List<SpatialAudioSourceSnapshot> {
-        val out = ArrayList<SpatialAudioSourceSnapshot>()
-        val emitterNodes = root?.getDescendants()?.filter {
+        val emitterNodes = preIndexedEmitters ?: root?.getDescendants()?.filter {
             it.className == "AudioEmitter" || it.className == "AudioPlayer" || it.className == "AudioDeviceInput"
         }.orEmpty()
-        val wires = root?.getDescendants()?.filter { it.className == "Wire" }.orEmpty()
+        if (sounds.isEmpty() && emitterNodes.isEmpty()) return emptyList()
+        val wires = preIndexedWires ?: root?.getDescendants()?.filter { it.className == "Wire" }.orEmpty()
+        val out = ArrayList<SpatialAudioSourceSnapshot>()
 
         for (s in sounds) {
             if (!s.soundPlaying) continue
@@ -280,15 +336,21 @@ object AudioGraphCollector {
             val eq = effects.firstOrNull { it.className == "EqualizerSoundEffect" || it.className == "AudioEqualizer" }
             val rev = effects.firstOrNull { it.className == "ReverbSoundEffect" || it.className == "AudioReverb" }
             val comp = effects.firstOrNull { it.className == "CompressorSoundEffect" || it.className == "AudioCompressor" }
+            val distFx = effects.firstOrNull { it.className == "DistortionSoundEffect" || it.className == "AudioDistortion" }
+            val echoFx = effects.firstOrNull { it.className == "EchoSoundEffect" || it.className == "AudioEcho" }
+            val tremFx = effects.firstOrNull { it.className == "TremoloSoundEffect" }
+            val pitchFx = effects.firstOrNull { it.className == "PitchShiftSoundEffect" || it.className == "AudioPitchShifter" }
 
             // Collect DSP effects from SoundGroup / child DSP nodes (real asset playback handles PCM,
             // while AudioEmitter / AudioDeviceInput drives live DSP stream synthesis if no decoded file exists)
             val freq = (240f + (s.id.hashCode() and 0x7F) * 2.5f).coerceIn(180f, 620f)
+            val srcPos = host?.cframe?.position ?: Vec3.ZERO
+            val occl = if (host != null && host.isBasePart) occlusionCheck?.invoke(listenerPos, srcPos, host) ?: 0f else 0f
             if (s.className != "Sound" || s.soundId.isBlank()) {
                 out.add(
                     SpatialAudioSourceSnapshot(
                         id = s.id,
-                        pos = host?.cframe?.position ?: Vec3.ZERO,
+                        pos = srcPos,
                         velocity = host?.velocity ?: Vec3.ZERO,
                         baseFreqHz = freq,
                         volume = (s.soundVolume * groupVol).coerceIn(0f, 2f),
@@ -300,7 +362,15 @@ object AudioGraphCollector {
                         reverbWetDb = rev?.reverbWetLevel ?: -22f,
                         reverbDecaySec = rev?.reverbDecayTime ?: 1.1f,
                         compressorThresholdDb = comp?.compressorThreshold ?: -18f,
-                        compressorRatio = comp?.compressorRatio ?: 3f
+                        compressorRatio = comp?.compressorRatio ?: 3f,
+                        distortionLevel = distFx?.distortionLevel ?: 0f,
+                        echoDelaySec = echoFx?.echoDelay ?: 0.5f,
+                        echoFeedback = echoFx?.echoFeedback ?: 0f,
+                        echoWetDb = echoFx?.echoWetLevel ?: -60f,
+                        tremoloFreqHz = tremFx?.tremoloFrequency ?: 0f,
+                        tremoloDepth = tremFx?.tremoloDepth ?: 0f,
+                        pitchShiftOctave = pitchFx?.pitchShiftOctave ?: 1f,
+                        occlusionFactor = occl
                     )
                 )
             }
@@ -321,6 +391,11 @@ object AudioGraphCollector {
                 val eq = linkedEffects.firstOrNull { it.className == "EqualizerSoundEffect" || it.className == "AudioEqualizer" }
                 val rev = linkedEffects.firstOrNull { it.className == "ReverbSoundEffect" || it.className == "AudioReverb" }
                 val comp = linkedEffects.firstOrNull { it.className == "CompressorSoundEffect" || it.className == "AudioCompressor" }
+                val distFx = linkedEffects.firstOrNull { it.className == "DistortionSoundEffect" || it.className == "AudioDistortion" }
+                val echoFx = linkedEffects.firstOrNull { it.className == "EchoSoundEffect" || it.className == "AudioEcho" }
+                val tremFx = linkedEffects.firstOrNull { it.className == "TremoloSoundEffect" }
+                val pitchFx = linkedEffects.firstOrNull { it.className == "PitchShiftSoundEffect" || it.className == "AudioPitchShifter" }
+                val occl = occlusionCheck?.invoke(listenerPos, pos, hostPart) ?: 0f
                 out.add(
                     SpatialAudioSourceSnapshot(
                         id = node.id,
@@ -336,7 +411,15 @@ object AudioGraphCollector {
                         reverbWetDb = rev?.reverbWetLevel ?: -16f,
                         reverbDecaySec = rev?.reverbDecayTime ?: 1.2f,
                         compressorThresholdDb = comp?.compressorThreshold ?: -18f,
-                        compressorRatio = comp?.compressorRatio ?: 3f
+                        compressorRatio = comp?.compressorRatio ?: 3f,
+                        distortionLevel = distFx?.distortionLevel ?: 0f,
+                        echoDelaySec = echoFx?.echoDelay ?: 0.5f,
+                        echoFeedback = echoFx?.echoFeedback ?: 0f,
+                        echoWetDb = echoFx?.echoWetLevel ?: -60f,
+                        tremoloFreqHz = tremFx?.tremoloFrequency ?: 0f,
+                        tremoloDepth = tremFx?.tremoloDepth ?: 0f,
+                        pitchShiftOctave = pitchFx?.pitchShiftOctave ?: 1f,
+                        occlusionFactor = occl
                     )
                 )
             }

@@ -218,11 +218,11 @@ end)
     @Test
     fun testBinaryRbxlHeaderAndUncompressedChunk() {
         val out = ByteArrayOutputStream()
-        // 16-byte magic
+        // 14-byte standard Roblox binary magic
         out.write(
             byteArrayOf(
                 0x3C, 0x72, 0x6F, 0x62, 0x6C, 0x6F, 0x78, 0x21,
-                0x89.toByte(), 0xFF.toByte(), 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00
+                0x89.toByte(), 0xFF.toByte(), 0x0D, 0x0A, 0x1A, 0x0A
             )
         )
         val hdr = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN)
@@ -1966,7 +1966,7 @@ out.Parent = workspace
         out.write(
             byteArrayOf(
                 0x3C, 0x72, 0x6F, 0x62, 0x6C, 0x6F, 0x78, 0x21,
-                0x89.toByte(), 0xFF.toByte(), 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00
+                0x89.toByte(), 0xFF.toByte(), 0x0D, 0x0A, 0x1A, 0x0A
             )
         )
         val hdr = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN)
@@ -2411,7 +2411,7 @@ out.Value = "OK"
         out.write(
             byteArrayOf(
                 0x3C, 0x72, 0x6F, 0x62, 0x6C, 0x6F, 0x78, 0x21,
-                0x89.toByte(), 0xFF.toByte(), 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00
+                0x89.toByte(), 0xFF.toByte(), 0x0D, 0x0A, 0x1A, 0x0A
             )
         )
         val hdr = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN)

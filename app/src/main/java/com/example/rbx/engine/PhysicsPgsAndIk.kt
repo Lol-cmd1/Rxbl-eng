@@ -45,10 +45,12 @@ object PhysicsPgsAndIk {
         val d = cfA.position - cfB.position
         var bestPen = Float.MAX_VALUE
         var bestAxis = Vec3.UP
+        var bestAxisIdx = 1
 
-        fun testAxis(axisRaw: Vec3): Boolean {
+        fun testAxis(axisRaw: Vec3, axisIdx: Int): Boolean {
             val lenSq = axisRaw.lengthSq()
-            if (lenSq < 1e-6f) return true
+            val minLenSq = if (axisIdx >= 6) 1e-4f else 1e-6f
+            if (lenSq < minLenSq) return true
             val axis = axisRaw / sqrt(lenSq)
             val dist = abs(d.dot(axis))
             val projA = abs(axesA[0].dot(axis)) * hA[0] +
@@ -60,35 +62,201 @@ object PhysicsPgsAndIk {
             val overlap = (projA + projB) - dist
             if (overlap <= 0f) return false
             // Slightly prefer primary face axes over cross-edge axes to avoid ghost edge catches
-            if (overlap < bestPen) {
+            val effectivePen = if (axisIdx >= 6) bestPen - 1e-4f else bestPen
+            if (overlap < effectivePen) {
                 bestPen = overlap
                 bestAxis = if (d.dot(axis) >= 0f) axis else -axis
+                bestAxisIdx = axisIdx
             }
             return true
         }
 
-        for (i in 0 until 3) if (!testAxis(axesA[i])) return null
-        for (i in 0 until 3) if (!testAxis(axesB[i])) return null
+        for (i in 0 until 3) if (!testAxis(axesA[i], i)) return null
+        for (i in 0 until 3) if (!testAxis(axesB[i], 3 + i)) return null
         for (i in 0 until 3) {
             for (j in 0 until 3) {
-                if (!testAxis(axesA[i].cross(axesB[j]))) return null
+                if (!testAxis(axesA[i].cross(axesB[j]), 6 + i * 3 + j)) return null
             }
         }
 
-        // Compute representative world contact point as deepest supporting vertex along -bestAxis on A & +bestAxis on B
-        val supportA = obbSupport(cfA, axesA, hA, -bestAxis)
-        val supportB = obbSupport(cfB, axesB, hB, bestAxis)
-        val contact = (supportA + supportB) * 0.5f
+        val contact = if (bestAxisIdx < 6) {
+            computeFaceClippedContact(
+                cfA, axesA, hA,
+                cfB, axesB, hB,
+                bestAxis, bestAxisIdx
+            )
+        } else {
+            val edgeIdx = bestAxisIdx - 6
+            computeEdgeEdgeContact(
+                cfA.position, axesA, hA, edgeIdx / 3,
+                cfB.position, axesB, hB, edgeIdx % 3,
+                bestAxis
+            )
+        }
         return Triple(bestAxis, bestPen, contact)
     }
 
-    private fun obbSupport(cf: CFrame, axes: Array<Vec3>, h: FloatArray, dir: Vec3): Vec3 {
-        var p = cf.position
-        for (i in 0 until 3) {
-            val sign = if (axes[i].dot(dir) >= 0f) h[i] else -h[i]
-            p += axes[i] * sign
+    private fun computeFaceClippedContact(
+        cfA: CFrame,
+        axesA: Array<Vec3>,
+        hA: FloatArray,
+        cfB: CFrame,
+        axesB: Array<Vec3>,
+        hB: FloatArray,
+        normalBToA: Vec3,
+        bestAxisIdx: Int
+    ): Vec3 {
+        val refIsA = bestAxisIdx < 3
+        val refPos = if (refIsA) cfA.position else cfB.position
+        val refAxes = if (refIsA) axesA else axesB
+        val refH = if (refIsA) hA else hB
+        val refAxisIdx = if (refIsA) bestAxisIdx else bestAxisIdx - 3
+        // Outward normal from reference face toward the incident box
+        val refOutNormal = if (refIsA) -normalBToA else normalBToA
+
+        val incPos = if (refIsA) cfB.position else cfA.position
+        val incAxes = if (refIsA) axesB else axesA
+        val incH = if (refIsA) hB else hA
+
+        // Pick the incident box face most anti-parallel to refOutNormal
+        var incFaceIdx = 0
+        var bestAbsDot = -1f
+        for (k in 0 until 3) {
+            val ad = abs(incAxes[k].dot(refOutNormal))
+            if (ad > bestAbsDot) {
+                bestAbsDot = ad
+                incFaceIdx = k
+            }
         }
-        return p
+        val incSign = if (incAxes[incFaceIdx].dot(refOutNormal) > 0f) -1f else 1f
+        val incCenter = incPos + incAxes[incFaceIdx] * (incSign * incH[incFaceIdx])
+        val iu = (incFaceIdx + 1) % 3
+        val iv = (incFaceIdx + 2) % 3
+        val uOff = incAxes[iu] * incH[iu]
+        val vOff = incAxes[iv] * incH[iv]
+
+        var poly = listOf(
+            incCenter + uOff + vOff,
+            incCenter - uOff + vOff,
+            incCenter - uOff - vOff,
+            incCenter + uOff - vOff
+        )
+
+        val ru = (refAxisIdx + 1) % 3
+        val rv = (refAxisIdx + 2) % 3
+        poly = clipPolyAgainstPlane(poly, refPos + refAxes[ru] * refH[ru], refAxes[ru])
+        poly = clipPolyAgainstPlane(poly, refPos - refAxes[ru] * refH[ru], -refAxes[ru])
+        poly = clipPolyAgainstPlane(poly, refPos + refAxes[rv] * refH[rv], refAxes[rv])
+        poly = clipPolyAgainstPlane(poly, refPos - refAxes[rv] * refH[rv], -refAxes[rv])
+
+        val refFacePlanePos = refPos + refOutNormal * refH[refAxisIdx]
+        val behind = poly.filter { p -> (p - refFacePlanePos).dot(refOutNormal) <= 0.05f }
+        val chosen = if (behind.isNotEmpty()) behind else poly
+        if (chosen.isNotEmpty()) {
+            var sum = Vec3.ZERO
+            for (p in chosen) sum += p
+            return sum / chosen.size.toFloat()
+        }
+
+        // Fallback: clamp incident center onto reference box footprint
+        val rel = incCenter - refPos
+        val cu = rel.dot(refAxes[ru]).coerceIn(-refH[ru], refH[ru])
+        val cv = rel.dot(refAxes[rv]).coerceIn(-refH[rv], refH[rv])
+        return refPos + refAxes[ru] * cu + refAxes[rv] * cv + refOutNormal * refH[refAxisIdx]
+    }
+
+    private fun clipPolyAgainstPlane(poly: List<Vec3>, planePoint: Vec3, planeOutNormal: Vec3): List<Vec3> {
+        if (poly.isEmpty()) return poly
+        val out = ArrayList<Vec3>(poly.size + 2)
+        var prev = poly[poly.size - 1]
+        var prevDist = (prev - planePoint).dot(planeOutNormal)
+        for (curr in poly) {
+            val currDist = (curr - planePoint).dot(planeOutNormal)
+            val prevIn = prevDist <= 1e-4f
+            val currIn = currDist <= 1e-4f
+            if (currIn) {
+                if (!prevIn) {
+                    val denom = (prevDist - currDist)
+                    val t = if (abs(denom) > 1e-6f) (prevDist / denom).coerceIn(0f, 1f) else 0.5f
+                    out.add(prev + (curr - prev) * t)
+                }
+                out.add(curr)
+            } else if (prevIn) {
+                val denom = (prevDist - currDist)
+                val t = if (abs(denom) > 1e-6f) (prevDist / denom).coerceIn(0f, 1f) else 0.5f
+                out.add(prev + (curr - prev) * t)
+            }
+            prev = curr
+            prevDist = currDist
+        }
+        return out
+    }
+
+    private fun computeEdgeEdgeContact(
+        posA: Vec3,
+        axesA: Array<Vec3>,
+        hA: FloatArray,
+        edgeIdxA: Int,
+        posB: Vec3,
+        axesB: Array<Vec3>,
+        hB: FloatArray,
+        edgeIdxB: Int,
+        normalBToA: Vec3
+    ): Vec3 {
+        var midA = posA
+        for (k in 0 until 3) {
+            if (k == edgeIdxA) continue
+            val sign = if (axesA[k].dot(-normalBToA) >= 0f) hA[k] else -hA[k]
+            midA += axesA[k] * sign
+        }
+        var midB = posB
+        for (k in 0 until 3) {
+            if (k == edgeIdxB) continue
+            val sign = if (axesB[k].dot(normalBToA) >= 0f) hB[k] else -hB[k]
+            midB += axesB[k] * sign
+        }
+        val dA = axesA[edgeIdxA] * hA[edgeIdxA]
+        val dB = axesB[edgeIdxB] * hB[edgeIdxB]
+        return closestMidpointBetweenSegments(midA - dA, midA + dA, midB - dB, midB + dB)
+    }
+
+    private fun closestMidpointBetweenSegments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3): Vec3 {
+        val d1 = q1 - p1
+        val d2 = q2 - p2
+        val r = p1 - p2
+        val a = d1.dot(d1)
+        val e = d2.dot(d2)
+        val f = d2.dot(r)
+        var s: Float
+        var t: Float
+        if (a <= 1e-6f && e <= 1e-6f) {
+            return (p1 + p2) * 0.5f
+        }
+        if (a <= 1e-6f) {
+            s = 0f
+            t = (f / e).coerceIn(0f, 1f)
+        } else {
+            val c = d1.dot(r)
+            if (e <= 1e-6f) {
+                t = 0f
+                s = (-c / a).coerceIn(0f, 1f)
+            } else {
+                val b = d1.dot(d2)
+                val denom = a * e - b * b
+                s = if (denom != 0f) ((b * f - c * e) / denom).coerceIn(0f, 1f) else 0f
+                t = (b * s + f) / e
+                if (t < 0f) {
+                    t = 0f
+                    s = (-c / a).coerceIn(0f, 1f)
+                } else if (t > 1f) {
+                    t = 1f
+                    s = ((b - c) / a).coerceIn(0f, 1f)
+                }
+            }
+        }
+        val c1 = p1 + d1 * s
+        val c2 = p2 + d2 * t
+        return (c1 + c2) * 0.5f
     }
 
     /**

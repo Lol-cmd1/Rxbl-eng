@@ -53,7 +53,11 @@ class RbxAudioEngine(
         cameraPos: Vec3,
         cameraRight: Vec3 = Vec3(1f, 0f, 0f),
         dt: Float = 0.016f,
-        root: RbxInstance? = null
+        root: RbxInstance? = null,
+        audioListeners: List<RbxInstance>? = null,
+        audioEmitters: List<RbxInstance>? = null,
+        audioWires: List<RbxInstance>? = null,
+        occlusionCheck: ((Vec3, Vec3, RbxInstance?) -> Float)? = null
     ) {
         if (isPaused || masterVolume <= 0.01f) {
             players.values.forEach { mp ->
@@ -63,15 +67,30 @@ class RbxAudioEngine(
             return
         }
 
+        if (sounds.isEmpty() && audioEmitters.isNullOrEmpty() && audioListeners.isNullOrEmpty() && players.isEmpty()) {
+            return
+        }
+
         val listenerVel = if (hasPrevListener && dt > 1e-4f) {
             (cameraPos - prevListenerPos) * (1f / dt)
         } else Vec3.ZERO
         prevListenerPos = cameraPos
         hasPrevListener = true
 
-        val listenerNode = root?.getDescendants()?.firstOrNull { it.className == "AudioListener" }
+        val listenerNode = if (audioListeners != null) {
+            audioListeners.firstOrNull()
+        } else {
+            root?.getDescendants()?.firstOrNull { it.className == "AudioListener" }
+        }
         val effectivePos = listenerNode?.parent?.takeIf { it.isBasePart }?.cframe?.position ?: cameraPos
-        val dspSnapshots = AudioGraphCollector.collectDspSnapshots(sounds, root)
+        val dspSnapshots = AudioGraphCollector.collectDspSnapshots(
+            sounds = sounds,
+            root = root,
+            listenerPos = effectivePos,
+            occlusionCheck = occlusionCheck,
+            preIndexedEmitters = audioEmitters,
+            preIndexedWires = audioWires
+        )
         if (dspSnapshots.isNotEmpty()) {
             dspMixer.startIfNeeded()
         }
@@ -94,6 +113,10 @@ class RbxAudioEngine(
             }
 
             val groupVol = sound.soundGroup?.soundVolume ?: 1f
+            val pitchFx = (sound.children + sound.soundGroup?.children.orEmpty()).firstOrNull {
+                it.lightEnabled && (it.className == "PitchShiftSoundEffect" || it.className == "AudioPitchShifter")
+            }
+            val effectiveSpeed = (sound.soundPlaybackSpeed * (pitchFx?.pitchShiftOctave ?: 1f)).coerceIn(0.25f, 3f)
             val hostPart = sound.parent?.takeIf { it.isBasePart }
             val (leftVol, rightVol) = if (hostPart != null) {
                 val toSrc = hostPart.cframe.position - effectivePos
@@ -102,7 +125,8 @@ class RbxAudioEngine(
                 if (dist >= maxD) {
                     0f to 0f
                 } else {
-                    val atten = (1f - (dist / maxD)).coerceIn(0f, 1f) * sound.soundVolume * groupVol * masterVolume
+                    val occl = occlusionCheck?.invoke(effectivePos, hostPart.cframe.position, hostPart) ?: 0f
+                    val atten = (1f - (dist / maxD)).coerceIn(0f, 1f) * sound.soundVolume * groupVol * masterVolume * (1f - occl * 0.65f)
                     val dir = if (dist > 0.05f) toSrc / dist else Vec3.ZERO
                     val pan = dir.dot(cameraRight).coerceIn(-1f, 1f)
                     val l = (atten * (1f - pan * 0.5f)).coerceIn(0f, 1f)
@@ -116,10 +140,10 @@ class RbxAudioEngine(
             runCatching {
                 mp.setVolume(leftVol, rightVol)
                 mp.isLooping = sound.soundLooped
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && sound.soundPlaybackSpeed != 1f) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && (effectiveSpeed != 1f || kotlin.math.abs(mp.playbackParams.speed - effectiveSpeed) > 0.05f)) {
                     val params = mp.playbackParams
-                    if (kotlin.math.abs(params.speed - sound.soundPlaybackSpeed) > 0.05f) {
-                        mp.playbackParams = params.setSpeed(sound.soundPlaybackSpeed.coerceIn(0.25f, 3f))
+                    if (kotlin.math.abs(params.speed - effectiveSpeed) > 0.05f) {
+                        mp.playbackParams = params.setSpeed(effectiveSpeed)
                     }
                 }
                 if (!mp.isPlaying) {

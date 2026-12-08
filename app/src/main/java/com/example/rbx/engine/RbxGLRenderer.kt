@@ -154,6 +154,9 @@ class RbxGLRenderer(
         meshLibrary.initAll()
         initShadowFbos()
         initViewportFrameFbo()
+        val now = System.nanoTime()
+        lastFrameNs = now
+        lastFpsTimestampNs = now
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -185,7 +188,7 @@ class RbxGLRenderer(
 
         // Render any visible ViewportFrame children offscreen into cached Bitmaps
         vpFrameTick++
-        if (snapshot.viewportFrames.isNotEmpty() && (vpFrameTick % 4 == 1) && vpFbo != 0) {
+        if (snapshot.viewportFrames.isNotEmpty() && vpFrameTick > 2 && (vpFrameTick % 4 == 2) && vpFbo != 0) {
             renderViewportFramesOffscreen(wShader, skShader, snapshot.viewportFrames, snapshot.lighting)
         }
 
@@ -351,6 +354,11 @@ class RbxGLRenderer(
         GLES30.glUniform3f(skShader.uAtmoDecay, snapshot.lighting.atmoDecay.r, snapshot.lighting.atmoDecay.g, snapshot.lighting.atmoDecay.b)
         GLES30.glUniform1f(skShader.uSunRaysIntensity, snapshot.lighting.sunRaysIntensity)
         GLES30.glUniform1f(skShader.uSunRaysSpread, snapshot.lighting.sunRaysSpread)
+        GLES30.glUniform1f(skShader.uTime, elapsedSec)
+        GLES30.glUniform1i(skShader.uCloudsEnabled, if (snapshot.lighting.cloudsEnabled) 1 else 0)
+        GLES30.glUniform1f(skShader.uCloudsCover, snapshot.lighting.cloudsCover)
+        GLES30.glUniform1f(skShader.uCloudsDensity, snapshot.lighting.cloudsDensity)
+        GLES30.glUniform3f(skShader.uCloudsColor, snapshot.lighting.cloudsColor.r, snapshot.lighting.cloudsColor.g, snapshot.lighting.cloudsColor.b)
         if (cubeTex != 0) {
             GLES30.glActiveTexture(GLES30.GL_TEXTURE5)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_CUBE_MAP, cubeTex)

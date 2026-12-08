@@ -39,6 +39,7 @@ class BloxViewModel(application: Application) : AndroidViewModel(application) {
     val settings: StateFlow<EngineSettings> = repository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), EngineSettings())
 
+    private val _bundledPlaces = MutableStateFlow(repository.bundledPlaces)
     private val _filter = MutableStateFlow(LibraryFilter.ALL)
     private val _search = MutableStateFlow("")
     private val _loading = MutableStateFlow(false)
@@ -46,8 +47,15 @@ class BloxViewModel(application: Application) : AndroidViewModel(application) {
     private val _error = MutableStateFlow<String?>(null)
     private val _assetStatsTick = MutableStateFlow(0)
 
+    init {
+        viewModelScope.launch {
+            _bundledPlaces.value = repository.inspectBundledCatalogStats()
+        }
+    }
+
     val libraryState: StateFlow<LibraryUiState> = combine(
         repository.importedPlacesFlow,
+        _bundledPlaces,
         _filter,
         _search,
         _loading,
@@ -56,12 +64,14 @@ class BloxViewModel(application: Application) : AndroidViewModel(application) {
     ) { arr ->
         @Suppress("UNCHECKED_CAST")
         val imported = arr[0] as List<PlaceCatalogItem>
-        val filter = arr[1] as LibraryFilter
-        val query = arr[2] as String
-        val loading = arr[3] as Boolean
-        val status = arr[4] as String?
+        @Suppress("UNCHECKED_CAST")
+        val bundled = arr[1] as List<PlaceCatalogItem>
+        val filter = arr[2] as LibraryFilter
+        val query = arr[3] as String
+        val loading = arr[4] as Boolean
+        val status = arr[5] as String?
 
-        val all = imported + repository.bundledPlaces
+        val all = imported + bundled
         val filtered = all.filter { item ->
             val matchesFilter = when (filter) {
                 LibraryFilter.ALL -> true
@@ -70,6 +80,7 @@ class BloxViewModel(application: Application) : AndroidViewModel(application) {
             }
             val matchesQuery = query.isBlank() ||
                 item.title.contains(query, ignoreCase = true) ||
+                item.subtitle.contains(query, ignoreCase = true) ||
                 item.format.contains(query, ignoreCase = true)
             matchesFilter && matchesQuery
         }
@@ -151,24 +162,36 @@ class BloxViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun launchPlace(item: PlaceCatalogItem, initialMode: CameraMode, onLaunched: () -> Unit) {
+        if (_loading.value) return
         viewModelScope.launch {
             _loading.value = true
             _error.value = null
             val res = repository.loadPlace(item)
-            _loading.value = false
             res.onSuccess { place ->
-                _activeController.value?.release()
                 val cfg = settings.value
-                _activeController.value = EngineController(
-                    place = place,
-                    assetManager = assetManager,
-                    initialMode = initialMode,
-                    initialShadows = cfg.shadowsEnabled,
-                    initialStuds = cfg.studsEnabled,
-                    initialFov = cfg.fovDeg
-                )
-                onLaunched()
+                val prev = _activeController.value
+                val controllerResult = runCatching {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        prev?.release()
+                        EngineController(
+                            place = place,
+                            assetManager = assetManager,
+                            initialMode = initialMode,
+                            initialShadows = cfg.shadowsEnabled,
+                            initialStuds = cfg.studsEnabled,
+                            initialFov = cfg.fovDeg
+                        )
+                    }
+                }
+                _loading.value = false
+                controllerResult.onSuccess { controller ->
+                    _activeController.value = controller
+                    onLaunched()
+                }.onFailure { err ->
+                    _error.value = "Failed to initialize '${item.title}': ${err.message}"
+                }
             }.onFailure { err ->
+                _loading.value = false
                 _error.value = "Failed to open '${item.title}': ${err.message}"
             }
         }

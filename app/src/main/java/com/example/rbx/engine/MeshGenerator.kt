@@ -73,8 +73,12 @@ class MeshLibrary {
         private set
     private var dynamicRibbonVao = 0
     private var dynamicRibbonVbo = 0
+    private var dynamicRibbonBuf: FloatBuffer? = null
+    private var dynamicRibbonBufCapFloats = 0
     private var instanceVbo = 0
     private var instanceCapacityFloats = 0
+    private var instanceDirectBuf: FloatBuffer? = null
+    private var instanceDirectBufCapFloats = 0
 
     fun initAll() {
         meshes[PartShape.Block] = uploadMesh(buildBlockData())
@@ -111,14 +115,21 @@ class MeshLibrary {
 
     fun drawDynamicRibbon(vertices: FloatArray, vertexCount: Int) {
         if (dynamicRibbonVao == 0 || vertexCount < 4) return
-        val buf: FloatBuffer = ByteBuffer.allocateDirect(vertices.size * 4)
-            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-                put(vertices)
-                position(0)
-            }
+        val neededFloats = vertices.size
+        val buf = if (dynamicRibbonBuf != null && dynamicRibbonBufCapFloats >= neededFloats) {
+            dynamicRibbonBuf!!
+        } else {
+            val newCap = (neededFloats * 3) / 2
+            dynamicRibbonBufCapFloats = newCap
+            ByteBuffer.allocateDirect(newCap * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer().also { dynamicRibbonBuf = it }
+        }
+        buf.clear()
+        buf.put(vertices, 0, neededFloats)
+        buf.flip()
         GLES30.glBindVertexArray(dynamicRibbonVao)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, dynamicRibbonVbo)
-        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertices.size * 4, buf, GLES30.GL_DYNAMIC_DRAW)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, neededFloats * 4, buf, GLES30.GL_DYNAMIC_DRAW)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, vertexCount)
         GLES30.glBindVertexArray(0)
     }
@@ -226,11 +237,17 @@ class MeshLibrary {
     fun drawInstanced(mesh: GpuMesh, instanceData: FloatArray, instanceCount: Int) {
         if (instanceCount <= 0 || instanceVbo == 0 || mesh.ibo == 0) return
         val neededFloats = instanceCount * 24
-        val buf = ByteBuffer.allocateDirect(neededFloats * 4)
-            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-                put(instanceData, 0, neededFloats)
-                position(0)
-            }
+        val buf = if (instanceDirectBuf != null && instanceDirectBufCapFloats >= neededFloats) {
+            instanceDirectBuf!!
+        } else {
+            val newCap = (neededFloats * 3) / 2
+            instanceDirectBufCapFloats = newCap
+            ByteBuffer.allocateDirect(newCap * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer().also { instanceDirectBuf = it }
+        }
+        buf.clear()
+        buf.put(instanceData, 0, neededFloats)
+        buf.flip()
         GLES30.glBindVertexArray(mesh.vao)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, instanceVbo)
         if (neededFloats > instanceCapacityFloats) {

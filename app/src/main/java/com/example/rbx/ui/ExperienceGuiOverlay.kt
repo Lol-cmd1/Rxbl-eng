@@ -82,6 +82,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.rbx.engine.ActivePromptUi
@@ -471,7 +472,7 @@ private fun GuiNodeRenderer(
             ViewportFrameContent(inst = inst, revision = revision)
         }
 
-        // Image content
+        // Image content (supports Stretch, Fit, Crop, Tile, and 9-Slice via SliceCenter / SliceScale)
         if ((inst.className == "ImageLabel" || inst.className == "ImageButton") && inst.imageUrl.isNotBlank()) {
             val bmp = remember(inst.imageUrl, revision) {
                 assetManager.normalizeAssetId(inst.imageUrl)?.let { assetManager.decodedBitmaps[it] }
@@ -480,13 +481,16 @@ private fun GuiNodeRenderer(
                 val imgTint = if (inst.imageColor != Color3.WHITE) {
                     ColorFilter.tint(Color(inst.imageColor.toIntArgb()), BlendMode.Modulate)
                 } else null
-                Image(
-                    bitmap = bmp.asImageBitmap(),
+                val alphaVal = (1f - inst.imageTransparency).coerceIn(0f, 1f)
+                RobloxImageContent(
+                    bitmap = bmp,
                     contentDescription = inst.name,
-                    alpha = (1f - inst.imageTransparency).coerceIn(0f, 1f),
+                    scaleType = inst.imageScaleType,
+                    sliceCenter = inst.sliceCenter,
+                    sliceScale = inst.sliceScale,
+                    alpha = alphaVal,
                     colorFilter = imgTint,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
+                    density = density
                 )
             }
         }
@@ -1422,3 +1426,113 @@ private fun ProximityPromptPill(
         }
     }
 }
+
+@Composable
+private fun RobloxImageContent(
+    bitmap: android.graphics.Bitmap,
+    contentDescription: String,
+    scaleType: String,
+    sliceCenter: com.example.rbx.model.RbxRect,
+    sliceScale: Float,
+    alpha: Float,
+    colorFilter: ColorFilter?,
+    density: Float
+) {
+    val imgBmp = remember(bitmap) { bitmap.asImageBitmap() }
+    val bw = bitmap.width
+    val bh = bitmap.height
+    val hasValidSlice = scaleType.equals("Slice", ignoreCase = true) &&
+        bw > 2 && bh > 2 &&
+        (sliceCenter.max.x > sliceCenter.min.x || sliceCenter.min.x > 0f || sliceCenter.min.y > 0f)
+
+    when {
+        hasValidSlice -> {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val dstW = size.width.roundToInt().coerceAtLeast(1)
+                val dstH = size.height.roundToInt().coerceAtLeast(1)
+                val sx1 = sliceCenter.min.x.roundToInt().coerceIn(0, bw - 1)
+                val sy1 = sliceCenter.min.y.roundToInt().coerceIn(0, bh - 1)
+                val sx2 = sliceCenter.max.x.roundToInt().coerceIn(sx1 + 1, bw)
+                val sy2 = sliceCenter.max.y.roundToInt().coerceIn(sy1 + 1, bh)
+
+                val sc = (sliceScale * density).coerceAtLeast(0.25f)
+                val leftDst = (sx1 * sc).roundToInt().coerceIn(0, dstW / 2)
+                val rightDst = ((bw - sx2) * sc).roundToInt().coerceIn(0, dstW - leftDst)
+                val topDst = (sy1 * sc).roundToInt().coerceIn(0, dstH / 2)
+                val bottomDst = ((bh - sy2) * sc).roundToInt().coerceIn(0, dstH - topDst)
+                val midDstW = (dstW - leftDst - rightDst).coerceAtLeast(0)
+                val midDstH = (dstH - topDst - bottomDst).coerceAtLeast(0)
+
+                val srcXs = intArrayOf(0, sx1, sx2, bw)
+                val srcYs = intArrayOf(0, sy1, sy2, bh)
+                val dstXs = intArrayOf(0, leftDst, leftDst + midDstW, dstW)
+                val dstYs = intArrayOf(0, topDst, topDst + midDstH, dstH)
+
+                for (row in 0..2) {
+                    val sh = srcYs[row + 1] - srcYs[row]
+                    val dh = dstYs[row + 1] - dstYs[row]
+                    if (sh <= 0 || dh <= 0) continue
+                    for (col in 0..2) {
+                        val sw = srcXs[col + 1] - srcXs[col]
+                        val dw = dstXs[col + 1] - dstXs[col]
+                        if (sw <= 0 || dw <= 0) continue
+                        drawImage(
+                            image = imgBmp,
+                            srcOffset = IntOffset(srcXs[col], srcYs[row]),
+                            srcSize = IntSize(sw, sh),
+                            dstOffset = IntOffset(dstXs[col], dstYs[row]),
+                            dstSize = IntSize(dw, dh),
+                            alpha = alpha,
+                            colorFilter = colorFilter
+                        )
+                    }
+                }
+            }
+        }
+        scaleType.equals("Tile", ignoreCase = true) && bw > 0 && bh > 0 -> {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val tileW = (bw * density).roundToInt().coerceIn(8, 2048)
+                val tileH = (bh * density).roundToInt().coerceIn(8, 2048)
+                val maxX = size.width.roundToInt()
+                val maxY = size.height.roundToInt()
+                var y = 0
+                var rows = 0
+                while (y < maxY && rows < 32) {
+                    var x = 0
+                    var cols = 0
+                    while (x < maxX && cols < 32) {
+                        drawImage(
+                            image = imgBmp,
+                            srcOffset = IntOffset.Zero,
+                            srcSize = IntSize(bw, bh),
+                            dstOffset = IntOffset(x, y),
+                            dstSize = IntSize(tileW, tileH),
+                            alpha = alpha,
+                            colorFilter = colorFilter
+                        )
+                        x += tileW
+                        cols++
+                    }
+                    y += tileH
+                    rows++
+                }
+            }
+        }
+        else -> {
+            val contentScale = when {
+                scaleType.equals("Crop", ignoreCase = true) -> ContentScale.Crop
+                scaleType.equals("Fit", ignoreCase = true) -> ContentScale.Fit
+                else -> ContentScale.FillBounds
+            }
+            Image(
+                bitmap = imgBmp,
+                contentDescription = contentDescription,
+                alpha = alpha,
+                colorFilter = colorFilter,
+                contentScale = contentScale,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+

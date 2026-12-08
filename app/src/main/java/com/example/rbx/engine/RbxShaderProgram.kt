@@ -78,6 +78,11 @@ class SkyShaderProgram {
     val uAtmoDecay = GLES30.glGetUniformLocation(programId, "uAtmoDecay")
     val uSunRaysIntensity = GLES30.glGetUniformLocation(programId, "uSunRaysIntensity")
     val uSunRaysSpread = GLES30.glGetUniformLocation(programId, "uSunRaysSpread")
+    val uTime = GLES30.glGetUniformLocation(programId, "uTime")
+    val uCloudsEnabled = GLES30.glGetUniformLocation(programId, "uCloudsEnabled")
+    val uCloudsCover = GLES30.glGetUniformLocation(programId, "uCloudsCover")
+    val uCloudsDensity = GLES30.glGetUniformLocation(programId, "uCloudsDensity")
+    val uCloudsColor = GLES30.glGetUniformLocation(programId, "uCloudsColor")
 
     fun release() = GLES30.glDeleteProgram(programId)
 
@@ -94,6 +99,7 @@ class SkyShaderProgram {
         """
         private const val FRAG = """#version 300 es
             precision highp float;
+            precision highp int;
             in vec3 vDir;
             uniform vec3 uSunDir;
             uniform float uClockTime;
@@ -107,12 +113,43 @@ class SkyShaderProgram {
             uniform vec3 uAtmoDecay;
             uniform float uSunRaysIntensity;
             uniform float uSunRaysSpread;
+            uniform float uTime;
+            uniform int uCloudsEnabled;
+            uniform float uCloudsCover;
+            uniform float uCloudsDensity;
+            uniform vec3 uCloudsColor;
             out vec4 fragColor;
 
             float hash3(vec3 p) {
                 p = fract(p * vec3(443.897, 441.423, 437.195));
                 p += dot(p, p.yzx + 19.19);
                 return fract((p.x + p.y) * p.z);
+            }
+
+            float cloudHash(vec2 p) {
+                return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+            }
+
+            float cloudNoise(vec2 p) {
+                vec2 i = floor(p);
+                vec2 f = fract(p);
+                vec2 u = f * f * (3.0 - 2.0 * f);
+                float a = cloudHash(i);
+                float b = cloudHash(i + vec2(1.0, 0.0));
+                float c = cloudHash(i + vec2(0.0, 1.0));
+                float d = cloudHash(i + vec2(1.0, 1.0));
+                return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+            }
+
+            float cloudFbm(vec2 p) {
+                float v = 0.0;
+                float amp = 0.5;
+                for (int i = 0; i < 4; i++) {
+                    v += amp * cloudNoise(p);
+                    p = p * 2.05 + vec2(17.3, 9.2);
+                    amp *= 0.5;
+                }
+                return v;
             }
 
             void main() {
@@ -169,6 +206,26 @@ class SkyShaderProgram {
                 }
                 vec3 sunTint = mix(vec3(1.0, 0.55, 0.25), vec3(1.0, 0.97, 0.88), clamp(sunElev * 3.0, 0.0, 1.0));
                 sky += sunTint * (sunDisc * 2.2 + sunGlow * max(max(dayFactor, twilight), 0.25));
+
+                // Procedural Roblox Clouds layer (ray-projected onto upper dome)
+                if (uCloudsEnabled == 1 && dir.y > 0.015 && uCloudsCover > 0.02 && uCloudsDensity > 0.02) {
+                    vec2 uv = dir.xz / (dir.y + 0.18) * 1.45 + vec2(uTime * 0.018, uTime * 0.009);
+                    float baseN = cloudFbm(uv);
+                    float detailN = cloudFbm(uv * 2.4 - vec2(uTime * 0.012, 0.0));
+                    float shape = baseN * 0.72 + detailN * 0.28;
+                    float thresh = mix(0.76, 0.26, clamp(uCloudsCover, 0.0, 1.0));
+                    float alphaC = smoothstep(thresh, thresh + 0.24, shape) * clamp(uCloudsDensity, 0.0, 1.0);
+                    float horizonFade = smoothstep(0.015, 0.18, dir.y);
+                    alphaC *= horizonFade;
+
+                    float silver = pow(max(dot(dir, sun), 0.0), 6.0) * 0.45;
+                    vec3 dayCloud = uCloudsColor * mix(vec3(0.55, 0.62, 0.74), vec3(1.0, 0.98, 0.95), clamp(0.45 + dayFactor * 0.55, 0.0, 1.0));
+                    vec3 nightCloud = uCloudsColor * vec3(0.14, 0.18, 0.28);
+                    vec3 cCol = mix(nightCloud, dayCloud, max(dayFactor, twilight * 0.65));
+                    cCol = mix(cCol, vec3(1.0, 0.62, 0.36), twilight * 0.48);
+                    cCol += sunTint * silver * (1.0 - alphaC * 0.45);
+                    sky = mix(sky, cCol, alphaC * 0.88);
+                }
 
                 // Atmosphere horizon haze & decay scatter
                 float horizonHaze = smoothstep(0.24 + uAtmoHaze * 0.06, -0.06, dir.y);
@@ -335,6 +392,7 @@ class PostFxShaderProgram {
         """
         private const val FRAG = """#version 300 es
             precision highp float;
+            precision highp int;
             in vec2 vUv;
             uniform sampler2D uSceneTex;
             uniform sampler2D uDepthTex;
@@ -562,6 +620,7 @@ class WorldShaderProgram {
 
         private const val FRAG = """#version 300 es
             precision highp float;
+            precision highp int;
 
             in vec3 vWorldPos;
             in vec3 vWorldNormal;

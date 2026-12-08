@@ -24,15 +24,15 @@ class RbxInstance(
     var name: String = className,
     var parent: RbxInstance? = null
 ) {
-    val children = mutableListOf<RbxInstance>()
-    val properties = mutableMapOf<String, Any?>()
+    val children: MutableList<RbxInstance> = ArrayList(0)
+    var properties: MutableMap<String, Any?> = HashMap(0)
 
     // Cached fast-access fields for 60 FPS engine & physics
     var isBasePart: Boolean = false
     var isSpawnLocation: Boolean = false
     var isSeat: Boolean = false
     var cframe: CFrame = CFrame.IDENTITY
-    var size: Vec3 = Vec3(4f, 1.2f, 2f)
+    var size: Vec3 = DEFAULT_PART_SIZE
     var initialSize: Vec3 = Vec3.ZERO
     var color: Color3 = Color3.MEDIUM_STONE_GREY
     var material: RbxMaterial = RbxMaterial.Plastic
@@ -51,8 +51,8 @@ class RbxInstance(
     var friction: Float = 0.35f
     var restitution: Float = 0.25f
     var density: Float = 1.0f
-    var partTags: MutableSet<String> = LinkedHashSet()
-    val attributes: MutableMap<String, Any?> = LinkedHashMap()
+    var partTags: MutableSet<String> = HashSet(0)
+    var attributes: MutableMap<String, Any?> = HashMap(0)
     var collisionGroup: String = "Default"
 
     // Attachment / Constraint / Mover properties
@@ -72,7 +72,7 @@ class RbxInstance(
     var springStiffness: Float = 180f
     var springDamping: Float = 14f
     var springFreeLength: Float = 6f
-    var maxForce: Vec3 = Vec3(4000f, 4000f, 4000f)
+    var maxForce: Vec3 = DEFAULT_MAX_FORCE
     var moverVelocity: Vec3 = Vec3.ZERO
     var moverForce: Vec3 = Vec3.ZERO
     var moverTargetPos: Vec3 = Vec3.ZERO
@@ -97,9 +97,9 @@ class RbxInstance(
     var alignOneAttachment: Boolean = true
     var rigidityEnabled: Boolean = false
     var velocityConstraintMode: String = "Vector"
-    var lineDirection: Vec3 = Vec3(1f, 0f, 0f)
-    var planeTangent: Vec3 = Vec3(1f, 0f, 0f)
-    var planeBinormal: Vec3 = Vec3(0f, 0f, 1f)
+    var lineDirection: Vec3 = UNIT_X
+    var planeTangent: Vec3 = UNIT_X
+    var planeBinormal: Vec3 = UNIT_Z
     var lineForceMagnitude: Float = 0f
     var inverseSquareLaw: Boolean = false
     var restAngle: Float = 0f
@@ -145,6 +145,7 @@ class RbxInstance(
     var physicsDataBytes: ByteArray? = null
     @Volatile
     private var cachedPhysicsHulls: List<CsgConvexHull>? = null
+    internal var hasExplicitColor3: Boolean = false
     var meshType: String = ""
     var meshScale: Vec3 = Vec3.ONE
     var studsPerTileU: Float = 2f
@@ -164,7 +165,7 @@ class RbxInstance(
 
     // Light properties
     var lightEnabled: Boolean = true
-    var lightColor: Color3 = Color3(1f, 1f, 1f)
+    var lightColor: Color3 = Color3.WHITE
     var lightBrightness: Float = 1f
     var lightRange: Float = 16f
     var lightAngle: Float = 90f
@@ -185,7 +186,7 @@ class RbxInstance(
     var valueData: Any? = null
     var labelText: String = ""
     var placeholderText: String = ""
-    var placeholderColor: Color3 = Color3.fromRgb(178, 178, 178)
+    var placeholderColor: Color3 = DEFAULT_PLACEHOLDER_COLOR
     var clearTextOnFocus: Boolean = true
     var textEditable: Boolean = true
     var isGuiElement: Boolean = false
@@ -193,12 +194,12 @@ class RbxInstance(
     var guiEnabled: Boolean = true
     var ignoreGuiInset: Boolean = false
     var guiPosition: UDim2 = UDim2.ZERO
-    var guiSize: UDim2 = UDim2(0f, 100, 0f, 100)
+    var guiSize: UDim2 = DEFAULT_GUI_SIZE
     var anchorPoint: Vec2 = Vec2.ZERO
     var backgroundColor: Color3 = Color3.WHITE
     var backgroundTransparency: Float = 0f
     var borderSizePixel: Int = 1
-    var borderColor: Color3 = Color3.fromRgb(27, 42, 53)
+    var borderColor: Color3 = DEFAULT_BORDER_COLOR
     var zIndex: Int = 1
     var clipsDescendants: Boolean = false
     var layoutOrder: Int = 0
@@ -211,6 +212,9 @@ class RbxInstance(
     var imageUrl: String = ""
     var imageColor: Color3 = Color3.WHITE
     var imageTransparency: Float = 0f
+    var imageScaleType: String = "Stretch"
+    var sliceCenter: RbxRect = DEFAULT_SLICE_CENTER
+    var sliceScale: Float = 1f
     var cornerRadius: UDim = UDim.ZERO
     var strokeThickness: Float = 1f
     var strokeColor: Color3 = Color3.BLACK
@@ -219,7 +223,7 @@ class RbxInstance(
     var guiRotation: Float = 0f
     var automaticCanvasSize: String = "None"
     var minSize: Vec2 = Vec2.ZERO
-    var maxSize: Vec2 = Vec2(100000f, 100000f)
+    var maxSize: Vec2 = DEFAULT_MAX_SIZE
     var flexMode: String = "None"
     var growRatio: Float = 0f
     var shrinkRatio: Float = 0f
@@ -234,12 +238,12 @@ class RbxInstance(
     var paddingBottom: UDim = UDim.ZERO
     var paddingLeft: UDim = UDim.ZERO
     var paddingRight: UDim = UDim.ZERO
-    var canvasSize: UDim2 = UDim2(0f, 0, 2f, 0)
+    var canvasSize: UDim2 = DEFAULT_CANVAS_SIZE
     var canvasPosition: Vec2 = Vec2.ZERO
     var scrollingEnabled: Boolean = true
     var scrollBarThickness: Int = 8
-    var cellSize: UDim2 = UDim2(0f, 100, 0f, 100)
-    var cellPadding: UDim2 = UDim2(0f, 5, 0f, 5)
+    var cellSize: UDim2 = DEFAULT_GUI_SIZE
+    var cellPadding: UDim2 = DEFAULT_CELL_PADDING
     var aspectRatio: Float = 1f
     var uiScale: Float = 1f
     var gradientColors: List<ColorSequenceKeypoint> = emptyList()
@@ -286,7 +290,7 @@ class RbxInstance(
     var beamCurveSize1: Float = 0f
     var beamTextureSpeed: Float = 1f
     var trailMinLength: Float = 0.25f
-    var highlightFillColor: Color3 = Color3(1f, 0f, 0f)
+    var highlightFillColor: Color3 = DEFAULT_HIGHLIGHT_FILL
     var highlightOutlineColor: Color3 = Color3.WHITE
     var highlightFillTransparency: Float = 0.5f
     var highlightOutlineTransparency: Float = 0f
@@ -305,10 +309,14 @@ class RbxInstance(
     var skyUp: String = ""
     var atmoDensity: Float = 0.3f
     var atmoOffset: Float = 0.25f
-    var atmoColor: Color3 = Color3.fromRgb(199, 199, 199)
-    var atmoDecay: Color3 = Color3.fromRgb(106, 112, 125)
+    var atmoColor: Color3 = DEFAULT_ATMO_COLOR
+    var atmoDecay: Color3 = DEFAULT_ATMO_DECAY
     var atmoGlare: Float = 0f
     var atmoHaze: Float = 0f
+    var cloudsEnabled: Boolean = true
+    var cloudsCover: Float = 0.5f
+    var cloudsDensity: Float = 0.7f
+    var cloudsColor: Color3 = Color3.WHITE
     var blurSize: Float = 0f
     var sunRaysIntensity: Float = 0f
     var sunRaysSpread: Float = 0.4f
@@ -332,6 +340,14 @@ class RbxInstance(
     var reverbDecayTime: Float = 1.2f
     var compressorThreshold: Float = -18f
     var compressorRatio: Float = 3f
+    var distortionLevel: Float = 0.5f
+    var echoDelay: Float = 0.5f
+    var echoFeedback: Float = 0.4f
+    var echoDryLevel: Float = 0f
+    var echoWetLevel: Float = -6f
+    var tremoloFrequency: Float = 5f
+    var tremoloDepth: Float = 0.5f
+    var pitchShiftOctave: Float = 1f
     var audioWireSource: RbxInstance? = null
     var audioWireTarget: RbxInstance? = null
 
@@ -509,6 +525,9 @@ class RbxInstance(
         copy.imageUrl = imageUrl
         copy.imageColor = imageColor
         copy.imageTransparency = imageTransparency
+        copy.imageScaleType = imageScaleType
+        copy.sliceCenter = sliceCenter
+        copy.sliceScale = sliceScale
         copy.cornerRadius = cornerRadius
         copy.strokeThickness = strokeThickness
         copy.strokeColor = strokeColor
@@ -594,6 +613,10 @@ class RbxInstance(
         copy.atmoDecay = atmoDecay
         copy.atmoGlare = atmoGlare
         copy.atmoHaze = atmoHaze
+        copy.cloudsEnabled = cloudsEnabled
+        copy.cloudsCover = cloudsCover
+        copy.cloudsDensity = cloudsDensity
+        copy.cloudsColor = cloudsColor
         copy.blurSize = blurSize
         copy.sunRaysIntensity = sunRaysIntensity
         copy.sunRaysSpread = sunRaysSpread
@@ -615,6 +638,14 @@ class RbxInstance(
         copy.reverbDecayTime = reverbDecayTime
         copy.compressorThreshold = compressorThreshold
         copy.compressorRatio = compressorRatio
+        copy.distortionLevel = distortionLevel
+        copy.echoDelay = echoDelay
+        copy.echoFeedback = echoFeedback
+        copy.echoDryLevel = echoDryLevel
+        copy.echoWetLevel = echoWetLevel
+        copy.tremoloFrequency = tremoloFrequency
+        copy.tremoloDepth = tremoloDepth
+        copy.pitchShiftOctave = pitchShiftOctave
         copy.audioWireSource = audioWireSource
         copy.audioWireTarget = audioWireTarget
     }
@@ -784,106 +815,121 @@ class RbxInstance(
         return cachedSurfaceApp
     }
 
-    fun finalizeProperties() {
+    fun finalizeProperties(pruneConsumed: Boolean = false, preserveDirectFields: Boolean = false) {
         isBasePart = className in BASE_PART_CLASSES
         isSpawnLocation = className == "SpawnLocation"
         isSeat = className == "Seat" || className == "VehicleSeat"
         isGuiElement = className in GUI_CLASSES
-        name = (properties["Name"] as? String)?.takeIf { it.isNotEmpty() } ?: className
+        (properties["Name"] as? String)?.takeIf { it.isNotEmpty() }?.let { name = it }
+        if (!preserveDirectFields && properties["Name"] == null) name = className
 
         // Parse Roblox Tags (BinaryString or null-separated String)
         when (val rawTags = properties["Tags"]) {
-            is ByteArray -> {
-                val decoded = String(rawTags, Charsets.UTF_8)
-                decoded.split('\u0000').map { it.trim() }.filter { it.isNotEmpty() }.forEach { partTags.add(it) }
-            }
-            is String -> {
-                rawTags.split('\u0000', ',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { partTags.add(it) }
-            }
+            is ByteArray -> parseTagsBytes(rawTags)
+            is String -> parseTagsString(rawTags)
         }
         (properties["AttributesSerialize"] as? ByteArray)?.let { rawAttrs ->
             decodeAttributesBlob(rawAttrs)
         }
 
         if (isBasePart) {
-            cframe = (properties["CFrame"] as? CFrame) ?: CFrame.IDENTITY
-            size = (properties["size"] as? Vec3)
-                ?: (properties["Size"] as? Vec3)
-                ?: when (className) {
-                    "SpawnLocation" -> Vec3(12f, 1f, 12f)
-                    else -> Vec3(4f, 1.2f, 2f)
+            if (!preserveDirectFields) {
+                cframe = (properties["CFrame"] as? CFrame) ?: CFrame.IDENTITY
+                size = (properties["size"] as? Vec3)
+                    ?: (properties["Size"] as? Vec3)
+                    ?: when (className) {
+                        "SpawnLocation" -> Vec3(12f, 1f, 12f)
+                        else -> Vec3(4f, 1.2f, 2f)
+                    }
+                cachedBoundingRadius = size.length() * 0.5f
+                initialSize = (properties["InitialSize"] as? Vec3) ?: Vec3.ZERO
+
+                color = when {
+                    properties["Color3uint8"] is Color3 -> properties["Color3uint8"] as Color3
+                    properties["Color"] is Color3 -> properties["Color"] as Color3
+                    properties["BrickColor"] is Int -> BrickColors.colorFromId(properties["BrickColor"] as Int)
+                    properties["BrickColor"] is String -> BrickColors.colorFromName(properties["BrickColor"] as String)
+                    else -> Color3.MEDIUM_STONE_GREY
                 }
-            cachedBoundingRadius = size.length() * 0.5f
-            initialSize = (properties["InitialSize"] as? Vec3) ?: Vec3.ZERO
 
-            color = when {
-                properties["Color3uint8"] is Color3 -> properties["Color3uint8"] as Color3
-                properties["Color"] is Color3 -> properties["Color"] as Color3
-                properties["BrickColor"] is Int -> BrickColors.colorFromId(properties["BrickColor"] as Int)
-                properties["BrickColor"] is String -> BrickColors.colorFromName(properties["BrickColor"] as String)
-                else -> Color3.MEDIUM_STONE_GREY
-            }
-
-            material = when (val m = properties["Material"]) {
-                is Int -> RbxMaterial.fromEnumValue(m)
-                is String -> RbxMaterial.fromName(m)
-                else -> RbxMaterial.Plastic
-            }
-
-            shape = when (className) {
-                "WedgePart" -> PartShape.Wedge
-                "CornerWedgePart" -> PartShape.CornerWedge
-                else -> when (val s = properties["shape"] ?: properties["Shape"]) {
-                    is Int -> PartShape.fromToken(s)
-                    is String -> PartShape.fromString(s)
-                    else -> PartShape.Block
+                material = when (val m = properties["Material"]) {
+                    is Int -> RbxMaterial.fromEnumValue(m)
+                    is String -> RbxMaterial.fromName(m)
+                    else -> RbxMaterial.Plastic
                 }
-            }
 
-            transparency = (properties["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-            reflectance = (properties["Reflectance"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-            anchored = (properties["Anchored"] as? Boolean) ?: false
-            canCollide = (properties["CanCollide"] as? Boolean) ?: true
-            canTouch = (properties["CanTouch"] as? Boolean) ?: true
-            canQuery = (properties["CanQuery"] as? Boolean) ?: true
-            castShadow = (properties["CastShadow"] as? Boolean) ?: true
+                shape = when (className) {
+                    "WedgePart" -> PartShape.Wedge
+                    "CornerWedgePart" -> PartShape.CornerWedge
+                    else -> when (val s = properties["shape"] ?: properties["Shape"]) {
+                        is Int -> PartShape.fromToken(s)
+                        is String -> PartShape.fromString(s)
+                        else -> PartShape.Block
+                    }
+                }
 
-            topSurface = when (val ts = properties["TopSurface"]) {
-                is Int -> SurfaceType.fromToken(ts)
-                is String -> SurfaceType.fromString(ts)
-                else -> SurfaceType.Studs
-            }
-            bottomSurface = when (val bs = properties["BottomSurface"]) {
-                is Int -> SurfaceType.fromToken(bs)
-                is String -> SurfaceType.fromString(bs)
-                else -> SurfaceType.Inlet
-            }
+                transparency = (properties["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+                reflectance = (properties["Reflectance"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+                anchored = (properties["Anchored"] as? Boolean) ?: false
+                canCollide = (properties["CanCollide"] as? Boolean) ?: true
+                canTouch = (properties["CanTouch"] as? Boolean) ?: true
+                canQuery = (properties["CanQuery"] as? Boolean) ?: true
+                castShadow = (properties["CastShadow"] as? Boolean) ?: true
 
-            meshId = (properties["MeshId"] as? String)
-                ?: (properties["MeshContent"] as? String)
-                ?: (properties["AssetId"] as? String)
-                ?: ""
-            textureId = (properties["TextureID"] as? String)
-                ?: (properties["TextureId"] as? String)
-                ?: (properties["TextureContent"] as? String)
-                ?: ""
-            pivotOffset = (properties["PivotOffset"] as? CFrame) ?: CFrame.IDENTITY
-            meshDataBytes = (properties["MeshData"] as? ByteArray)
-                ?: (properties["MeshData2"] as? ByteArray)
-            childDataBytes = properties["ChildData"] as? ByteArray
-            physicsDataBytes = properties["PhysicsData"] as? ByteArray
-            cachedPhysicsHulls = null
-            collisionGroup = (properties["CollisionGroup"] as? String)?.ifBlank { "Default" } ?: "Default"
-            velocity = (properties["AssemblyLinearVelocity"] as? Vec3)
-                ?: (properties["Velocity"] as? Vec3)
-                ?: Vec3.ZERO
-            rotVelocity = (properties["AssemblyAngularVelocity"] as? Vec3)
-                ?: (properties["RotVelocity"] as? Vec3)
-                ?: Vec3.ZERO
-            friction = (properties["Friction"] as? Number)?.toFloat()?.coerceIn(0f, 2f) ?: 0.35f
-            restitution = (properties["Elasticity"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.25f
-            density = (properties["Density"] as? Number)?.toFloat()?.coerceIn(0.05f, 100f) ?: 1.0f
-            enableFluidForces = (properties["EnableFluidForces"] as? Boolean) ?: false
+                topSurface = when (val ts = properties["TopSurface"]) {
+                    is Int -> SurfaceType.fromToken(ts)
+                    is String -> SurfaceType.fromString(ts)
+                    else -> SurfaceType.Studs
+                }
+                bottomSurface = when (val bs = properties["BottomSurface"]) {
+                    is Int -> SurfaceType.fromToken(bs)
+                    is String -> SurfaceType.fromString(bs)
+                    else -> SurfaceType.Inlet
+                }
+
+                meshId = (properties["MeshId"] as? String)
+                    ?: (properties["MeshContent"] as? String)
+                    ?: (properties["AssetId"] as? String)
+                    ?: ""
+                textureId = (properties["TextureID"] as? String)
+                    ?: (properties["TextureId"] as? String)
+                    ?: (properties["TextureContent"] as? String)
+                    ?: ""
+                pivotOffset = (properties["PivotOffset"] as? CFrame) ?: CFrame.IDENTITY
+                meshDataBytes = (properties["MeshData"] as? ByteArray)
+                    ?: (properties["MeshData2"] as? ByteArray)
+                childDataBytes = properties["ChildData"] as? ByteArray
+                physicsDataBytes = properties["PhysicsData"] as? ByteArray
+                cachedPhysicsHulls = null
+                collisionGroup = (properties["CollisionGroup"] as? String)?.ifBlank { "Default" } ?: "Default"
+                velocity = (properties["AssemblyLinearVelocity"] as? Vec3)
+                    ?: (properties["Velocity"] as? Vec3)
+                    ?: Vec3.ZERO
+                rotVelocity = (properties["AssemblyAngularVelocity"] as? Vec3)
+                    ?: (properties["RotVelocity"] as? Vec3)
+                    ?: Vec3.ZERO
+                friction = (properties["Friction"] as? Number)?.toFloat()?.coerceIn(0f, 2f) ?: 0.35f
+                restitution = (properties["Elasticity"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.25f
+                density = (properties["Density"] as? Number)?.toFloat()?.coerceIn(0.05f, 100f) ?: 1.0f
+                enableFluidForces = (properties["EnableFluidForces"] as? Boolean) ?: false
+            } else {
+                (properties["CFrame"] as? CFrame)?.let { cframe = it }
+                ((properties["size"] as? Vec3) ?: (properties["Size"] as? Vec3))?.let {
+                    size = it
+                    cachedBoundingRadius = it.length() * 0.5f
+                }
+                (properties["InitialSize"] as? Vec3)?.let { initialSize = it }
+                (properties["MeshId"] as? String
+                    ?: properties["MeshContent"] as? String
+                    ?: properties["AssetId"] as? String)?.let { meshId = it }
+                (properties["TextureID"] as? String
+                    ?: properties["TextureId"] as? String
+                    ?: properties["TextureContent"] as? String)?.let { textureId = it }
+                (properties["MeshData"] as? ByteArray ?: properties["MeshData2"] as? ByteArray)?.let { meshDataBytes = it }
+                (properties["ChildData"] as? ByteArray)?.let { childDataBytes = it }
+                (properties["PhysicsData"] as? ByteArray)?.let { physicsDataBytes = it }
+                cachedPhysicsHulls = null
+            }
             if (className == "VehicleSeat") {
                 throttleFloat = (properties["ThrottleFloat"] as? Number)?.toFloat()
                     ?: (properties["Throttle"] as? Number)?.toFloat() ?: 0f
@@ -926,6 +972,19 @@ class RbxInstance(
             imageUrl = (properties["Image"] as? String) ?: (properties["ImageContent"] as? String) ?: ""
             imageColor = (properties["ImageColor3"] as? Color3) ?: Color3.WHITE
             imageTransparency = (properties["ImageTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+            imageScaleType = when (val st = properties["ScaleType"]) {
+                is Number -> when (st.toInt()) {
+                    1 -> "Slice"
+                    2 -> "Tile"
+                    3 -> "Fit"
+                    4 -> "Crop"
+                    else -> "Stretch"
+                }
+                is String -> st.substringAfterLast('.').ifBlank { "Stretch" }
+                else -> "Stretch"
+            }
+            sliceCenter = (properties["SliceCenter"] as? RbxRect) ?: RbxRect()
+            sliceScale = (properties["SliceScale"] as? Number)?.toFloat()?.coerceIn(0.05f, 10f) ?: 1f
             cornerRadius = (properties["CornerRadius"] as? UDim) ?: UDim(0f, 8)
             strokeThickness = (properties["Thickness"] as? Number)?.toFloat()?.coerceIn(0.5f, 12f) ?: 1f
             strokeColor = (properties["Color"] as? Color3) ?: Color3.BLACK
@@ -1087,6 +1146,12 @@ class RbxInstance(
                     atmoDecay = (properties["Decay"] as? Color3) ?: Color3.fromRgb(106, 112, 125)
                     atmoGlare = (properties["Glare"] as? Number)?.toFloat()?.coerceIn(0f, 10f) ?: 0f
                     atmoHaze = (properties["Haze"] as? Number)?.toFloat()?.coerceIn(0f, 10f) ?: 0f
+                }
+                "Clouds" -> {
+                    cloudsEnabled = (properties["Enabled"] as? Boolean) ?: true
+                    cloudsCover = (properties["Cover"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
+                    cloudsDensity = (properties["Density"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.7f
+                    cloudsColor = (properties["Color"] as? Color3) ?: Color3.WHITE
                 }
                 "PointLight", "SpotLight", "SurfaceLight" -> {
                     lightEnabled = (properties["Enabled"] as? Boolean) ?: true
@@ -1284,6 +1349,26 @@ class RbxInstance(
                     compressorThreshold = (properties["Threshold"] as? Number)?.toFloat()?.coerceIn(-60f, 0f) ?: -18f
                     compressorRatio = (properties["Ratio"] as? Number)?.toFloat()?.coerceIn(1f, 20f) ?: 3f
                 }
+                "DistortionSoundEffect", "AudioDistortion" -> {
+                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
+                    distortionLevel = (properties["Level"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
+                }
+                "EchoSoundEffect", "AudioEcho" -> {
+                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
+                    echoDelay = (properties["Delay"] as? Number)?.toFloat()?.coerceIn(0.01f, 5f) ?: 0.5f
+                    echoFeedback = (properties["Feedback"] as? Number)?.toFloat()?.coerceIn(0f, 0.95f) ?: 0.4f
+                    echoDryLevel = (properties["DryLevel"] as? Number)?.toFloat()?.coerceIn(-80f, 10f) ?: 0f
+                    echoWetLevel = (properties["WetLevel"] as? Number)?.toFloat()?.coerceIn(-80f, 10f) ?: -6f
+                }
+                "TremoloSoundEffect" -> {
+                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
+                    tremoloFrequency = (properties["Frequency"] as? Number)?.toFloat()?.coerceIn(0.1f, 20f) ?: 5f
+                    tremoloDepth = (properties["Depth"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
+                }
+                "PitchShiftSoundEffect", "AudioPitchShifter" -> {
+                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
+                    pitchShiftOctave = (properties["Octave"] as? Number)?.toFloat()?.coerceIn(0.5f, 2f) ?: 1f
+                }
                 "Wire" -> {
                     audioWireSource = properties["SourceInstance"] as? RbxInstance
                     audioWireTarget = properties["TargetInstance"] as? RbxInstance
@@ -1346,9 +1431,37 @@ class RbxInstance(
                 }
             }
         }
+        if (pruneConsumed && properties.isNotEmpty()) {
+            if (isBasePart) {
+                for (k in CONSUMED_BASE_PART_PROPS) {
+                    properties.remove(k)
+                }
+            } else {
+                properties.remove("Name")
+                properties.remove("Tags")
+                properties.remove("AttributesSerialize")
+            }
+            if (properties.isEmpty()) {
+                properties = HashMap(0)
+            }
+        }
     }
 
-    private fun decodeAttributesBlob(bytes: ByteArray) {
+    internal fun parseTagsBytes(rawTags: ByteArray) {
+        if (rawTags.isEmpty()) return
+        val decoded = String(rawTags, Charsets.UTF_8)
+        parseTagsString(decoded)
+    }
+
+    internal fun parseTagsString(rawTags: String) {
+        if (rawTags.isEmpty()) return
+        rawTags.split('\u0000', ',').forEach { part ->
+            val trimmed = part.trim()
+            if (trimmed.isNotEmpty()) partTags.add(trimmed)
+        }
+    }
+
+    internal fun decodeAttributesBlob(bytes: ByteArray) {
         if (bytes.size < 4) return
         runCatching {
             val buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
@@ -1451,6 +1564,21 @@ class RbxInstance(
     }
 
     companion object {
+        private val DEFAULT_PART_SIZE = Vec3(4f, 1.2f, 2f)
+        private val DEFAULT_MAX_FORCE = Vec3(4000f, 4000f, 4000f)
+        private val UNIT_X = Vec3(1f, 0f, 0f)
+        private val UNIT_Z = Vec3(0f, 0f, 1f)
+        private val DEFAULT_PLACEHOLDER_COLOR = Color3.fromRgb(178, 178, 178)
+        private val DEFAULT_GUI_SIZE = UDim2(0f, 100, 0f, 100)
+        private val DEFAULT_BORDER_COLOR = Color3.fromRgb(27, 42, 53)
+        private val DEFAULT_SLICE_CENTER = RbxRect()
+        private val DEFAULT_MAX_SIZE = Vec2(100000f, 100000f)
+        private val DEFAULT_CANVAS_SIZE = UDim2(0f, 0, 2f, 0)
+        private val DEFAULT_CELL_PADDING = UDim2(0f, 5, 0f, 5)
+        private val DEFAULT_HIGHLIGHT_FILL = Color3(1f, 0f, 0f)
+        private val DEFAULT_ATMO_COLOR = Color3.fromRgb(199, 199, 199)
+        private val DEFAULT_ATMO_DECAY = Color3.fromRgb(106, 112, 125)
+
         val BASE_PART_CLASSES = setOf(
             "Part", "WedgePart", "CornerWedgePart", "TrussPart",
             "MeshPart", "UnionOperation", "IntersectOperation",
@@ -1465,6 +1593,19 @@ class RbxInstance(
             "UIPageLayout", "UITableLayout", "UIAspectRatioConstraint",
             "UISizeConstraint", "UIFlexItem",
             "UIScale", "UIGradient", "UIPadding", "DragDetector"
+        )
+        private val CONSUMED_BASE_PART_PROPS = arrayOf(
+            "Name", "CFrame", "size", "Size", "InitialSize",
+            "Color3uint8", "Color", "BrickColor", "Material",
+            "shape", "Shape", "Transparency", "Reflectance",
+            "Anchored", "CanCollide", "CanTouch", "CanQuery", "CastShadow",
+            "TopSurface", "BottomSurface", "MeshId", "MeshContent",
+            "TextureID", "TextureId", "TextureContent", "PivotOffset",
+            "MeshData", "MeshData2", "ChildData", "PhysicsData",
+            "CollisionGroup", "AssemblyLinearVelocity", "Velocity",
+            "AssemblyAngularVelocity", "RotVelocity", "Friction",
+            "Elasticity", "Density", "EnableFluidForces",
+            "Tags", "AttributesSerialize"
         )
     }
 }
@@ -1500,6 +1641,10 @@ data class LightingSettings(
     var atmoDecay: Color3 = Color3.fromRgb(106, 112, 125),
     var atmoGlare: Float = 0f,
     var atmoHaze: Float = 0f,
+    var cloudsEnabled: Boolean = false,
+    var cloudsCover: Float = 0.5f,
+    var cloudsDensity: Float = 0.7f,
+    var cloudsColor: Color3 = Color3.WHITE,
     var skyBk: String = "",
     var skyDn: String = "",
     var skyFt: String = "",
@@ -1519,7 +1664,7 @@ data class RbxPlace(
     val allParts: MutableList<RbxInstance>,
     val scripts: List<RbxInstance>,
     val spawnLocations: List<RbxInstance>,
-    val sounds: List<RbxInstance> = emptyList(),
+    val sounds: MutableList<RbxInstance> = mutableListOf(),
     val starterGui: RbxInstance? = null,
     val starterPack: RbxInstance? = null,
     val starterPlayer: RbxInstance? = null,
@@ -1529,6 +1674,12 @@ data class RbxPlace(
     val constraints: MutableList<RbxInstance> = mutableListOf(),
     val beamsAndTrails: MutableList<RbxInstance> = mutableListOf(),
     val highlights: MutableList<RbxInstance> = mutableListOf(),
+    val surfaceGuis: MutableList<RbxInstance> = mutableListOf(),
+    val billboardGuis: MutableList<RbxInstance> = mutableListOf(),
+    val audioListeners: MutableList<RbxInstance> = mutableListOf(),
+    val audioEmitters: MutableList<RbxInstance> = mutableListOf(),
+    val audioWires: MutableList<RbxInstance> = mutableListOf(),
+    @Volatile var staticPhysicsRevision: Int = 1,
     val avatarRigType: AvatarRigType = AvatarRigType.R6,
     val referencedAssetUrls: Set<String> = emptySet(),
     var gravity: Float = 196.2f,

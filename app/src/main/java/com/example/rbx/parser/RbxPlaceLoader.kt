@@ -53,10 +53,17 @@ object RbxPlaceLoader {
         val spawnLocations = mutableListOf<RbxInstance>()
         val assetUrls = LinkedHashSet<String>()
 
+        val surfaceGuis = mutableListOf<RbxInstance>()
+        val billboardGuis = mutableListOf<RbxInstance>()
+
         for (node in workspace.getDescendants()) {
             if (node.isBasePart) {
                 allParts.add(node)
                 if (node.isSpawnLocation) spawnLocations.add(node)
+            } else if (node.className == "SurfaceGui") {
+                surfaceGuis.add(node)
+            } else if (node.className == "BillboardGui") {
+                billboardGuis.add(node)
             }
         }
 
@@ -71,6 +78,9 @@ object RbxPlaceLoader {
         val constraints = mutableListOf<RbxInstance>()
         val beamsAndTrails = mutableListOf<RbxInstance>()
         val highlights = mutableListOf<RbxInstance>()
+        val audioListeners = mutableListOf<RbxInstance>()
+        val audioEmitters = mutableListOf<RbxInstance>()
+        val audioWires = mutableListOf<RbxInstance>()
         for (node in root.getDescendants()) {
             if (node.meshId.isNotBlank()) assetUrls.add(node.meshId)
             if (node.textureId.isNotBlank()) assetUrls.add(node.textureId)
@@ -84,7 +94,14 @@ object RbxPlaceLoader {
                     .filter { it.isNotBlank() }.forEach { assetUrls.add(it) }
             }
             when (node.className) {
-                "Sound", "AudioPlayer", "AudioDeviceInput" -> sounds.add(node)
+                "Sound" -> sounds.add(node)
+                "AudioPlayer", "AudioDeviceInput" -> {
+                    sounds.add(node)
+                    audioEmitters.add(node)
+                }
+                "AudioEmitter" -> audioEmitters.add(node)
+                "AudioListener" -> audioListeners.add(node)
+                "Wire" -> audioWires.add(node)
                 "ProximityPrompt" -> proximityPrompts.add(node)
                 "ParticleEmitter" -> particleEmitters.add(node)
                 "Beam", "Trail" -> beamsAndTrails.add(node)
@@ -146,6 +163,11 @@ object RbxPlaceLoader {
             constraints = constraints,
             beamsAndTrails = beamsAndTrails,
             highlights = highlights,
+            surfaceGuis = surfaceGuis,
+            billboardGuis = billboardGuis,
+            audioListeners = audioListeners,
+            audioEmitters = audioEmitters,
+            audioWires = audioWires,
             avatarRigType = rigType,
             referencedAssetUrls = assetUrls,
             gravity = gravity,
@@ -160,6 +182,12 @@ object RbxPlaceLoader {
             }
             (terrainNode.properties["SmoothGrid"] as? ByteArray)?.let {
                 place.terrainVoxelEngine.loadSmoothGrid(it)
+            }
+            terrainNode.findFirstChildOfClass("Clouds")?.let { c ->
+                place.lighting.cloudsEnabled = c.cloudsEnabled
+                place.lighting.cloudsCover = c.cloudsCover
+                place.lighting.cloudsDensity = c.cloudsDensity
+                place.lighting.cloudsColor = c.cloudsColor
             }
         }
 
@@ -273,6 +301,12 @@ object RbxPlaceLoader {
                     settings.skyLf = child.skyLf
                     settings.skyRt = child.skyRt
                     settings.skyUp = child.skyUp
+                }
+                "Clouds" -> {
+                    settings.cloudsEnabled = child.cloudsEnabled
+                    settings.cloudsCover = child.cloudsCover
+                    settings.cloudsDensity = child.cloudsDensity
+                    settings.cloudsColor = child.cloudsColor
                 }
             }
         }

@@ -257,7 +257,7 @@ class EngineController(
         onContextActionsChanged = { refreshContextActions() },
         assetManager = assetManager,
         multiplayerManager = multiplayerManager,
-        onChatPosted = { sender, text, isSys -> appendChat(sender, text, isSys) }
+        onChatPosted = { sender, text -> appendChat(sender, text, isSystem = false) }
     )
 
     init {
@@ -277,6 +277,7 @@ class EngineController(
                 place.allParts.firstOrNull { it.id == partId }?.let { p ->
                     p.cframe = cf
                     p.velocity = vel
+                    if (p.anchored) place.staticPhysicsRevision++
                 }
             }
         }
@@ -338,8 +339,8 @@ class EngineController(
 
     private fun refreshLeaderboardLocked() {
         val list = ArrayList<LeaderboardPlayer>()
-        list.add(LeaderboardPlayer("Player1", multiplayerManager.getRemotePlayersSnapshot().let { "Builder" }, localStats))
-        for (rp in multiplayerManager.getRemotePlayersSnapshot()) {
+        list.add(LeaderboardPlayer("Player1", "Builder", localStats))
+        for (rp in multiplayerManager.getRemotePlayers()) {
             list.add(LeaderboardPlayer(rp.name, rp.displayName))
         }
         _hudState.update {
@@ -391,7 +392,7 @@ class EngineController(
         if (text.isEmpty()) return
 
         if (!text.startsWith("/") && multiplayerManager.sessionState.value.connected) {
-            multiplayerManager.broadcastChat(text)
+            multiplayerManager.broadcastChat("Builder", text)
         }
 
         if (text.startsWith("/")) {
@@ -643,9 +644,18 @@ class EngineController(
             color?.let { inst.color = it }
             material?.let { inst.material = it }
             transparency?.let { inst.transparency = it.coerceIn(0f, 1f) }
-            anchored?.let { inst.anchored = it }
-            canCollide?.let { inst.canCollide = it }
-            posDelta?.let { inst.cframe = inst.cframe.copy(position = inst.cframe.position + it) }
+            anchored?.let {
+                inst.anchored = it
+                if (inst.isBasePart) place.staticPhysicsRevision++
+            }
+            canCollide?.let {
+                inst.canCollide = it
+                if (inst.isBasePart) place.staticPhysicsRevision++
+            }
+            posDelta?.let {
+                inst.cframe = inst.cframe.copy(position = inst.cframe.position + it)
+                if (inst.isBasePart && inst.anchored) place.staticPhysicsRevision++
+            }
             _hudState.update { it.copy(inspectorVersion = it.inspectorVersion + 1) }
         }
     }
@@ -775,7 +785,23 @@ class EngineController(
             val camRight = camDir.cross(Vec3.UP).let {
                 if (it.lengthSq() < 1e-4f) Vec3(1f, 0f, 0f) else it.normalized()
             }
-            audioEngine.syncSounds(place.sounds, lastCamPos, camRight, dt, place.root)
+            audioEngine.syncSounds(
+                sounds = place.sounds,
+                cameraPos = lastCamPos,
+                cameraRight = camRight,
+                dt = dt,
+                root = place.root,
+                audioListeners = place.audioListeners,
+                audioEmitters = place.audioEmitters,
+                audioWires = place.audioWires
+            ) { lPos, sPos, hostPart ->
+                val delta = sPos - lPos
+                if (delta.lengthSq() < 1f) 0f
+                else {
+                    val filter = if (hostPart != null) listOf(hostPart) else emptyList()
+                    if (LuauTweenHelper.raycast(place, lPos, delta, filterList = filter) != null) 0.75f else 0f
+                }
+            }
             if (multiplayerManager.sessionState.value.connected) {
                 val horizSpd = kotlin.math.hypot(physics.avatarVel.x.toDouble(), physics.avatarVel.z.toDouble()).toFloat()
                 val animState = when {
@@ -785,13 +811,12 @@ class EngineController(
                     horizSpd > 1f -> "Walk"
                     else -> "Idle"
                 }
-                multiplayerManager.broadcastLocalAvatar(
+                multiplayerManager.broadcastAvatarState(
                     pos = physics.avatarPos,
                     vel = physics.avatarVel,
                     yawRad = physics.avatarYawRad,
                     rigType = physics.rigType,
-                    animState = animState,
-                    walkCycle = physics.walkCycle
+                    animState = animState
                 )
             }
 
@@ -880,14 +905,18 @@ class EngineController(
 
     private fun projectSurfaceGuisLocked(): List<ProjectedSurfaceGui> {
         if (lastViewWidth <= 1 || lastViewHeight <= 1) return emptyList()
-        val result = ArrayList<ProjectedSurfaceGui>()
+        if (place.surfaceGuis.isEmpty() && luauRuntime.playerGui.children.isEmpty()) return emptyList()
         val candidates = ArrayList<RbxInstance>()
-        for (d in place.workspace.getDescendants()) {
-            if (d.className == "SurfaceGui" && d.guiEnabled) candidates.add(d)
+        for (d in place.surfaceGuis) {
+            if (d.guiEnabled) candidates.add(d)
         }
-        for (d in luauRuntime.playerGui.getDescendants()) {
-            if (d.className == "SurfaceGui" && d.guiEnabled) candidates.add(d)
+        if (luauRuntime.playerGui.children.isNotEmpty()) {
+            for (d in luauRuntime.playerGui.getDescendants()) {
+                if (d.className == "SurfaceGui" && d.guiEnabled) candidates.add(d)
+            }
         }
+        if (candidates.isEmpty()) return emptyList()
+        val result = ArrayList<ProjectedSurfaceGui>(candidates.size)
 
         val camDir = (lastCamTarget - lastCamPos).normalized()
         val camRight = camDir.cross(Vec3.UP).normalized().let {
@@ -971,14 +1000,18 @@ class EngineController(
 
     private fun projectBillboardsLocked(): List<ProjectedBillboard> {
         if (lastViewWidth <= 1 || lastViewHeight <= 1) return emptyList()
-        val result = ArrayList<ProjectedBillboard>()
+        if (place.billboardGuis.isEmpty() && luauRuntime.playerGui.children.isEmpty()) return emptyList()
         val candidates = ArrayList<RbxInstance>()
-        for (d in place.workspace.getDescendants()) {
-            if (d.className == "BillboardGui" && d.guiEnabled) candidates.add(d)
+        for (d in place.billboardGuis) {
+            if (d.guiEnabled) candidates.add(d)
         }
-        for (d in luauRuntime.playerGui.getDescendants()) {
-            if (d.className == "BillboardGui" && d.guiEnabled) candidates.add(d)
+        if (luauRuntime.playerGui.children.isNotEmpty()) {
+            for (d in luauRuntime.playerGui.getDescendants()) {
+                if (d.className == "BillboardGui" && d.guiEnabled) candidates.add(d)
+            }
         }
+        if (candidates.isEmpty()) return emptyList()
+        val result = ArrayList<ProjectedBillboard>(candidates.size)
 
         for (bb in candidates) {
             val targetPart = bb.adornee ?: bb.parent?.takeIf { it.isBasePart }
@@ -1131,9 +1164,8 @@ class EngineController(
             val showAvatar = !isFirstPerson && physics.respawnCooldown <= 0f
             val limbs = ArrayList<AvatarLimbRender>()
             if (showAvatar) limbs.addAll(physics.buildAvatarLimbs())
-            for (rp in multiplayerManager.getRemotePlayersSnapshot()) {
-                limbs.addAll(multiplayerManager.buildRemoteAvatarLimbs(rp))
-            }
+            val remoteElapsedSec = (System.currentTimeMillis() % 1_000_000L) * 0.001f
+            limbs.addAll(multiplayerManager.buildRemoteAvatarLimbs(remoteElapsedSec))
 
             val viewportFrames = ArrayList<RbxInstance>()
             for (gui in luauRuntime.playerGui.getDescendants()) {

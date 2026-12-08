@@ -202,7 +202,6 @@ class LuauRuntime(
     private val bindableEventListeners = HashMap<String, MutableList<SignalEntry>>()
     private val bindableInvokeHandlers = HashMap<String, suspend (List<Any?>) -> Any?>()
     private val actorMessageBindings = HashMap<String, HashMap<String, MutableList<Pair<Boolean, suspend (List<Any?>) -> Any?>>>>()
-    private var parallelDepth = 0
     private val childAddedListeners = HashMap<String, MutableList<SignalEntry>>()
     private val childRemovedListeners = HashMap<String, MutableList<SignalEntry>>()
     private val descendantAddedListeners = HashMap<String, MutableList<SignalEntry>>()
@@ -1197,16 +1196,23 @@ class LuauRuntime(
             for ((k, goal) in goals) {
                 val start = startValues[k] ?: continue
                 when {
-                    k == "Position" && start is Vec3 && goal is Vec3 ->
+                    k == "Position" && start is Vec3 && goal is Vec3 -> {
                         target.cframe = target.cframe.copy(position = LuauTweenHelper.lerpVec3(start, goal, eased))
+                        if (target.isBasePart && target.anchored) place.staticPhysicsRevision++
+                    }
                     k == "Position" && start is UDim2 && goal is UDim2 -> {
                         target.guiPosition = LuauTweenHelper.lerpUDim2(start, goal, eased)
                         guiDirty = true
                     }
-                    k == "CFrame" && start is CFrame && goal is CFrame ->
+                    k == "CFrame" && start is CFrame && goal is CFrame -> {
                         target.cframe = LuauTweenHelper.lerpCFrame(start, goal, eased)
-                    k == "Size" && start is Vec3 && goal is Vec3 ->
+                        if (target.isBasePart && target.anchored) place.staticPhysicsRevision++
+                    }
+                    k == "Size" && start is Vec3 && goal is Vec3 -> {
                         target.size = LuauTweenHelper.lerpVec3(start, goal, eased)
+                        target.cachedBoundingRadius = target.size.length() * 0.5f
+                        if (target.isBasePart && target.anchored) place.staticPhysicsRevision++
+                    }
                     k == "Size" && start is UDim2 && goal is UDim2 -> {
                         target.guiSize = LuauTweenHelper.lerpUDim2(start, goal, eased)
                         guiDirty = true
@@ -2400,8 +2406,12 @@ class LuauRuntime(
             }
         }
         parent.addChild(inst)
+        val inWorkspace = parent === place.workspace || isDescendantOf(parent, place.workspace)
         fun registerSubtree(node: RbxInstance) {
-            if (node.isBasePart && node !in place.allParts) place.allParts.add(node)
+            if (node.isBasePart && node !in place.allParts) {
+                place.allParts.add(node)
+                place.staticPhysicsRevision++
+            }
             if (node.className in CONSTRAINT_CLASSES && node !in place.constraints) {
                 place.constraints.add(node)
             }
@@ -2411,16 +2421,33 @@ class LuauRuntime(
             if (node.className == "Highlight" && node !in place.highlights) {
                 place.highlights.add(node)
             }
+            if ((node.className == "Sound" || node.className == "AudioPlayer" || node.className == "AudioDeviceInput") && node !in place.sounds) {
+                place.sounds.add(node)
+            }
+            if ((node.className == "AudioEmitter" || node.className == "AudioPlayer" || node.className == "AudioDeviceInput") && node !in place.audioEmitters) {
+                place.audioEmitters.add(node)
+            }
+            if (node.className == "AudioListener" && node !in place.audioListeners) {
+                place.audioListeners.add(node)
+            }
+            if (node.className == "Wire" && node !in place.audioWires) {
+                place.audioWires.add(node)
+            }
+            if (inWorkspace && node.className == "SurfaceGui" && node !in place.surfaceGuis) {
+                place.surfaceGuis.add(node)
+            }
+            if (inWorkspace && node.className == "BillboardGui" && node !in place.billboardGuis) {
+                place.billboardGuis.add(node)
+            }
         }
         registerSubtree(inst)
-        val inWorkspace = parent === place.workspace || isDescendantOf(parent, place.workspace)
-        if (inWorkspace) {
+        if (inWorkspace || inst.children.isNotEmpty()) {
             for (d in inst.getDescendants()) {
                 registerSubtree(d)
             }
         }
         if (inst.isGuiElement || isDescendantOf(inst, playerGuiFolder)) onGuiChanged()
-        if (parent === place.lightingInstance || parent.className == "Lighting") {
+        if (parent === place.lightingInstance || parent.className == "Lighting" || parent.className == "Terrain") {
             syncLightingFromChild(inst)
         }
         syncLeaderstatsIfNeeded()
@@ -2502,6 +2529,7 @@ class LuauRuntime(
         }
         if (inst.isBasePart) {
             inst.cframe = targetCf * inst.pivotOffset.inverse()
+            if (inst.anchored) place.staticPhysicsRevision++
             if (inst === localCharHrp) {
                 physics.teleportAvatarTo(inst.cframe.position)
                 syncLocalCharacterModel()
@@ -2510,11 +2538,14 @@ class LuauRuntime(
         }
         val oldPivot = computeModelPivot(inst)
         val delta = targetCf * oldPivot.inverse()
+        var touchedStatic = false
         for (d in inst.getDescendants()) {
             if (d.isBasePart) {
                 d.cframe = delta * d.cframe
+                if (d.anchored) touchedStatic = true
             }
         }
+        if (touchedStatic) place.staticPhysicsRevision++
         inst.worldPivot = targetCf
     }
 
@@ -2542,6 +2573,12 @@ class LuauRuntime(
                 place.lighting.skyLf = inst.skyLf
                 place.lighting.skyRt = inst.skyRt
                 place.lighting.skyUp = inst.skyUp
+            }
+            "Clouds" -> {
+                place.lighting.cloudsEnabled = inst.cloudsEnabled && inst.lightEnabled
+                place.lighting.cloudsCover = inst.cloudsCover
+                place.lighting.cloudsDensity = inst.cloudsDensity
+                place.lighting.cloudsColor = inst.cloudsColor
             }
         }
     }
@@ -4359,9 +4396,14 @@ class LuauRuntime(
                         val pp = obj.primaryPart
                         if (pp != null) {
                             val rel = cf * pp.cframe.inverse()
+                            var touchedStatic = false
                             for (d in obj.getDescendants()) {
-                                if (d.isBasePart) d.cframe = rel * d.cframe
+                                if (d.isBasePart) {
+                                    d.cframe = rel * d.cframe
+                                    if (d.anchored) touchedStatic = true
+                                }
                             }
+                            if (touchedStatic) place.staticPhysicsRevision++
                             obj.worldPivot = cf
                         } else {
                             pivotInstanceTo(obj, cf)
@@ -4446,7 +4488,12 @@ class LuauRuntime(
                 "Force" -> obj.moverForce
                 "Angle" -> obj.lightAngle.toDouble()
                 "Face" -> if (obj.className == "SurfaceGui") obj.surfaceFace else obj.lightFace
-                "Density" -> if (obj.className == "Atmosphere") obj.atmoDensity.toDouble() else obj.density.toDouble()
+                "Density" -> when (obj.className) {
+                    "Atmosphere" -> obj.atmoDensity.toDouble()
+                    "Clouds" -> obj.cloudsDensity.toDouble()
+                    else -> obj.density.toDouble()
+                }
+                "Cover" -> obj.cloudsCover.toDouble()
                 "Haze" -> obj.atmoHaze.toDouble()
                 "Glare" -> obj.atmoGlare.toDouble()
                 "Offset" -> obj.atmoOffset.toDouble()
@@ -4461,6 +4508,7 @@ class LuauRuntime(
                     "UIGradient" -> if (obj.gradientColors.isNotEmpty()) ColorSequence(obj.gradientColors) else ColorSequence.single(Color3.WHITE)
                     "ParticleEmitter", "Beam", "Trail" -> obj.particleColor
                     "Atmosphere" -> obj.atmoColor
+                    "Clouds" -> obj.cloudsColor
                     else -> obj.color
                 }
                 "BrickColor" -> RbxBrickColor.fromColor3(obj.color)
@@ -4614,6 +4662,7 @@ class LuauRuntime(
                     obj.className in setOf("ParticleEmitter", "Beam", "Trail") -> obj.emitterEnabled
                     obj.className == "ProximityPrompt" -> obj.promptEnabled
                     obj.className in CONSTRAINT_CLASSES -> obj.constraintEnabled
+                    obj.className == "Clouds" -> obj.cloudsEnabled && obj.lightEnabled
                     else -> obj.lightEnabled
                 }
                 "Brightness" -> if (obj.className == "ColorCorrectionEffect") obj.ccBrightness.toDouble() else obj.lightBrightness.toDouble()
@@ -4765,6 +4814,9 @@ class LuauRuntime(
                 "Image" -> obj.imageUrl
                 "ImageColor3" -> obj.imageColor
                 "ImageTransparency" -> obj.imageTransparency.toDouble()
+                "ScaleType" -> obj.imageScaleType
+                "SliceCenter" -> obj.sliceCenter
+                "SliceScale" -> obj.sliceScale.toDouble()
                 "AnchorPoint" -> obj.anchorPoint
                 "ZIndex" -> obj.zIndex.toDouble()
                 "Adornee" -> obj.adornee
@@ -4878,6 +4930,20 @@ class LuauRuntime(
                 "Playing", "IsPlaying" -> obj.soundPlaying
                 "PlaybackSpeed" -> obj.soundPlaybackSpeed.toDouble()
                 "RollOffMaxDistance" -> obj.rollOffMaxDistance.toDouble()
+                "LowGain" -> obj.eqLowGain.toDouble()
+                "MidGain" -> obj.eqMidGain.toDouble()
+                "HighGain" -> obj.eqHighGain.toDouble()
+                "WetLevel" -> if (obj.className == "EchoSoundEffect" || obj.className == "AudioEcho") obj.echoWetLevel.toDouble() else obj.reverbWetLevel.toDouble()
+                "DryLevel" -> obj.echoDryLevel.toDouble()
+                "DecayTime" -> obj.reverbDecayTime.toDouble()
+                "Threshold" -> obj.compressorThreshold.toDouble()
+                "Ratio" -> obj.compressorRatio.toDouble()
+                "Level" -> obj.distortionLevel.toDouble()
+                "Delay" -> obj.echoDelay.toDouble()
+                "Feedback" -> obj.echoFeedback.toDouble()
+                "Frequency" -> obj.tremoloFrequency.toDouble()
+                "Depth" -> obj.tremoloDepth.toDouble()
+                "Octave" -> obj.pitchShiftOctave.toDouble()
                 "Ended" -> SignalProxy(soundEndedListeners.getOrPut(obj.id) { mutableListOf() })
                 "TimeLength" -> 0.0
                 "TimePosition" -> 0.0
@@ -5208,16 +5274,28 @@ class LuauRuntime(
         val oldParent = obj.parent
         oldParent?.children?.remove(obj)
         obj.parent = null
-        place.allParts.remove(obj)
+        if (place.allParts.remove(obj)) place.staticPhysicsRevision++
         place.constraints.remove(obj)
         place.beamsAndTrails.remove(obj)
         place.highlights.remove(obj)
+        place.surfaceGuis.remove(obj)
+        place.billboardGuis.remove(obj)
+        place.sounds.remove(obj)
+        place.audioListeners.remove(obj)
+        place.audioEmitters.remove(obj)
+        place.audioWires.remove(obj)
         val descendants = obj.getDescendants()
         for (d in descendants) {
-            place.allParts.remove(d)
+            if (place.allParts.remove(d)) place.staticPhysicsRevision++
             place.constraints.remove(d)
             place.beamsAndTrails.remove(d)
             place.highlights.remove(d)
+            place.surfaceGuis.remove(d)
+            place.billboardGuis.remove(d)
+            place.sounds.remove(d)
+            place.audioListeners.remove(d)
+            place.audioEmitters.remove(d)
+            place.audioWires.remove(d)
         }
         if (oldParent != null) {
             dispatchSignalList(childRemovedListeners[oldParent.id], listOf(obj), oldParent.name)
@@ -5394,10 +5472,16 @@ class LuauRuntime(
                             val oldParent = obj.parent
                             oldParent?.children?.remove(obj)
                             obj.parent = null
-                            place.allParts.remove(obj)
+                            if (place.allParts.remove(obj)) place.staticPhysicsRevision++
                             place.constraints.remove(obj)
                             place.beamsAndTrails.remove(obj)
                             place.highlights.remove(obj)
+                            place.surfaceGuis.remove(obj)
+                            place.billboardGuis.remove(obj)
+                            place.sounds.remove(obj)
+                            place.audioListeners.remove(obj)
+                            place.audioEmitters.remove(obj)
+                            place.audioWires.remove(obj)
                             if (oldParent != null) {
                                 dispatchSignalList(childRemovedListeners[oldParent.id], listOf(obj), oldParent.name)
                                 var anc: RbxInstance? = oldParent
@@ -5416,6 +5500,7 @@ class LuauRuntime(
                         onGuiChanged()
                     } else if (value is Vec3) {
                         obj.cframe = obj.cframe.copy(position = value)
+                        if (obj.isBasePart && obj.anchored) place.staticPhysicsRevision++
                         if (obj === localCharHrp) {
                             physics.teleportAvatarTo(value)
                             syncLocalCharacterModel()
@@ -5423,6 +5508,7 @@ class LuauRuntime(
                     }
                     "CFrame" -> if (value is CFrame) {
                         obj.cframe = value
+                        if (obj.isBasePart && obj.anchored) place.staticPhysicsRevision++
                         if (obj === localCharHrp) {
                             physics.teleportAvatarTo(value.position)
                             syncLocalCharacterModel()
@@ -5435,6 +5521,7 @@ class LuauRuntime(
                             Math.toRadians(value.z.toDouble()).toFloat()
                         )
                         obj.cframe = cf.copy(position = obj.cframe.position)
+                        if (obj.isBasePart && obj.anchored) place.staticPhysicsRevision++
                     }
                     "Transform" -> if (value is CFrame) obj.motorTransform = value
                     "AnimationId" -> obj.animationId = value?.toString() ?: ""
@@ -5466,6 +5553,7 @@ class LuauRuntime(
                         value is Vec3 -> {
                             obj.size = value
                             obj.cachedBoundingRadius = value.length() * 0.5f
+                            if (obj.isBasePart && obj.anchored) place.staticPhysicsRevision++
                         }
                     }
                     "Velocity", "AssemblyLinearVelocity" -> if (value is Vec3) {
@@ -5505,12 +5593,21 @@ class LuauRuntime(
                     }
                     "Density" -> {
                         val d = (value as? Number)?.toFloat() ?: 0.3f
-                        if (obj.className == "Atmosphere") {
-                            obj.atmoDensity = d.coerceIn(0f, 1f)
-                            place.lighting.atmoDensity = obj.atmoDensity
-                        } else {
-                            obj.density = d.coerceIn(0.05f, 100f)
+                        when (obj.className) {
+                            "Atmosphere" -> {
+                                obj.atmoDensity = d.coerceIn(0f, 1f)
+                                place.lighting.atmoDensity = obj.atmoDensity
+                            }
+                            "Clouds" -> {
+                                obj.cloudsDensity = d.coerceIn(0f, 1f)
+                                place.lighting.cloudsDensity = obj.cloudsDensity
+                            }
+                            else -> obj.density = d.coerceIn(0.05f, 100f)
                         }
+                    }
+                    "Cover" -> {
+                        obj.cloudsCover = ((value as? Number)?.toFloat() ?: 0.5f).coerceIn(0f, 1f)
+                        place.lighting.cloudsCover = obj.cloudsCover
                     }
                     "Offset" -> if (obj.className == "Atmosphere") {
                         obj.atmoOffset = ((value as? Number)?.toFloat() ?: 0.25f).coerceIn(0f, 1f)
@@ -5557,6 +5654,10 @@ class LuauRuntime(
                                 obj.atmoColor = value
                                 place.lighting.atmoColor = value
                             }
+                            "Clouds" -> {
+                                obj.cloudsColor = value
+                                place.lighting.cloudsColor = value
+                            }
                             else -> obj.color = value
                         }
                     }
@@ -5583,8 +5684,14 @@ class LuauRuntime(
                         onGuiChanged()
                     }
                     "Reflectance" -> obj.reflectance = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
-                    "Anchored" -> obj.anchored = (value as? Boolean) ?: true
-                    "CanCollide" -> obj.canCollide = (value as? Boolean) ?: true
+                    "Anchored" -> {
+                        obj.anchored = (value as? Boolean) ?: true
+                        if (obj.isBasePart) place.staticPhysicsRevision++
+                    }
+                    "CanCollide" -> {
+                        obj.canCollide = (value as? Boolean) ?: true
+                        if (obj.isBasePart) place.staticPhysicsRevision++
+                    }
                     "CanTouch" -> obj.canTouch = (value as? Boolean) ?: true
                     "CanQuery" -> obj.canQuery = (value as? Boolean) ?: true
                     "CastShadow" -> obj.castShadow = (value as? Boolean) ?: true
@@ -5663,6 +5770,12 @@ class LuauRuntime(
                             place.lighting.dofInFocusRadius = obj.dofInFocusRadius
                             place.lighting.dofFarIntensity = if (en) obj.dofFarIntensity else 0f
                             place.lighting.dofNearIntensity = if (en) obj.dofNearIntensity else 0f
+                        }
+                        obj.className == "Clouds" -> {
+                            val en = (value as? Boolean) ?: true
+                            obj.lightEnabled = en
+                            obj.cloudsEnabled = en
+                            place.lighting.cloudsEnabled = en
                         }
                         else -> obj.lightEnabled = (value as? Boolean) ?: true
                     }
@@ -5881,6 +5994,27 @@ class LuauRuntime(
                         obj.imageTransparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
                         onGuiChanged()
                     }
+                    "ScaleType" -> {
+                        obj.imageScaleType = when (value) {
+                            is Number -> when (value.toInt()) {
+                                1 -> "Slice"
+                                2 -> "Tile"
+                                3 -> "Fit"
+                                4 -> "Crop"
+                                else -> "Stretch"
+                            }
+                            else -> value?.toString()?.substringAfterLast('.') ?: "Stretch"
+                        }
+                        onGuiChanged()
+                    }
+                    "SliceCenter" -> if (value is RbxRect) {
+                        obj.sliceCenter = value
+                        onGuiChanged()
+                    }
+                    "SliceScale" -> {
+                        obj.sliceScale = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 10f)
+                        onGuiChanged()
+                    }
                     "AnchorPoint" -> if (value is Vec2) {
                         obj.anchorPoint = value
                         onGuiChanged()
@@ -5910,6 +6044,27 @@ class LuauRuntime(
                     }
                     "PlaybackSpeed" -> obj.soundPlaybackSpeed = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.25f, 4f)
                     "RollOffMaxDistance" -> obj.rollOffMaxDistance = ((value as? Number)?.toFloat() ?: 120f).coerceAtLeast(5f)
+                    "LowGain" -> obj.eqLowGain = ((value as? Number)?.toFloat() ?: 0f).coerceIn(-30f, 12f)
+                    "MidGain" -> obj.eqMidGain = ((value as? Number)?.toFloat() ?: 0f).coerceIn(-30f, 12f)
+                    "HighGain" -> obj.eqHighGain = ((value as? Number)?.toFloat() ?: 0f).coerceIn(-30f, 12f)
+                    "WetLevel" -> {
+                        val w = (value as? Number)?.toFloat() ?: -6f
+                        if (obj.className == "EchoSoundEffect" || obj.className == "AudioEcho") {
+                            obj.echoWetLevel = w.coerceIn(-80f, 10f)
+                        } else {
+                            obj.reverbWetLevel = w.coerceIn(-80f, 0f)
+                        }
+                    }
+                    "DryLevel" -> obj.echoDryLevel = ((value as? Number)?.toFloat() ?: 0f).coerceIn(-80f, 10f)
+                    "DecayTime" -> obj.reverbDecayTime = ((value as? Number)?.toFloat() ?: 1.2f).coerceIn(0.1f, 8f)
+                    "Threshold" -> obj.compressorThreshold = ((value as? Number)?.toFloat() ?: -18f).coerceIn(-60f, 0f)
+                    "Ratio" -> obj.compressorRatio = ((value as? Number)?.toFloat() ?: 3f).coerceIn(1f, 20f)
+                    "Level" -> obj.distortionLevel = ((value as? Number)?.toFloat() ?: 0.5f).coerceIn(0f, 1f)
+                    "Delay" -> obj.echoDelay = ((value as? Number)?.toFloat() ?: 0.5f).coerceIn(0.01f, 5f)
+                    "Feedback" -> obj.echoFeedback = ((value as? Number)?.toFloat() ?: 0.4f).coerceIn(0f, 0.95f)
+                    "Frequency" -> obj.tremoloFrequency = ((value as? Number)?.toFloat() ?: 5f).coerceIn(0.1f, 20f)
+                    "Depth" -> obj.tremoloDepth = ((value as? Number)?.toFloat() ?: 0.5f).coerceIn(0f, 1f)
+                    "Octave" -> obj.pitchShiftOctave = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.5f, 2f)
                     "WaterColor" -> if (obj.className == "Terrain" && value is Color3) {
                         obj.attributes["WaterColor"] = value
                     }

@@ -4,6 +4,8 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -30,7 +32,14 @@ class MainActivity : ComponentActivity() {
             val navController = rememberNavController()
 
             BloxForgeTheme(darkTheme = settings.darkTheme) {
-                NavHost(navController = navController, startDestination = ROUTE_LIBRARY) {
+                NavHost(
+                    navController = navController,
+                    startDestination = ROUTE_LIBRARY,
+                    enterTransition = { EnterTransition.None },
+                    exitTransition = { ExitTransition.None },
+                    popEnterTransition = { EnterTransition.None },
+                    popExitTransition = { ExitTransition.None }
+                ) {
                     composable(ROUTE_LIBRARY) {
                         LibraryScreen(
                             uiState = libraryState,

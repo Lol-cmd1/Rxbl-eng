@@ -16,7 +16,7 @@ import kotlin.math.sqrt
  * Thread-safe Roblox SharedTable container & global SharedTableRegistry for Parallel Luau Actors.
  */
 class LuauSharedTable(
-    initial: Map<Any?, Any?> = emptyMap(),
+    initial: Map<*, *> = emptyMap<Any?, Any?>(),
     val isFrozen: Boolean = false
 ) {
     private val map = ConcurrentHashMap<Any?, Any?>()
@@ -88,7 +88,11 @@ object LuauVectorMath {
     fun cross(a: Vec3, b: Vec3): Vec3 = a.cross(b)
     fun magnitude(v: Vec3): Double = v.length().toDouble()
     fun normalize(v: Vec3): Vec3 = v.normalized()
-    fun lerp(a: Vec3, b: Vec3, t: Float): Vec3 = a.lerp(b, t)
+    fun lerp(a: Vec3, b: Vec3, t: Float): Vec3 = Vec3(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t
+    )
     fun floorVec(v: Vec3): Vec3 = Vec3(floor(v.x), floor(v.y), floor(v.z))
     fun ceilVec(v: Vec3): Vec3 = Vec3(ceil(v.x), ceil(v.y), ceil(v.z))
     fun absVec(v: Vec3): Vec3 = Vec3(abs(v.x), abs(v.y), abs(v.z))
@@ -101,7 +105,7 @@ object LuauVectorMath {
     )
 
     fun angle(a: Vec3, b: Vec3, axis: Vec3? = null): Double {
-        val lenSq = a.lengthSquared() * b.lengthSquared()
+        val lenSq = a.lengthSq() * b.lengthSq()
         if (lenSq <= 1e-10f) return 0.0
         val cosTheta = (a.dot(b) / sqrt(lenSq)).coerceIn(-1f, 1f)
         var ang = acos(cosTheta.toDouble())
@@ -122,10 +126,9 @@ object RobloxWebApiHelper {
     fun fetchProductInfo(assetManager: RbxAssetManager?, assetId: Long): Map<Any?, Any?> {
         val key = "prod:$assetId"
         cache[key]?.let { return it.toMutableMap() }
-        val jsonStr = assetManager?.fetchRobloxJson("https://economy.roblox.com/v2/assets/$assetId/details")
-        val result = if (!jsonStr.isNullOrBlank()) {
+        val j = assetManager?.fetchRobloxJson("https://economy.roblox.com/v2/assets/$assetId/details")
+        val result = if (j != null) {
             runCatching {
-                val j = JSONObject(jsonStr)
                 mutableMapOf<Any?, Any?>(
                     "AssetId" to j.optLong("AssetId", assetId).toDouble(),
                     "Name" to j.optString("Name", "Asset $assetId"),
@@ -137,7 +140,7 @@ object RobloxWebApiHelper {
             }.getOrNull()
         } else null
 
-        val finalMap = result ?: mutableMapOf(
+        val finalMap: MutableMap<Any?, Any?> = result ?: mutableMapOf(
             "AssetId" to assetId.toDouble(),
             "Name" to "Asset $assetId",
             "Description" to "",
@@ -152,10 +155,9 @@ object RobloxWebApiHelper {
     fun fetchBadgeInfo(assetManager: RbxAssetManager?, badgeId: Long): Map<Any?, Any?> {
         val key = "badge:$badgeId"
         cache[key]?.let { return it.toMutableMap() }
-        val jsonStr = assetManager?.fetchRobloxJson("https://badges.roblox.com/v1/badges/$badgeId")
-        val result = if (!jsonStr.isNullOrBlank()) {
+        val j = assetManager?.fetchRobloxJson("https://badges.roblox.com/v1/badges/$badgeId")
+        val result = if (j != null) {
             runCatching {
-                val j = JSONObject(jsonStr)
                 mutableMapOf<Any?, Any?>(
                     "Name" to j.optString("name", "Badge $badgeId"),
                     "Description" to j.optString("description", ""),
@@ -164,7 +166,7 @@ object RobloxWebApiHelper {
                 )
             }.getOrNull()
         } else null
-        val finalMap = result ?: mutableMapOf(
+        val finalMap: MutableMap<Any?, Any?> = result ?: mutableMapOf(
             "Name" to "Badge $badgeId",
             "Description" to "",
             "IsEnabled" to true,
@@ -177,10 +179,9 @@ object RobloxWebApiHelper {
     fun fetchGroupInfo(assetManager: RbxAssetManager?, groupId: Long): Map<Any?, Any?> {
         val key = "group:$groupId"
         cache[key]?.let { return it.toMutableMap() }
-        val jsonStr = assetManager?.fetchRobloxJson("https://groups.roblox.com/v1/groups/$groupId")
-        val result = if (!jsonStr.isNullOrBlank()) {
+        val j = assetManager?.fetchRobloxJson("https://groups.roblox.com/v1/groups/$groupId")
+        val result = if (j != null) {
             runCatching {
-                val j = JSONObject(jsonStr)
                 mutableMapOf<Any?, Any?>(
                     "Id" to j.optLong("id", groupId).toDouble(),
                     "Name" to j.optString("name", "Group $groupId"),
@@ -189,7 +190,7 @@ object RobloxWebApiHelper {
                 )
             }.getOrNull()
         } else null
-        val finalMap = result ?: mutableMapOf(
+        val finalMap: MutableMap<Any?, Any?> = result ?: mutableMapOf(
             "Id" to groupId.toDouble(),
             "Name" to "Group $groupId",
             "Description" to "",

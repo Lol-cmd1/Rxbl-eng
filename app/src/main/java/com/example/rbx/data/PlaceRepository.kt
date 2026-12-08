@@ -14,6 +14,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -63,6 +65,8 @@ class PlaceRepository(private val context: Context) {
     private val KEY_OPENCLOUD_UNIVERSE = stringPreferencesKey("opencloud_universe_id")
     private val KEY_RELAY_URL = stringPreferencesKey("multiplayer_relay_url")
 
+    private val parseMutex = Mutex()
+
     private val placesDir: File
         get() = File(context.filesDir, "places").apply { if (!exists()) mkdirs() }
 
@@ -109,41 +113,132 @@ class PlaceRepository(private val context: Context) {
         }
     }
 
-    val bundledPlaces: List<PlaceCatalogItem> = listOf(
-        PlaceCatalogItem(
-            id = "bundled_crossroads",
-            title = "Classic Crossroads",
-            subtitle = "Iconic brick battleground with towers, stud bridges, trampolines, and unanchored crates.",
-            format = "RBXLX",
-            isBundled = true,
-            assetPath = "places/classic_crossroads.rbxlx",
-            partCount = 54,
-            scriptCount = 3,
-            accentHex = 0xFF2D7FF9
-        ),
-        PlaceCatalogItem(
-            id = "bundled_obby",
-            title = "Neon Ascent Obby",
-            subtitle = "Multi-stage obstacle course with live Touched kill-bricks, rotating sweepers, and checkpoints.",
-            format = "RBXLX",
-            isBundled = true,
-            assetPath = "places/neon_ascent_obby.rbxlx",
-            partCount = 46,
-            scriptCount = 3,
-            accentHex = 0xFF00D084
-        ),
-        PlaceCatalogItem(
-            id = "bundled_midnight",
-            title = "Midnight Skyline",
-            subtitle = "Atmospheric night showcase with PointLights, Glass towers, ForceField core, and Water fountain.",
-            format = "RBXLX",
-            isBundled = true,
-            assetPath = "places/midnight_skyline.rbxlx",
-            partCount = 48,
-            scriptCount = 2,
-            accentHex = 0xFF8B5CF6
+    val bundledPlaces: List<PlaceCatalogItem> by lazy { discoverBundledPlaces() }
+
+    private fun discoverBundledPlaces(): List<PlaceCatalogItem> {
+        val curated = mapOf(
+            "classic_crossroads.rbxlx" to PlaceCatalogItem(
+                id = "bundled_crossroads",
+                title = "Classic Crossroads",
+                subtitle = "Iconic brick battleground with towers, stud bridges, trampolines, and unanchored crates.",
+                format = "RBXLX",
+                isBundled = true,
+                assetPath = "places/classic_crossroads.rbxlx",
+                partCount = 54,
+                scriptCount = 3,
+                accentHex = 0xFF2D7FF9
+            ),
+            "neon_ascent_obby.rbxlx" to PlaceCatalogItem(
+                id = "bundled_obby",
+                title = "Neon Ascent Obby",
+                subtitle = "Multi-stage obstacle course with live Touched kill-bricks, rotating sweepers, and checkpoints.",
+                format = "RBXLX",
+                isBundled = true,
+                assetPath = "places/neon_ascent_obby.rbxlx",
+                partCount = 46,
+                scriptCount = 3,
+                accentHex = 0xFF00D084
+            ),
+            "midnight_skyline.rbxlx" to PlaceCatalogItem(
+                id = "bundled_midnight",
+                title = "Midnight Skyline",
+                subtitle = "Atmospheric night showcase with PointLights, Glass towers, ForceField core, and Water fountain.",
+                format = "RBXLX",
+                isBundled = true,
+                assetPath = "places/midnight_skyline.rbxlx",
+                partCount = 48,
+                scriptCount = 2,
+                accentHex = 0xFF8B5CF6
+            )
         )
-    )
+
+        val assetFiles = runCatching { context.assets.list("places")?.toList().orEmpty() }
+            .getOrDefault(emptyList())
+            .filter { name ->
+                val lower = name.lowercase()
+                lower.endsWith(".rbxl") || lower.endsWith(".rbxlx")
+            }
+
+        val discovered = mutableListOf<PlaceCatalogItem>()
+        val extraAccents = longArrayOf(0xFF38BDF8, 0xFFF59E0B, 0xFFEC4899, 0xFF10B981)
+        var extraIdx = 0
+
+        // Sort binary .rbxl project maps first after or alongside showcase maps in deterministic order
+        val orderedFiles = assetFiles.sortedWith(
+            compareBy<String>(
+                { it !in curated },
+                {
+                    when (it) {
+                        "classic_crossroads.rbxlx" -> 0
+                        "neon_ascent_obby.rbxlx" -> 1
+                        "midnight_skyline.rbxlx" -> 2
+                        else -> 3
+                    }
+                },
+                { it.lowercase() }
+            )
+        )
+
+        for (fileName in orderedFiles) {
+            val assetPath = "places/$fileName"
+            val sizeBytes = runCatching {
+                context.assets.openFd(assetPath).use { it.length }
+            }.getOrElse {
+                runCatching { context.assets.open(assetPath).use { it.available().toLong() } }.getOrDefault(0L)
+            }
+
+            val known = curated[fileName]
+            if (known != null) {
+                discovered.add(known.copy(fileSizeBytes = sizeBytes))
+            } else {
+                val ext = fileName.substringAfterLast('.', "rbxl").uppercase()
+                val rawTitle = fileName.substringBeforeLast('.').ifBlank { fileName }
+                val slug = rawTitle.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "place_$extraIdx" }
+                val accent = extraAccents[extraIdx % extraAccents.size]
+                extraIdx++
+                discovered.add(
+                    PlaceCatalogItem(
+                        id = "bundled_$slug",
+                        title = rawTitle,
+                        subtitle = "Bundled $ext project file ($fileName)",
+                        format = ext,
+                        isBundled = true,
+                        assetPath = assetPath,
+                        fileSizeBytes = sizeBytes,
+                        partCount = 0,
+                        scriptCount = 0,
+                        accentHex = accent
+                    )
+                )
+            }
+        }
+        return discovered
+    }
+
+    suspend fun inspectBundledCatalogStats(): List<PlaceCatalogItem> = withContext(Dispatchers.IO) {
+        bundledPlaces.map { item ->
+            if (item.partCount > 0 || item.assetPath == null) return@map item
+            runCatching {
+                val sizeBytes = if (item.fileSizeBytes > 0L) {
+                    item.fileSizeBytes
+                } else {
+                    context.assets.open(item.assetPath).use { it.readBytes().size.toLong() }
+                }
+                val parsed = parseMutex.withLock {
+                    context.assets.open(item.assetPath).use { stream ->
+                        RbxPlaceLoader.load(item.id, item.title, stream)
+                    }
+                }
+                item.copy(
+                    format = parsed.format,
+                    fileSizeBytes = sizeBytes,
+                    partCount = parsed.allParts.size,
+                    scriptCount = parsed.scripts.size,
+                    subtitle = "Bundled ${parsed.format} • ${parsed.allParts.size} parts, ${parsed.scripts.size} scripts"
+                )
+            }.getOrDefault(item)
+        }
+    }
 
     val importedPlacesFlow: Flow<List<PlaceCatalogItem>> = context.bloxDataStore.data.map { prefs ->
         parseImportedJson(prefs[KEY_IMPORTED_JSON])
@@ -197,17 +292,19 @@ class PlaceRepository(private val context: Context) {
 
     suspend fun loadPlace(item: PlaceCatalogItem): Result<RbxPlace> = withContext(Dispatchers.IO) {
         runCatching {
-            if (item.isBundled && item.assetPath != null) {
-                context.assets.open(item.assetPath).use { stream ->
-                    RbxPlaceLoader.load(item.id, item.title, stream)
+            parseMutex.withLock {
+                if (item.isBundled && item.assetPath != null) {
+                    context.assets.open(item.assetPath).use { stream ->
+                        RbxPlaceLoader.load(item.id, item.title, stream)
+                    }
+                } else if (item.localFileName != null) {
+                    val f = File(placesDir, item.localFileName)
+                    f.inputStream().use { stream ->
+                        RbxPlaceLoader.load(item.id, item.title, stream)
+                    }
+                } else {
+                    throw IllegalArgumentException("Missing file source for ${item.title}")
                 }
-            } else if (item.localFileName != null) {
-                val f = File(placesDir, item.localFileName)
-                f.inputStream().use { stream ->
-                    RbxPlaceLoader.load(item.id, item.title, stream)
-                }
-            } else {
-                throw IllegalArgumentException("Missing file source for ${item.title}")
             }
         }
     }

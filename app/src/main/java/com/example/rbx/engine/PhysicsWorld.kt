@@ -171,17 +171,22 @@ class PhysicsWorld(private val place: RbxPlace) {
     private var accumulator: Float = 0f
     private val fixedDt: Float = 1f / 60f
 
-    // 16-stud uniform spatial hash broadphase for fast O(1) collision queries on 10,000+ part places
+    // 16-stud uniform spatial hash broadphase: static buckets cached across frames; only dynamic bodies re-hashed per step
     private val gridBucketCount = 2048
     private val gridMask = gridBucketCount - 1
     private val invCellSize = 1f / 16f
-    private val cellBuckets = Array(gridBucketCount) { ArrayList<Int>(8) }
-    private val oversizedIndices = ArrayList<Int>(64)
+    private val staticCellBuckets = Array(gridBucketCount) { ArrayList<Int>(4) }
+    private val staticOversizedIndices = ArrayList<Int>(64)
+    private val dynamicCellBuckets = Array(gridBucketCount) { ArrayList<Int>(2) }
+    private val dynamicOversizedIndices = ArrayList<Int>(16)
     private val dynamicIndices = ArrayList<Int>(128)
     private val waterIndices = ArrayList<Int>(32)
     private var querySeenStamp = IntArray(256)
     private var queryStamp = 0
     private val queryResult = ArrayList<Int>(128)
+    private var cachedPartsSnapshot: List<RbxInstance> = emptyList()
+    private var lastStaticRevision = -1
+    private var lastPartCount = -1
 
     // Appearance extracted from StarterCharacter / StarterPlayer
     private var headColor = BrickColors.colorFromId(24)
@@ -195,6 +200,7 @@ class PhysicsWorld(private val place: RbxPlace) {
     init {
         extractAppearance()
         respawnAvatar()
+        ensureSpatialIndexUpToDate()
     }
 
     private fun extractAppearance() {
@@ -292,52 +298,87 @@ class PhysicsWorld(private val place: RbxPlace) {
     private fun hashCell(cx: Int, cy: Int, cz: Int): Int =
         ((cx * 73856093) xor (cy * 19349663) xor (cz * 83492791)) and gridMask
 
-    private fun rebuildSpatialIndex(parts: List<RbxInstance>) {
-        for (i in 0 until gridBucketCount) {
-            if (cellBuckets[i].isNotEmpty()) cellBuckets[i].clear()
+    private fun insertPartIntoGrid(
+        idx: Int,
+        part: RbxInstance,
+        buckets: Array<ArrayList<Int>>,
+        oversized: ArrayList<Int>
+    ) {
+        val he = worldHalfExtents(part)
+        if (he.x > 40f || he.y > 40f || he.z > 40f) {
+            oversized.add(idx)
+            return
         }
-        oversizedIndices.clear()
-        dynamicIndices.clear()
-        waterIndices.clear()
-        if (querySeenStamp.size < parts.size) {
-            querySeenStamp = IntArray((parts.size * 3) / 2 + 64)
-            queryStamp = 0
-        }
+        val pos = part.cframe.position
+        val minCx = floor((pos.x - he.x) * invCellSize).toInt()
+        val maxCx = floor((pos.x + he.x) * invCellSize).toInt()
+        val minCy = floor((pos.y - he.y) * invCellSize).toInt()
+        val maxCy = floor((pos.y + he.y) * invCellSize).toInt()
+        val minCz = floor((pos.z - he.z) * invCellSize).toInt()
+        val maxCz = floor((pos.z + he.z) * invCellSize).toInt()
 
-        for (idx in parts.indices) {
-            val part = parts[idx]
-            if (isTerrainVoxelProxy(part)) continue
-            if (isWaterVolume(part)) {
-                waterIndices.add(idx)
-            }
-            if (!part.canCollide) continue
-            if (!part.anchored) {
-                dynamicIndices.add(idx)
-            }
-            val he = worldHalfExtents(part)
-            if (he.x > 40f || he.y > 40f || he.z > 40f) {
-                oversizedIndices.add(idx)
-                continue
-            }
-            val pos = part.cframe.position
-            val minCx = floor((pos.x - he.x) * invCellSize).toInt()
-            val maxCx = floor((pos.x + he.x) * invCellSize).toInt()
-            val minCy = floor((pos.y - he.y) * invCellSize).toInt()
-            val maxCy = floor((pos.y + he.y) * invCellSize).toInt()
-            val minCz = floor((pos.z - he.z) * invCellSize).toInt()
-            val maxCz = floor((pos.z + he.z) * invCellSize).toInt()
-
-            for (cx in minCx..maxCx) {
-                for (cy in minCy..maxCy) {
-                    for (cz in minCz..maxCz) {
-                        val bucket = cellBuckets[hashCell(cx, cy, cz)]
-                        if (bucket.isEmpty() || bucket[bucket.size - 1] != idx) {
-                            bucket.add(idx)
-                        }
+        for (cx in minCx..maxCx) {
+            for (cy in minCy..maxCy) {
+                for (cz in minCz..maxCz) {
+                    val bucket = buckets[hashCell(cx, cy, cz)]
+                    if (bucket.isEmpty() || bucket[bucket.size - 1] != idx) {
+                        bucket.add(idx)
                     }
                 }
             }
         }
+    }
+
+    private fun ensureSpatialIndexUpToDate(): List<RbxInstance> {
+        val rev = place.staticPhysicsRevision
+        val count = place.allParts.size
+        if (rev != lastStaticRevision || count != lastPartCount) {
+            val parts = place.allParts.toList()
+            cachedPartsSnapshot = parts
+            lastStaticRevision = rev
+            lastPartCount = count
+
+            for (i in 0 until gridBucketCount) {
+                if (staticCellBuckets[i].isNotEmpty()) staticCellBuckets[i].clear()
+            }
+            staticOversizedIndices.clear()
+            dynamicIndices.clear()
+            waterIndices.clear()
+            if (querySeenStamp.size < parts.size) {
+                querySeenStamp = IntArray((parts.size * 3) / 2 + 64)
+                queryStamp = 0
+            }
+
+            for (idx in parts.indices) {
+                val part = parts[idx]
+                if (isTerrainVoxelProxy(part)) continue
+                if (isWaterVolume(part)) {
+                    waterIndices.add(idx)
+                }
+                if (!part.canCollide) continue
+                if (!part.anchored) {
+                    dynamicIndices.add(idx)
+                } else {
+                    insertPartIntoGrid(idx, part, staticCellBuckets, staticOversizedIndices)
+                }
+            }
+        }
+
+        val parts = cachedPartsSnapshot
+        for (i in 0 until gridBucketCount) {
+            if (dynamicCellBuckets[i].isNotEmpty()) dynamicCellBuckets[i].clear()
+        }
+        dynamicOversizedIndices.clear()
+        if (dynamicIndices.isNotEmpty()) {
+            for (i in dynamicIndices.indices) {
+                val idx = dynamicIndices[i]
+                val part = parts[idx]
+                if (part.canCollide) {
+                    insertPartIntoGrid(idx, part, dynamicCellBuckets, dynamicOversizedIndices)
+                }
+            }
+        }
+        return parts
     }
 
     private fun queryAabbIndices(center: Vec3, halfExt: Vec3): ArrayList<Int> {
@@ -349,12 +390,20 @@ class PhysicsWorld(private val place: RbxPlace) {
         }
         queryResult.clear()
 
-        for (i in oversizedIndices.indices) {
-            val idx = oversizedIndices[i]
+        for (i in staticOversizedIndices.indices) {
+            val idx = staticOversizedIndices[i]
             querySeenStamp[idx] = stamp
             queryResult.add(idx)
         }
+        for (i in dynamicOversizedIndices.indices) {
+            val idx = dynamicOversizedIndices[i]
+            if (querySeenStamp[idx] != stamp) {
+                querySeenStamp[idx] = stamp
+                queryResult.add(idx)
+            }
+        }
 
+        val hasDynamic = dynamicIndices.isNotEmpty()
         val minCx = floor((center.x - halfExt.x) * invCellSize).toInt()
         val maxCx = floor((center.x + halfExt.x) * invCellSize).toInt()
         val minCy = floor((center.y - halfExt.y) * invCellSize).toInt()
@@ -365,12 +414,23 @@ class PhysicsWorld(private val place: RbxPlace) {
         for (cx in minCx..maxCx) {
             for (cy in minCy..maxCy) {
                 for (cz in minCz..maxCz) {
-                    val bucket = cellBuckets[hashCell(cx, cy, cz)]
-                    for (j in bucket.indices) {
-                        val idx = bucket[j]
+                    val h = hashCell(cx, cy, cz)
+                    val sBucket = staticCellBuckets[h]
+                    for (j in sBucket.indices) {
+                        val idx = sBucket[j]
                         if (querySeenStamp[idx] != stamp) {
                             querySeenStamp[idx] = stamp
                             queryResult.add(idx)
+                        }
+                    }
+                    if (hasDynamic) {
+                        val dBucket = dynamicCellBuckets[h]
+                        for (j in dBucket.indices) {
+                            val idx = dBucket[j]
+                            if (querySeenStamp[idx] != stamp) {
+                                querySeenStamp[idx] = stamp
+                                queryResult.add(idx)
+                            }
                         }
                     }
                 }
@@ -403,10 +463,8 @@ class PhysicsWorld(private val place: RbxPlace) {
         cameraYawRad: Float,
         jumpRequested: Boolean
     ) {
-        val partsSnapshot = place.allParts.toList()
         val grav = place.gravity.coerceIn(40f, 350f)
-
-        rebuildSpatialIndex(partsSnapshot)
+        val partsSnapshot = ensureSpatialIndexUpToDate()
 
         // Rebuild NoCollisionConstraint pair filter and step dynamic bodies + constraints + 8-iteration PGS solver
         refreshNoCollisionPairs()

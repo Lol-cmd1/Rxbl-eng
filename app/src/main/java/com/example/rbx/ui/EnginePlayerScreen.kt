@@ -73,6 +73,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.rbx.engine.CameraMode
 import com.example.rbx.engine.EngineController
@@ -120,9 +123,27 @@ fun EnginePlayerScreen(
         }
     }
 
-    DisposableEffect(renderer) {
+    val glSurfaceViewHolder = remember { arrayOfNulls<GLSurfaceView>(1) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner, renderer) {
+        val observer = LifecycleEventObserver { _, event ->
+            val view = glSurfaceViewHolder[0] ?: return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> view.onResume()
+                Lifecycle.Event.ON_PAUSE -> view.onPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            renderer.release()
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            val view = glSurfaceViewHolder[0]
+            glSurfaceViewHolder[0] = null
+            if (view != null) {
+                view.onPause()
+                view.queueEvent { renderer.release() }
+            }
         }
     }
 
@@ -145,7 +166,15 @@ fun EnginePlayerScreen(
                     preserveEGLContextOnPause = true
                     setRenderer(renderer)
                     renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+                    glSurfaceViewHolder[0] = this
                 }
+            },
+            onRelease = { view ->
+                if (glSurfaceViewHolder[0] === view) {
+                    glSurfaceViewHolder[0] = null
+                }
+                view.onPause()
+                view.queueEvent { renderer.release() }
             },
             modifier = Modifier
                 .fillMaxSize()
