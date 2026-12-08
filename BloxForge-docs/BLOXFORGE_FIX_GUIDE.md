@@ -11,6 +11,7 @@
   - `ui/` : Compose screens
   - Test maps: `app/src/main/assets/places/` (two real `.rbxl` files plus three small `.rbxlx`)
   - Tests: `app/src/test/java/com/example/RbxParserAndEngineTest.kt`
+- **Read `MAP_SCAN_FINDINGS.md` first.** It holds data from scanning the two real maps (`rbx_scan.py`) and overrides the priorities below where they differ: legacy joints and body movers are quick, high-impact fixes; memory use of `RbxInstance` is the biggest risk for the 187k-instance map; the bytecode VM is low priority for these maps.
 - These findings come from a **static read of the code, not from running it**. Line numbers and names are approximate. Verify each claim in the code (and profile where noted) before changing anything.
 
 ## Ground rules
@@ -91,11 +92,15 @@
 - **Problem:** Tree-walking evaluator over data-class AST nodes with string operators (`Binary(op: String, …)`), and identifiers resolved by name at runtime.
 - **Fix idea:** At parse time, resolve locals and upvalues to slot indices and convert operators to enums. Then optionally compile AST nodes to closures. Benchmark with a loop-heavy script before and after.
 
-### 2.4 Bytecode VM coverage
+### 2.4 Bytecode VM coverage (low priority for the two bundled maps: every script has source)
 - **Problem:** `LuauBytecodeVm` exists but its opcode coverage is unverified. Scripts saved as bytecode only (no source) depend on it.
 - **Fix idea:** Write a test that extracts every bytecode script from the real maps and runs a decode and dry-run pass. List unsupported opcodes and implement them.
 
-### 2.5 Structure
+### 2.5 Gaps found by scanning the real maps
+- See `MAP_SCAN_FINDINGS.md` for evidence and fix ideas. Short list: legacy joints (`ManualWeld`, `Glue`, `Snap`, `Rotate`), `BodyGyro`/`BodyPosition`/`BodyAngularVelocity`, `Humanoid.MoveToFinished`, `Motor6D:SetDesiredAngle`, `InsertService:LoadAsset`, avatar descriptions (`HumanoidDescription` and friends).
+- Re-run `rbx_scan.py` after each fix and track the gap counts.
+
+### 2.6 Structure
 - **Fix idea:** Split the 7.5k-line `LuauRuntime.kt` into files by responsibility (lexer/parser, evaluator, service proxies, instance API, signals). Do this after 2.1 to 2.4 so the diffs stay readable.
 
 ---
