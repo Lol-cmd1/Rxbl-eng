@@ -14,8 +14,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tan
 
 enum class CameraMode {
     PLAY_THIRD_PERSON,
@@ -410,6 +414,12 @@ class EngineController(
         }
     }
 
+    fun fireUserInput(began: Boolean, keyName: String, isTouch: Boolean = false) {
+        synchronized(lock) {
+            luauRuntime.fireUserInput(began, keyName, isTouch)
+        }
+    }
+
     fun rotateCamera(deltaYawRad: Float, deltaPitchRad: Float) {
         synchronized(lock) {
             if (_hudState.value.cameraMode == CameraMode.STUDIO_FREE_CAM) {
@@ -573,6 +583,11 @@ class EngineController(
             var closestDist = Float.MAX_VALUE
             var hit: RbxInstance? = null
             for (part in place.allParts) {
+                val toPart = part.cframe.position - ray.origin
+                val tProj = toPart.dot(ray.direction)
+                val rad = part.cachedBoundingRadius + 0.5f
+                if (tProj < -rad) continue
+                if (toPart.lengthSq() - tProj * tProj > rad * rad) continue
                 val dist = Math3D.rayIntersectsObb(ray, part.cframe, part.size)
                 if (dist != null && dist < closestDist) {
                     closestDist = dist
@@ -596,6 +611,11 @@ class EngineController(
             var closestDist = Float.MAX_VALUE
             var hit: RbxInstance? = null
             for (part in place.allParts) {
+                val toPart = part.cframe.position - ray.origin
+                val tProj = toPart.dot(ray.direction)
+                val rad = part.cachedBoundingRadius + 0.5f
+                if (tProj < -rad) continue
+                if (toPart.lengthSq() - tProj * tProj > rad * rad) continue
                 val dist = Math3D.rayIntersectsObb(ray, part.cframe, part.size)
                 if (dist != null && dist < closestDist) {
                     closestDist = dist
@@ -917,42 +937,77 @@ class EngineController(
             lastCamPos = camPos
             lastCamTarget = camTarget
 
-            val opaque = ArrayList<RbxInstance>(place.allParts.size)
+            val opaque = ArrayList<RbxInstance>(place.allParts.size.coerceAtMost(2048))
             val transparent = ArrayList<RbxInstance>()
             val lights = ArrayList<DynamicLightSnapshot>()
 
+            val camForward = (camTarget - camPos).normalized()
+            val camRight = camForward.cross(Vec3.UP).let {
+                if (it.lengthSq() < 1e-4f) Vec3(1f, 0f, 0f) else it.normalized()
+            }
+            val camUp = camRight.cross(camForward).normalized()
+            val aspect = (lastViewWidth.toFloat() / lastViewHeight.coerceAtLeast(1).toFloat()).coerceIn(0.45f, 2.8f)
+            val tanHalfV = tan(Math.toRadians((hud.fovDeg * 0.5).coerceIn(10.0, 75.0))).toFloat()
+            val tanHalfH = tanHalfV * aspect
+            val secV = sqrt(1f + tanHalfV * tanHalfV)
+            val secH = sqrt(1f + tanHalfH * tanHalfH)
+            val baseFar = when (hud.graphicsQuality) {
+                GraphicsQuality.LOW -> 550f
+                GraphicsQuality.MEDIUM -> 1100f
+                GraphicsQuality.HIGH -> 1800f
+            }
+
             for (part in place.allParts) {
+                if (part.children.isNotEmpty()) {
+                    for (child in part.children) {
+                        if (child.lightEnabled && (child.className == "PointLight" || child.className == "SpotLight" || child.className == "SurfaceLight")) {
+                            val maxLightDist = child.lightRange + 140f
+                            if ((part.cframe.position - camTarget).lengthSq() <= maxLightDist * maxLightDist) {
+                                val isDirectional = child.className == "SpotLight" || child.className == "SurfaceLight"
+                                val dir = if (isDirectional) {
+                                    part.cframe.vectorToWorldSpace(child.lightFace.localNormal).normalized()
+                                } else {
+                                    Vec3(0f, -1f, 0f)
+                                }
+                                val cosHalf = if (isDirectional) {
+                                    cos(Math.toRadians((child.lightAngle * 0.5).coerceIn(2.0, 88.0))).toFloat()
+                                } else {
+                                    -1f
+                                }
+                                lights.add(
+                                    DynamicLightSnapshot(
+                                        pos = part.cframe.position,
+                                        range = child.lightRange,
+                                        color = child.lightColor,
+                                        brightness = child.lightBrightness,
+                                        dir = dir,
+                                        cosHalfAngle = cosHalf
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (part.transparency >= 0.995f) continue
+
+                val radius = part.cachedBoundingRadius
+                val relPos = part.cframe.position - camPos
+                val zDepth = relPos.dot(camForward)
+                if (zDepth + radius < 0.35f) continue
+                val maxDrawDist = max(baseFar, radius * 12f).coerceAtMost(2200f)
+                if (zDepth - radius > maxDrawDist) continue
+                if (zDepth > 220f && radius < zDepth * 0.0025f) continue
+                val zPos = max(0f, zDepth)
+                val xOff = abs(relPos.dot(camRight))
+                if (xOff > zPos * tanHalfH + radius * secH) continue
+                val yOff = abs(relPos.dot(camUp))
+                if (yOff > zPos * tanHalfV + radius * secV) continue
+
                 val isTrans = part.transparency > 0.01f ||
                     part.material == RbxMaterial.Glass ||
                     part.material == RbxMaterial.ForceField
                 if (isTrans) transparent.add(part) else opaque.add(part)
-
-                for (child in part.children) {
-                    if (child.lightEnabled && (child.className == "PointLight" || child.className == "SpotLight" || child.className == "SurfaceLight")) {
-                        val isDirectional = child.className == "SpotLight" || child.className == "SurfaceLight"
-                        val dir = if (isDirectional) {
-                            part.cframe.vectorToWorldSpace(child.lightFace.localNormal).normalized()
-                        } else {
-                            Vec3(0f, -1f, 0f)
-                        }
-                        val cosHalf = if (isDirectional) {
-                            cos(Math.toRadians((child.lightAngle * 0.5).coerceIn(2.0, 88.0))).toFloat()
-                        } else {
-                            -1f
-                        }
-                        lights.add(
-                            DynamicLightSnapshot(
-                                pos = part.cframe.position,
-                                range = child.lightRange,
-                                color = child.lightColor,
-                                brightness = child.lightBrightness,
-                                dir = dir,
-                                cosHalfAngle = cosHalf
-                            )
-                        )
-                    }
-                }
             }
 
             val highlightMap = HashMap<String, HighlightRenderInfo>()

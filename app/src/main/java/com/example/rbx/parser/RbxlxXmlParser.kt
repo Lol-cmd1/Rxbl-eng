@@ -3,6 +3,8 @@ package com.example.rbx.parser
 import com.example.rbx.model.CFrame
 import com.example.rbx.model.Color3
 import com.example.rbx.model.RbxInstance
+import com.example.rbx.model.RbxRay
+import com.example.rbx.model.RbxRect
 import com.example.rbx.model.UDim
 import com.example.rbx.model.UDim2
 import com.example.rbx.model.Vec2
@@ -48,12 +50,15 @@ object RbxlxXmlParser {
             private val textBuf = StringBuilder()
 
             private var vecX = 0f; private var vecY = 0f; private var vecZ = 0f
+            private var rayDX = 0f; private var rayDY = 0f; private var rayDZ = -1f
+            private var rectMinX = 0f; private var rectMinY = 0f; private var rectMaxX = 0f; private var rectMaxY = 0f
             private var udimXS = 0f; private var udimXO = 0; private var udimYS = 0f; private var udimYO = 0
             private var udimS = 0f; private var udimO = 0
             private var cfX = 0f; private var cfY = 0f; private var cfZ = 0f
             private var r00 = 1f; private var r01 = 0f; private var r02 = 0f
             private var r10 = 0f; private var r11 = 1f; private var r12 = 0f
             private var r20 = 0f; private var r21 = 0f; private var r22 = 1f
+            private var optCfHasValue = false
             private var colR = 0.64f; private var colG = 0.64f; private var colB = 0.64f
             private var contentUrl = ""
             private var autoRef = 1
@@ -84,14 +89,22 @@ object RbxlxXmlParser {
                         contentUrl = ""
                         nestedAxis = null
                         when (qName) {
-                            "CoordinateFrame" -> {
+                            "CoordinateFrame", "OptionalCoordinateFrame" -> {
                                 cfX = 0f; cfY = 0f; cfZ = 0f
                                 r00 = 1f; r01 = 0f; r02 = 0f
                                 r10 = 0f; r11 = 1f; r12 = 0f
                                 r20 = 0f; r21 = 0f; r22 = 1f
+                                optCfHasValue = (qName == "CoordinateFrame")
                             }
-                            "Vector3", "Vector2" -> {
+                            "Vector3", "Vector2", "Vector2int16" -> {
                                 vecX = 0f; vecY = 0f; vecZ = 0f
+                            }
+                            "Ray" -> {
+                                vecX = 0f; vecY = 0f; vecZ = 0f
+                                rayDX = 0f; rayDY = 0f; rayDZ = -1f
+                            }
+                            "Rect2D" -> {
+                                rectMinX = 0f; rectMinY = 0f; rectMaxX = 0f; rectMaxY = 0f
                             }
                             "UDim2" -> {
                                 udimXS = 0f; udimXO = 0; udimYS = 0f; udimYO = 0
@@ -112,7 +125,20 @@ object RbxlxXmlParser {
                     inProperties && currentPropTag == "UDim2" && (qName == "X" || qName == "Y") -> {
                         nestedAxis = qName
                     }
+                    inProperties && currentPropTag == "Ray" && (qName == "origin" || qName == "direction") -> {
+                        nestedAxis = qName
+                    }
+                    inProperties && currentPropTag == "Rect2D" && (qName == "min" || qName == "max") -> {
+                        nestedAxis = qName
+                    }
+                    inProperties && currentPropTag == "OptionalCoordinateFrame" && qName == "CFrame" -> {
+                        optCfHasValue = true
+                        nestedAxis = qName
+                    }
                     inProperties && currentPropTag != null -> {
+                        if (currentPropTag == "OptionalCoordinateFrame" && qName in setOf("X", "Y", "Z", "R00")) {
+                            optCfHasValue = true
+                        }
                         subTag = qName
                     }
                 }
@@ -154,6 +180,15 @@ object RbxlxXmlParser {
                     inProperties && currentPropTag == "UDim2" && (qName == "X" || qName == "Y") -> {
                         nestedAxis = null
                     }
+                    inProperties && currentPropTag == "Ray" && (qName == "origin" || qName == "direction") -> {
+                        nestedAxis = null
+                    }
+                    inProperties && currentPropTag == "Rect2D" && (qName == "min" || qName == "max") -> {
+                        nestedAxis = null
+                    }
+                    inProperties && currentPropTag == "OptionalCoordinateFrame" && qName == "CFrame" -> {
+                        nestedAxis = null
+                    }
                     inProperties && subTag == qName -> {
                         when (currentPropTag) {
                             "Vector3" -> when (qName) {
@@ -161,9 +196,39 @@ object RbxlxXmlParser {
                                 "Y" -> vecY = text.trim().toFloatOrNull() ?: vecY
                                 "Z" -> vecZ = text.trim().toFloatOrNull() ?: vecZ
                             }
-                            "Vector2" -> when (qName) {
+                            "Vector2", "Vector2int16" -> when (qName) {
                                 "X" -> vecX = text.trim().toFloatOrNull() ?: vecX
                                 "Y" -> vecY = text.trim().toFloatOrNull() ?: vecY
+                            }
+                            "Ray" -> {
+                                val v = text.trim().toFloatOrNull() ?: 0f
+                                if (nestedAxis == "direction") {
+                                    when (qName) {
+                                        "X" -> rayDX = v
+                                        "Y" -> rayDY = v
+                                        "Z" -> rayDZ = v
+                                    }
+                                } else {
+                                    when (qName) {
+                                        "X" -> vecX = v
+                                        "Y" -> vecY = v
+                                        "Z" -> vecZ = v
+                                    }
+                                }
+                            }
+                            "Rect2D" -> {
+                                val v = text.trim().toFloatOrNull() ?: 0f
+                                if (nestedAxis == "max") {
+                                    when (qName) {
+                                        "X" -> rectMaxX = v
+                                        "Y" -> rectMaxY = v
+                                    }
+                                } else {
+                                    when (qName) {
+                                        "X" -> rectMinX = v
+                                        "Y" -> rectMinY = v
+                                    }
+                                }
                             }
                             "UDim" -> when (qName) {
                                 "S" -> udimS = text.trim().toFloatOrNull() ?: udimS
@@ -183,7 +248,7 @@ object RbxlxXmlParser {
                                     if (nestedAxis == "Y") udimYO = v else udimXO = v
                                 }
                             }
-                            "CoordinateFrame" -> when (qName) {
+                            "CoordinateFrame", "OptionalCoordinateFrame" -> when (qName) {
                                 "X" -> cfX = text.trim().toFloatOrNull() ?: cfX
                                 "Y" -> cfY = text.trim().toFloatOrNull() ?: cfY
                                 "Z" -> cfZ = text.trim().toFloatOrNull() ?: cfZ
@@ -202,7 +267,7 @@ object RbxlxXmlParser {
                                 "G" -> colG = text.trim().toFloatOrNull() ?: colG
                                 "B" -> colB = text.trim().toFloatOrNull() ?: colB
                             }
-                            "Content" -> if (qName == "url") {
+                            "Content" -> if (qName == "url" || qName == "uri") {
                                 contentUrl = text.trim()
                             }
                             "PhysicalProperties" -> when (qName) {
@@ -218,13 +283,21 @@ object RbxlxXmlParser {
                         val propName = currentPropName ?: ""
                         when (qName) {
                             "Vector3" -> inst.properties[propName] = Vec3(vecX, vecY, vecZ)
-                            "Vector2" -> inst.properties[propName] = Vec2(vecX, vecY)
+                            "Vector2", "Vector2int16" -> inst.properties[propName] = Vec2(vecX, vecY)
+                            "Ray" -> inst.properties[propName] = RbxRay(Vec3(vecX, vecY, vecZ), Vec3(rayDX, rayDY, rayDZ))
+                            "Rect2D" -> inst.properties[propName] = RbxRect(Vec2(rectMinX, rectMinY), Vec2(rectMaxX, rectMaxY))
                             "UDim" -> inst.properties[propName] = UDim(udimS, udimO)
                             "UDim2" -> inst.properties[propName] = UDim2(udimXS, udimXO, udimYS, udimYO)
                             "CoordinateFrame" -> inst.properties[propName] = CFrame(
                                 Vec3(cfX, cfY, cfZ),
                                 r00, r01, r02, r10, r11, r12, r20, r21, r22
                             )
+                            "OptionalCoordinateFrame" -> if (optCfHasValue) {
+                                inst.properties[propName] = CFrame(
+                                    Vec3(cfX, cfY, cfZ),
+                                    r00, r01, r02, r10, r11, r12, r20, r21, r22
+                                )
+                            }
                             "Color3" -> inst.properties[propName] = Color3(colR, colG, colB)
                             "Color3uint8" -> {
                                 val packed = text.trim().toLongOrNull()
@@ -237,7 +310,9 @@ object RbxlxXmlParser {
                             }
                             "Content" -> {
                                 val finalUrl = contentUrl.ifBlank { text.trim() }
-                                if (finalUrl.isNotBlank()) inst.properties[propName] = finalUrl
+                                if (finalUrl.isNotBlank() && !finalUrl.equals("null", ignoreCase = true)) {
+                                    inst.properties[propName] = finalUrl
+                                }
                             }
                             "Ref" -> {
                                 val refKey = text.trim()
@@ -261,6 +336,9 @@ object RbxlxXmlParser {
                             }
                             "int", "token", "BrickColor" -> {
                                 text.trim().toIntOrNull()?.let { inst.properties[propName] = it }
+                            }
+                            "int64" -> {
+                                text.trim().toLongOrNull()?.let { inst.properties[propName] = it }
                             }
                             "float" -> {
                                 text.trim().toFloatOrNull()?.let { inst.properties[propName] = it }

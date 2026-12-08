@@ -11,6 +11,7 @@ import com.example.rbx.model.Vec3
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -123,6 +124,18 @@ class PhysicsWorld(private val place: RbxPlace) {
     private var accumulator: Float = 0f
     private val fixedDt: Float = 1f / 60f
 
+    // 16-stud uniform spatial hash broadphase for fast O(1) collision queries on 10,000+ part places
+    private val gridBucketCount = 2048
+    private val gridMask = gridBucketCount - 1
+    private val invCellSize = 1f / 16f
+    private val cellBuckets = Array(gridBucketCount) { ArrayList<Int>(8) }
+    private val oversizedIndices = ArrayList<Int>(64)
+    private val dynamicIndices = ArrayList<Int>(128)
+    private val waterIndices = ArrayList<Int>(32)
+    private var querySeenStamp = IntArray(256)
+    private var queryStamp = 0
+    private val queryResult = ArrayList<Int>(128)
+
     // Appearance extracted from StarterCharacter / StarterPlayer
     private var headColor = BrickColors.colorFromId(24)
     private var torsoColor = BrickColors.colorFromId(23)
@@ -222,9 +235,99 @@ class PhysicsWorld(private val place: RbxPlace) {
     private fun isWaterVolume(part: RbxInstance): Boolean =
         part.material == com.example.rbx.model.RbxMaterial.Water && !part.canCollide
 
+    private fun hashCell(cx: Int, cy: Int, cz: Int): Int =
+        ((cx * 73856093) xor (cy * 19349663) xor (cz * 83492791)) and gridMask
+
+    private fun rebuildSpatialIndex(parts: List<RbxInstance>) {
+        for (i in 0 until gridBucketCount) {
+            if (cellBuckets[i].isNotEmpty()) cellBuckets[i].clear()
+        }
+        oversizedIndices.clear()
+        dynamicIndices.clear()
+        waterIndices.clear()
+        if (querySeenStamp.size < parts.size) {
+            querySeenStamp = IntArray((parts.size * 3) / 2 + 64)
+            queryStamp = 0
+        }
+
+        for (idx in parts.indices) {
+            val part = parts[idx]
+            if (isWaterVolume(part)) {
+                waterIndices.add(idx)
+            }
+            if (!part.canCollide) continue
+            if (!part.anchored) {
+                dynamicIndices.add(idx)
+            }
+            val he = worldHalfExtents(part)
+            if (he.x > 40f || he.y > 40f || he.z > 40f) {
+                oversizedIndices.add(idx)
+                continue
+            }
+            val pos = part.cframe.position
+            val minCx = floor((pos.x - he.x) * invCellSize).toInt()
+            val maxCx = floor((pos.x + he.x) * invCellSize).toInt()
+            val minCy = floor((pos.y - he.y) * invCellSize).toInt()
+            val maxCy = floor((pos.y + he.y) * invCellSize).toInt()
+            val minCz = floor((pos.z - he.z) * invCellSize).toInt()
+            val maxCz = floor((pos.z + he.z) * invCellSize).toInt()
+
+            for (cx in minCx..maxCx) {
+                for (cy in minCy..maxCy) {
+                    for (cz in minCz..maxCz) {
+                        val bucket = cellBuckets[hashCell(cx, cy, cz)]
+                        if (bucket.isEmpty() || bucket[bucket.size - 1] != idx) {
+                            bucket.add(idx)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun queryAabbIndices(center: Vec3, halfExt: Vec3): ArrayList<Int> {
+        var stamp = ++queryStamp
+        if (stamp == Int.MAX_VALUE) {
+            querySeenStamp.fill(0)
+            queryStamp = 1
+            stamp = 1
+        }
+        queryResult.clear()
+
+        for (i in oversizedIndices.indices) {
+            val idx = oversizedIndices[i]
+            querySeenStamp[idx] = stamp
+            queryResult.add(idx)
+        }
+
+        val minCx = floor((center.x - halfExt.x) * invCellSize).toInt()
+        val maxCx = floor((center.x + halfExt.x) * invCellSize).toInt()
+        val minCy = floor((center.y - halfExt.y) * invCellSize).toInt()
+        val maxCy = floor((center.y + halfExt.y) * invCellSize).toInt()
+        val minCz = floor((center.z - halfExt.z) * invCellSize).toInt()
+        val maxCz = floor((center.z + halfExt.z) * invCellSize).toInt()
+
+        for (cx in minCx..maxCx) {
+            for (cy in minCy..maxCy) {
+                for (cz in minCz..maxCz) {
+                    val bucket = cellBuckets[hashCell(cx, cy, cz)]
+                    for (j in bucket.indices) {
+                        val idx = bucket[j]
+                        if (querySeenStamp[idx] != stamp) {
+                            querySeenStamp[idx] = stamp
+                            queryResult.add(idx)
+                        }
+                    }
+                }
+            }
+        }
+        return queryResult
+    }
+
     private fun findOverlappingWater(pos: Vec3, parts: List<RbxInstance>): RbxInstance? {
-        for (p in parts) {
-            if (!isWaterVolume(p)) continue
+        if (waterIndices.isEmpty()) return null
+        for (i in waterIndices.indices) {
+            val p = parts[waterIndices[i]]
             val local = p.cframe.pointToObjectSpace(pos)
             val half = p.size * 0.5f
             if (abs(local.x) <= half.x + 0.5f &&
@@ -248,18 +351,23 @@ class PhysicsWorld(private val place: RbxPlace) {
         val partsSnapshot = place.allParts.toList()
         val grav = place.gravity.coerceIn(40f, 350f)
 
+        rebuildSpatialIndex(partsSnapshot)
+
         // 1. Step unanchored dynamic parts + constraints + 3-pass rigid-body contact solver
-        for (part in partsSnapshot) {
-            if (!part.anchored) {
-                stepDynamicIntegrate(part, dt, grav, partsSnapshot)
-            }
+        for (dynIdx in dynamicIndices) {
+            val part = partsSnapshot[dynIdx]
+            stepDynamicIntegrate(part, dt, grav, partsSnapshot)
         }
         stepConstraints(dt)
-        repeat(3) {
-            resolveDynamicCollisions(partsSnapshot)
+        if (dynamicIndices.isNotEmpty()) {
+            repeat(3) { pass ->
+                if (pass > 0) rebuildSpatialIndex(partsSnapshot)
+                resolveDynamicCollisions(partsSnapshot)
+            }
         }
-        for (part in partsSnapshot) {
-            if (!part.anchored && part.cframe.position.y < place.fallenPartsDestroyHeight) {
+        for (dynIdx in dynamicIndices) {
+            val part = partsSnapshot[dynIdx]
+            if (part.cframe.position.y < place.fallenPartsDestroyHeight) {
                 part.cframe = part.cframe.copy(position = Vec3(0f, 30f, 0f))
                 part.velocity = Vec3.ZERO
                 part.rotVelocity = Vec3.ZERO
@@ -427,17 +535,19 @@ class PhysicsWorld(private val place: RbxPlace) {
         }
         avatarPos += avatarVel * dt
 
-        // Resolve collisions against all collidable parts
+        // Resolve collisions against spatially local collidable parts
         val preGround = wasGrounded
         isGrounded = false
         var bestGroundPart: RbxInstance? = null
         val radius = 1.15f
         val halfHeight = 3.0f
+        val nearbyIndices = queryAabbIndices(avatarPos, Vec3(3.5f, 4.5f, 3.5f))
 
-        for (part in partsSnapshot) {
+        for (nIdx in nearbyIndices.indices) {
+            val part = partsSnapshot[nearbyIndices[nIdx]]
             if (!part.canCollide || part.transparency >= 0.99f) continue
 
-            val maxExtent = part.size.length() * 0.5f + 4.5f
+            val maxExtent = part.cachedBoundingRadius + 4.5f
             if ((avatarPos - part.cframe.position).lengthSq() > maxExtent * maxExtent) continue
 
             val feetWorld = avatarPos + Vec3(0f, -halfHeight + radius, 0f)
@@ -481,7 +591,7 @@ class PhysicsWorld(private val place: RbxPlace) {
                     part.velocity += pushDir * (effSpeed * 0.55f)
                     part.rotVelocity += Vec3(pushDir.z * 0.8f, 0f, -pushDir.x * 0.8f)
                 }
-                fireTouchIfReady(part)
+                if (part.canTouch) fireTouchIfReady(part)
                 if (part.isSeat && seatExitCooldown <= 0f && seatedPart == null && !jumpRequested) {
                     seatedPart = part
                     avatarVel = Vec3.ZERO
@@ -541,14 +651,20 @@ class PhysicsWorld(private val place: RbxPlace) {
     }
 
     private fun resolveDynamicCollisions(allParts: List<RbxInstance>) {
-        val dynamicParts = allParts.filter { !it.anchored && it.canCollide }
-        if (dynamicParts.isEmpty()) return
+        if (dynamicIndices.isEmpty()) return
 
-        for (part in dynamicParts) {
+        for (d in dynamicIndices.indices) {
+            val part = allParts[dynamicIndices[d]]
+            if (!part.canCollide) continue
             val halfP = worldHalfExtents(part)
             val massP = (part.size.x * part.size.y * part.size.z * part.density).coerceAtLeast(0.25f)
+            val nearby = queryAabbIndices(
+                part.cframe.position,
+                Vec3(halfP.x + 1f, halfP.y + 1f, halfP.z + 1f)
+            )
 
-            for (other in allParts) {
+            for (n in nearby.indices) {
+                val other = allParts[nearby[n]]
                 if (other === part || !other.canCollide) continue
                 val posP = part.cframe.position
                 val posO = other.cframe.position

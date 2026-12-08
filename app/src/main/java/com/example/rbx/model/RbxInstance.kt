@@ -28,6 +28,9 @@ class RbxInstance(
     var reflectance: Float = 0f
     var anchored: Boolean = true
     var canCollide: Boolean = true
+    var canTouch: Boolean = true
+    var canQuery: Boolean = true
+    var castShadow: Boolean = true
     var topSurface: SurfaceType = SurfaceType.Studs
     var bottomSurface: SurfaceType = SurfaceType.Inlet
     var velocity: Vec3 = Vec3.ZERO
@@ -90,6 +93,13 @@ class RbxInstance(
     var meshType: String = ""
     var meshScale: Vec3 = Vec3.ONE
 
+    // Cached visual child lookups for zero-allocation 60 FPS rendering in large places
+    var cachedBoundingRadius: Float = 2.4f
+    private var visualCachePopulated: Boolean = false
+    private var cachedEffectiveTexId: String = ""
+    private var cachedSurfaceApp: RbxInstance? = null
+    private var cachedSpecialMesh: RbxInstance? = null
+
     // Light properties
     var lightEnabled: Boolean = true
     var lightColor: Color3 = Color3(1f, 1f, 1f)
@@ -98,10 +108,16 @@ class RbxInstance(
     var lightAngle: Float = 90f
     var lightFace: NormalId = NormalId.Front
 
-    // Script properties (including optional binary Luau bytecode)
+    // Script properties (including optional binary Luau bytecode & RunContext)
     var scriptSource: String = ""
     var scriptBytecode: ByteArray? = null
     var scriptDisabled: Boolean = false
+    var runContext: Int = 0 // 0=Legacy, 1=Server, 2=Client, 3=Plugin
+
+    // Model / Pivot properties
+    var primaryPart: RbxInstance? = null
+    var worldPivot: CFrame? = null
+    var pivotOffset: CFrame = CFrame.IDENTITY
 
     // ValueBase & UI properties
     var valueData: Any? = null
@@ -120,13 +136,16 @@ class RbxInstance(
     var backgroundColor: Color3 = Color3.WHITE
     var backgroundTransparency: Float = 0f
     var borderSizePixel: Int = 1
+    var borderColor: Color3 = Color3.fromRgb(27, 42, 53)
     var zIndex: Int = 1
     var clipsDescendants: Boolean = false
     var layoutOrder: Int = 0
     var textColor: Color3 = Color3.BLACK
     var textSize: Float = 14f
+    var textTransparency: Float = 0f
     var textScaled: Boolean = false
     var textWrapped: Boolean = false
+    var richText: Boolean = false
     var imageUrl: String = ""
     var imageColor: Color3 = Color3.WHITE
     var imageTransparency: Float = 0f
@@ -226,6 +245,11 @@ class RbxInstance(
         child.parent?.children?.remove(child)
         child.parent = this
         children.add(child)
+        visualCachePopulated = false
+    }
+
+    fun invalidateVisualCache() {
+        visualCachePopulated = false
     }
 
     private fun copyFieldsTo(copy: RbxInstance) {
@@ -243,6 +267,9 @@ class RbxInstance(
         copy.reflectance = reflectance
         copy.anchored = anchored
         copy.canCollide = canCollide
+        copy.canTouch = canTouch
+        copy.canQuery = canQuery
+        copy.castShadow = castShadow
         copy.topSurface = topSurface
         copy.bottomSurface = bottomSurface
         copy.velocity = velocity
@@ -305,6 +332,10 @@ class RbxInstance(
         copy.scriptSource = scriptSource
         copy.scriptBytecode = scriptBytecode
         copy.scriptDisabled = scriptDisabled
+        copy.runContext = runContext
+        copy.primaryPart = primaryPart
+        copy.worldPivot = worldPivot
+        copy.pivotOffset = pivotOffset
         copy.valueData = valueData
         copy.labelText = labelText
         copy.placeholderText = placeholderText
@@ -321,13 +352,16 @@ class RbxInstance(
         copy.backgroundColor = backgroundColor
         copy.backgroundTransparency = backgroundTransparency
         copy.borderSizePixel = borderSizePixel
+        copy.borderColor = borderColor
         copy.zIndex = zIndex
         copy.clipsDescendants = clipsDescendants
         copy.layoutOrder = layoutOrder
         copy.textColor = textColor
         copy.textSize = textSize
+        copy.textTransparency = textTransparency
         copy.textScaled = textScaled
         copy.textWrapped = textWrapped
+        copy.richText = richText
         copy.imageUrl = imageUrl
         copy.imageColor = imageColor
         copy.imageTransparency = imageTransparency
@@ -430,13 +464,17 @@ class RbxInstance(
             }
         }
         cloneSubtree(this, copy)
-        // Remap internal references (Welds, Attachments, Adornees) within the cloned hierarchy
+        // Remap internal references (Welds, Attachments, Adornees, PrimaryPart, ObjectValue) within the cloned hierarchy
         for (cloned in listOf(copy) + copy.getDescendants()) {
             cloned.part0 = cloned.part0?.let { cloneMap[it] ?: it }
             cloned.part1 = cloned.part1?.let { cloneMap[it] ?: it }
             cloned.attachment0 = cloned.attachment0?.let { cloneMap[it] ?: it }
             cloned.attachment1 = cloned.attachment1?.let { cloneMap[it] ?: it }
             cloned.adornee = cloned.adornee?.let { cloneMap[it] ?: it }
+            cloned.primaryPart = cloned.primaryPart?.let { cloneMap[it] ?: it }
+            if (cloned.valueData is RbxInstance) {
+                cloned.valueData = cloneMap[cloned.valueData as RbxInstance] ?: cloned.valueData
+            }
         }
         return copy
     }
@@ -497,31 +535,36 @@ class RbxInstance(
         return result
     }
 
+    private fun ensureVisualCache() {
+        if (visualCachePopulated) return
+        visualCachePopulated = true
+        cachedSurfaceApp = findFirstChildOfClass("SurfaceAppearance")
+        cachedSpecialMesh = findFirstChildOfClass("SpecialMesh")
+        cachedEffectiveTexId = when {
+            textureId.isNotBlank() -> textureId
+            cachedSurfaceApp?.textureId?.isNotBlank() == true -> cachedSurfaceApp!!.textureId
+            cachedSpecialMesh?.textureId?.isNotBlank() == true -> cachedSpecialMesh!!.textureId
+            else -> children.firstOrNull {
+                (it.className == "Decal" || it.className == "Texture") && it.textureId.isNotBlank()
+            }?.textureId ?: ""
+        }
+    }
+
     fun resolveEffectiveMeshKey(): String? {
+        ensureVisualCache()
         if (className == "MeshPart" && meshId.isNotBlank()) return "url:$meshId"
         if ((className == "UnionOperation" || className == "IntersectOperation") && meshDataBytes != null) {
             return "csg:$id"
         }
-        val special = findFirstChildOfClass("SpecialMesh")
+        val special = cachedSpecialMesh
         if (special != null && special.meshId.isNotBlank()) return "url:${special.meshId}"
         if (className == "MeshPart" && meshDataBytes != null) return "mesh:$id"
         return null
     }
 
     fun resolveEffectiveTextureId(): String {
-        if (textureId.isNotBlank()) return textureId
-        findFirstChildOfClass("SurfaceAppearance")?.let { sa ->
-            if (sa.textureId.isNotBlank()) return sa.textureId
-        }
-        findFirstChildOfClass("SpecialMesh")?.let { sm ->
-            if (sm.textureId.isNotBlank()) return sm.textureId
-        }
-        for (c in children) {
-            if ((c.className == "Decal" || c.className == "Texture") && c.textureId.isNotBlank()) {
-                return c.textureId
-            }
-        }
-        return ""
+        ensureVisualCache()
+        return cachedEffectiveTexId
     }
 
     fun resolveWorldCFrame(): CFrame {
@@ -532,7 +575,10 @@ class RbxInstance(
         return cframe
     }
 
-    fun resolveSurfaceAppearance(): RbxInstance? = findFirstChildOfClass("SurfaceAppearance")
+    fun resolveSurfaceAppearance(): RbxInstance? {
+        ensureVisualCache()
+        return cachedSurfaceApp
+    }
 
     fun finalizeProperties() {
         isBasePart = className in BASE_PART_CLASSES
@@ -563,6 +609,7 @@ class RbxInstance(
                     "SpawnLocation" -> Vec3(12f, 1f, 12f)
                     else -> Vec3(4f, 1.2f, 2f)
                 }
+            cachedBoundingRadius = size.length() * 0.5f
             initialSize = (properties["InitialSize"] as? Vec3) ?: Vec3.ZERO
 
             color = when {
@@ -593,6 +640,9 @@ class RbxInstance(
             reflectance = (properties["Reflectance"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
             anchored = (properties["Anchored"] as? Boolean) ?: false
             canCollide = (properties["CanCollide"] as? Boolean) ?: true
+            canTouch = (properties["CanTouch"] as? Boolean) ?: true
+            canQuery = (properties["CanQuery"] as? Boolean) ?: true
+            castShadow = (properties["CastShadow"] as? Boolean) ?: true
 
             topSurface = when (val ts = properties["TopSurface"]) {
                 is Int -> SurfaceType.fromToken(ts)
@@ -606,11 +656,14 @@ class RbxInstance(
             }
 
             meshId = (properties["MeshId"] as? String)
+                ?: (properties["MeshContent"] as? String)
                 ?: (properties["AssetId"] as? String)
                 ?: ""
             textureId = (properties["TextureID"] as? String)
                 ?: (properties["TextureId"] as? String)
+                ?: (properties["TextureContent"] as? String)
                 ?: ""
+            pivotOffset = (properties["PivotOffset"] as? CFrame) ?: CFrame.IDENTITY
             meshDataBytes = (properties["MeshData"] as? ByteArray)
                 ?: (properties["MeshData2"] as? ByteArray)
             childDataBytes = properties["ChildData"] as? ByteArray
@@ -646,6 +699,7 @@ class RbxInstance(
             backgroundTransparency = (properties["BackgroundTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f)
                 ?: if (className == "ImageLabel" || className == "ImageButton") 1f else 0f
             borderSizePixel = (properties["BorderSizePixel"] as? Number)?.toInt() ?: 1
+            borderColor = (properties["BorderColor3"] as? Color3) ?: Color3.fromRgb(27, 42, 53)
             zIndex = (properties["ZIndex"] as? Number)?.toInt() ?: 1
             clipsDescendants = (properties["ClipsDescendants"] as? Boolean) ?: false
             layoutOrder = (properties["LayoutOrder"] as? Number)?.toInt() ?: 0
@@ -657,9 +711,11 @@ class RbxInstance(
             textEditable = (properties["TextEditable"] as? Boolean) ?: true
             textColor = (properties["TextColor3"] as? Color3) ?: Color3.fromRgb(27, 42, 53)
             textSize = (properties["TextSize"] as? Number)?.toFloat()?.coerceIn(6f, 96f) ?: 14f
+            textTransparency = (properties["TextTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
             textScaled = (properties["TextScaled"] as? Boolean) ?: false
             textWrapped = (properties["TextWrapped"] as? Boolean) ?: false
-            imageUrl = (properties["Image"] as? String) ?: ""
+            richText = (properties["RichText"] as? Boolean) ?: false
+            imageUrl = (properties["Image"] as? String) ?: (properties["ImageContent"] as? String) ?: ""
             imageColor = (properties["ImageColor3"] as? Color3) ?: Color3.WHITE
             imageTransparency = (properties["ImageTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
             cornerRadius = (properties["CornerRadius"] as? UDim) ?: UDim(0f, 8)
@@ -898,7 +954,7 @@ class RbxInstance(
                     markerValue = (properties["Value"] as? String) ?: ""
                 }
                 "Sound" -> {
-                    soundId = (properties["SoundId"] as? String) ?: ""
+                    soundId = (properties["SoundId"] as? String) ?: (properties["AudioContent"] as? String) ?: ""
                     soundVolume = (properties["Volume"] as? Number)?.toFloat()?.coerceIn(0f, 4f) ?: 0.5f
                     soundLooped = (properties["Looped"] as? Boolean) ?: false
                     soundPlaying = (properties["Playing"] as? Boolean) ?: false
@@ -910,6 +966,20 @@ class RbxInstance(
                     scriptBytecode = properties["Bytecode"] as? ByteArray
                         ?: properties["ScriptBytecode"] as? ByteArray
                     scriptDisabled = (properties["Disabled"] as? Boolean) ?: false
+                    runContext = when (val rc = properties["RunContext"]) {
+                        is Number -> rc.toInt()
+                        is String -> when (rc.trim().lowercase()) {
+                            "server", "1" -> 1
+                            "client", "2" -> 2
+                            "plugin", "3" -> 3
+                            else -> 0
+                        }
+                        else -> 0
+                    }
+                }
+                "Model" -> {
+                    primaryPart = properties["PrimaryPart"] as? RbxInstance
+                    worldPivot = properties["WorldPivot"] as? CFrame
                 }
                 "SpecialMesh", "CylinderMesh", "BlockMesh" -> {
                     meshType = (properties["MeshType"] as? String) ?: (properties["MeshType"]?.toString() ?: "")
@@ -918,14 +988,17 @@ class RbxInstance(
                     textureId = (properties["TextureId"] as? String) ?: ""
                 }
                 "Decal", "Texture" -> {
-                    textureId = (properties["Texture"] as? String) ?: ""
+                    textureId = (properties["Texture"] as? String)
+                        ?: (properties["ColorMapContent"] as? String)
+                        ?: (properties["TextureContent"] as? String)
+                        ?: ""
                     transparency = (properties["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
                 }
                 "SurfaceAppearance" -> {
-                    textureId = (properties["ColorMap"] as? String) ?: ""
-                    normalMapId = (properties["NormalMap"] as? String) ?: ""
-                    roughnessMapId = (properties["RoughnessMap"] as? String) ?: ""
-                    metalnessMapId = (properties["MetalnessMap"] as? String) ?: ""
+                    textureId = (properties["ColorMap"] as? String) ?: (properties["ColorMapContent"] as? String) ?: ""
+                    normalMapId = (properties["NormalMap"] as? String) ?: (properties["NormalMapContent"] as? String) ?: ""
+                    roughnessMapId = (properties["RoughnessMap"] as? String) ?: (properties["RoughnessMapContent"] as? String) ?: ""
+                    metalnessMapId = (properties["MetalnessMap"] as? String) ?: (properties["MetalnessMapContent"] as? String) ?: ""
                 }
                 "Shirt" -> {
                     textureId = (properties["ShirtTemplate"] as? String) ?: ""
@@ -933,7 +1006,9 @@ class RbxInstance(
                 "Pants" -> {
                     textureId = (properties["PantsTemplate"] as? String) ?: ""
                 }
-                "IntValue", "NumberValue", "StringValue", "BoolValue" -> {
+                "IntValue", "NumberValue", "StringValue", "BoolValue",
+                "ObjectValue", "Color3Value", "Vector3Value", "CFrameValue",
+                "BrickColorValue", "Int64Value", "RayValue" -> {
                     valueData = properties["Value"]
                 }
             }
@@ -965,12 +1040,40 @@ class RbxInstance(
                     }
                     0x03 -> if (buf.hasRemaining()) (buf.get().toInt() != 0) else return
                     0x05 -> if (buf.remaining() >= 8) buf.double else return
+                    0x06 -> if (buf.remaining() >= 4) buf.float.toDouble() else return
                     0x09 -> if (buf.remaining() >= 8) UDim(buf.float, buf.int) else return
                     0x0A -> if (buf.remaining() >= 16) UDim2(buf.float, buf.int, buf.float, buf.int) else return
                     0x0E -> if (buf.remaining() >= 12) Color3(buf.float, buf.float, buf.float) else return
                     0x10 -> if (buf.remaining() >= 12) Vec3(buf.float, buf.float, buf.float) else return
                     0x11 -> if (buf.remaining() >= 8) Vec2(buf.float, buf.float) else return
                     0x13 -> if (buf.remaining() >= 4) BrickColors.colorFromId(buf.int) else return
+                    0x17 -> if (buf.remaining() >= 8) NumberRange(buf.float, buf.float) else return
+                    0x18 -> {
+                        if (buf.remaining() < 4) return
+                        val kCnt = buf.int.coerceIn(0, 128)
+                        val kps = ArrayList<NumberSequenceKeypoint>(kCnt)
+                        repeat(kCnt) {
+                            if (buf.remaining() < 12) return
+                            kps.add(NumberSequenceKeypoint(buf.float, buf.float, buf.float))
+                        }
+                        NumberSequence(kps)
+                    }
+                    0x19 -> {
+                        if (buf.remaining() < 4) return
+                        val kCnt = buf.int.coerceIn(0, 128)
+                        val kps = ArrayList<ColorSequenceKeypoint>(kCnt)
+                        repeat(kCnt) {
+                            if (buf.remaining() < 20) return
+                            val t = buf.float
+                            val r = buf.float; val g = buf.float; val b = buf.float
+                            buf.float // envelope
+                            kps.add(ColorSequenceKeypoint(t, Color3(r, g, b)))
+                        }
+                        ColorSequence(kps)
+                    }
+                    0x1A -> if (buf.remaining() >= 16) {
+                        RbxRect(Vec2(buf.float, buf.float), Vec2(buf.float, buf.float))
+                    } else return
                     else -> return
                 }
                 attributes[attrName] = parsedVal
@@ -1052,7 +1155,7 @@ data class RbxPlace(
     val highlights: MutableList<RbxInstance> = mutableListOf(),
     val avatarRigType: AvatarRigType = AvatarRigType.R6,
     val referencedAssetUrls: Set<String> = emptySet(),
-    val gravity: Float = 196.2f,
-    val fallenPartsDestroyHeight: Float = -500f,
+    var gravity: Float = 196.2f,
+    var fallenPartsDestroyHeight: Float = -500f,
     val warnings: List<String> = emptyList()
 )

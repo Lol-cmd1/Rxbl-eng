@@ -45,8 +45,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -346,10 +348,14 @@ private fun GuiNodeRenderer(
                 assetManager.normalizeAssetId(inst.imageUrl)?.let { assetManager.decodedBitmaps[it] }
             }
             if (bmp != null) {
+                val imgTint = if (inst.imageColor != com.example.rbx.model.Color3.WHITE) {
+                    ColorFilter.tint(Color(inst.imageColor.toIntArgb()), BlendMode.Modulate)
+                } else null
                 Image(
                     bitmap = bmp.asImageBitmap(),
                     contentDescription = inst.name,
                     alpha = (1f - inst.imageTransparency).coerceIn(0f, 1f),
+                    colorFilter = imgTint,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -363,9 +369,10 @@ private fun GuiNodeRenderer(
             } else {
                 (inst.textSize * scaleFactor).coerceIn(6f, 96f)
             }
+            val textAlpha = (1f - inst.textTransparency).coerceIn(0f, 1f)
             Text(
                 text = inst.labelText,
-                color = Color(inst.textColor.toIntArgb()),
+                color = Color(inst.textColor.toIntArgb()).copy(alpha = textAlpha),
                 fontSize = fontSizeSp.sp,
                 fontWeight = if (isButton) FontWeight.Bold else FontWeight.SemiBold,
                 textAlign = TextAlign.Center,

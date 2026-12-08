@@ -981,6 +981,15 @@ object LuauSpatialQuery {
         return boxOverlapsPart(a.cframe, a.size, b) && boxOverlapsPart(b.cframe, b.size, a)
     }
 
+    private fun sphereOverlapsPart(center: Vec3, radius: Float, part: RbxInstance): Boolean =
+        when (part.shape) {
+            com.example.rbx.model.PartShape.Ball -> {
+                val r = kotlin.math.min(part.size.x, kotlin.math.min(part.size.y, part.size.z)) * 0.5f
+                (center - part.cframe.position).lengthSq() <= (r + radius) * (r + radius) + 1e-5f
+            }
+            else -> sphereOverlapsObb(center, radius, part.cframe, part.size)
+        }
+
     fun getPartBoundsInBox(
         place: RbxPlace,
         boxCFrame: CFrame,
@@ -991,11 +1000,36 @@ object LuauSpatialQuery {
     ): List<RbxInstance> {
         val results = mutableListOf<RbxInstance>()
         for (part in place.allParts) {
+            if (!part.canQuery && !isInclude) continue
             val matched = filterList.any { root -> part === root || part.isDescendantOf(root) }
             if (isInclude && !matched) continue
             if (!isInclude && matched) continue
 
             if (boxOverlapsPart(boxCFrame, boxSize, part)) {
+                results.add(part)
+                if (maxParts > 0 && results.size >= maxParts) break
+            }
+        }
+        return results
+    }
+
+    fun getPartBoundsInRadius(
+        place: RbxPlace,
+        position: Vec3,
+        radius: Float,
+        filterList: List<RbxInstance> = emptyList(),
+        isInclude: Boolean = false,
+        maxParts: Int = 0
+    ): List<RbxInstance> {
+        val r = radius.coerceAtLeast(0f)
+        val results = mutableListOf<RbxInstance>()
+        for (part in place.allParts) {
+            if (!part.canQuery && !isInclude) continue
+            val matched = filterList.any { root -> part === root || part.isDescendantOf(root) }
+            if (isInclude && !matched) continue
+            if (!isInclude && matched) continue
+
+            if (sphereOverlapsPart(position, r, part)) {
                 results.add(part)
                 if (maxParts > 0 && results.size >= maxParts) break
             }
@@ -1013,6 +1047,7 @@ object LuauSpatialQuery {
         val results = mutableListOf<RbxInstance>()
         for (part in place.allParts) {
             if (part === sourcePart) continue
+            if (!part.canQuery && !isInclude) continue
             val matched = filterList.any { root -> part === root || part.isDescendantOf(root) }
             if (isInclude && !matched) continue
             if (!isInclude && matched) continue

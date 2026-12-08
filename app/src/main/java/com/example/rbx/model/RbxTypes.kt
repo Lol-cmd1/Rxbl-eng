@@ -39,6 +39,27 @@ data class Color3(val r: Float = 0.639f, val g: Float = 0.635f, val b: Float = 0
         return (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
     }
 
+    fun toHex(): String {
+        val ri = (r.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        val gi = (g.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        val bi = (b.coerceIn(0f, 1f) * 255f + 0.5f).toInt().coerceIn(0, 255)
+        return "%02x%02x%02x".format(java.util.Locale.US, ri, gi, bi)
+    }
+
+    fun toHSV(): Triple<Float, Float, Float> {
+        val max = maxOf(r, g, b)
+        val min = minOf(r, g, b)
+        val d = max - min
+        val h = when {
+            d <= 1e-6f -> 0f
+            max == r -> ((g - b) / d + (if (g < b) 6f else 0f)) / 6f
+            max == g -> ((b - r) / d + 2f) / 6f
+            else -> ((r - g) / d + 4f) / 6f
+        }
+        val s = if (max <= 1e-6f) 0f else d / max
+        return Triple(h.coerceIn(0f, 1f), s.coerceIn(0f, 1f), max.coerceIn(0f, 1f))
+    }
+
     companion object {
         val MEDIUM_STONE_GREY = Color3(163f / 255f, 162f / 255f, 165f / 255f)
         val WHITE = Color3(1f, 1f, 1f)
@@ -48,6 +69,23 @@ data class Color3(val r: Float = 0.639f, val g: Float = 0.635f, val b: Float = 0
             g.coerceIn(0, 255) / 255f,
             b.coerceIn(0, 255) / 255f
         )
+
+        fun fromHex(hex: String): Color3 {
+            val clean = hex.trim().removePrefix("#")
+            if (clean.length == 3) {
+                val r = clean[0].toString().repeat(2).toIntOrNull(16) ?: 255
+                val g = clean[1].toString().repeat(2).toIntOrNull(16) ?: 255
+                val b = clean[2].toString().repeat(2).toIntOrNull(16) ?: 255
+                return fromRgb(r, g, b)
+            }
+            if (clean.length >= 6) {
+                val r = clean.substring(0, 2).toIntOrNull(16) ?: 255
+                val g = clean.substring(2, 4).toIntOrNull(16) ?: 255
+                val b = clean.substring(4, 6).toIntOrNull(16) ?: 255
+                return fromRgb(r, g, b)
+            }
+            return WHITE
+        }
     }
 }
 
@@ -76,10 +114,53 @@ data class UDim2(
     val yScale: Float = 0f,
     val yOffset: Int = 0
 ) {
+    operator fun plus(o: UDim2) = UDim2(
+        xScale + o.xScale,
+        xOffset + o.xOffset,
+        yScale + o.yScale,
+        yOffset + o.yOffset
+    )
+
+    operator fun minus(o: UDim2) = UDim2(
+        xScale - o.xScale,
+        xOffset - o.xOffset,
+        yScale - o.yScale,
+        yOffset - o.yOffset
+    )
+
+    fun lerp(goal: UDim2, alpha: Float): UDim2 = UDim2(
+        xScale = xScale + (goal.xScale - xScale) * alpha,
+        xOffset = (xOffset + (goal.xOffset - xOffset) * alpha).toInt(),
+        yScale = yScale + (goal.yScale - yScale) * alpha,
+        yOffset = (yOffset + (goal.yOffset - yOffset) * alpha).toInt()
+    )
+
     companion object {
         val ZERO = UDim2(0f, 0, 0f, 0)
         val FULL = UDim2(1f, 0, 1f, 0)
     }
+}
+
+data class RbxRay(
+    val origin: Vec3 = Vec3.ZERO,
+    val direction: Vec3 = Vec3(0f, 0f, -1f)
+) {
+    val unit: RbxRay get() = RbxRay(origin, direction.normalized())
+    fun closestPoint(point: Vec3): Vec3 {
+        val lenSq = direction.lengthSq()
+        if (lenSq < 1e-8f) return origin
+        val t = ((point - origin).dot(direction) / lenSq).coerceAtLeast(0f)
+        return origin + direction * t
+    }
+    fun distance(point: Vec3): Float = (point - closestPoint(point)).length()
+}
+
+data class RbxRect(
+    val min: Vec2 = Vec2.ZERO,
+    val max: Vec2 = Vec2.ZERO
+) {
+    val width: Float get() = max.x - min.x
+    val height: Float get() = max.y - min.y
 }
 
 enum class AvatarRigType(val label: String) {
@@ -225,6 +306,29 @@ data class CFrame(
     val rightVector: Vec3 get() = Vec3(r00, r10, r20)
     val upVector: Vec3 get() = Vec3(r01, r11, r21)
     val lookVector: Vec3 get() = Vec3(-r02, -r12, -r22)
+    val xVector: Vec3 get() = Vec3(r00, r10, r20)
+    val yVector: Vec3 get() = Vec3(r01, r11, r21)
+    val zVector: Vec3 get() = Vec3(r02, r12, r22)
+
+    fun getComponents(): List<Float> = listOf(
+        position.x, position.y, position.z,
+        r00, r01, r02,
+        r10, r11, r12,
+        r20, r21, r22
+    )
+
+    fun orthonormalize(): CFrame {
+        val x = xVector.normalized().let { if (it.lengthSq() < 1e-6f) Vec3(1f, 0f, 0f) else it }
+        var z = x.cross(yVector).normalized()
+        if (z.lengthSq() < 1e-6f) z = zVector.normalized().let { if (it.lengthSq() < 1e-6f) Vec3(0f, 0f, 1f) else it }
+        val y = z.cross(x).normalized()
+        return CFrame(
+            position = position,
+            r00 = x.x, r01 = y.x, r02 = z.x,
+            r10 = x.y, r11 = y.y, r12 = z.y,
+            r20 = x.z, r21 = y.z, r22 = z.z
+        )
+    }
 
     operator fun times(other: CFrame): CFrame {
         val nx = r00 * other.position.x + r01 * other.position.y + r02 * other.position.z + position.x
@@ -418,6 +522,7 @@ data class CFrame(
             val c0 = axisVec(r0)
             val c1 = axisVec(r1)
             val c2 = c0.cross(c1)
+            if (c2.lengthSq() < 0.5f) return CFrame(position = pos)
             return CFrame(
                 position = pos,
                 r00 = c0.x, r01 = c1.x, r02 = c2.x,
@@ -528,7 +633,19 @@ enum class RbxMaterial(val enumValue: Int, val shaderId: Int) {
     Glass(1568, 19),
     ForceField(1584, 20),
     Neon(288, 21),
-    Water(2048, 22);
+    CrackedLava(2304, 21),
+    Water(2048, 22),
+    Air(1792, 0),
+    Cardboard(2320, 2),
+    Carpet(2336, 17),
+    CeramicTiles(2352, 8),
+    ClayRoofTiles(2368, 8),
+    Leather(2384, 17),
+    Plaster(2400, 6),
+    RoofShingles(2416, 2),
+    Rubber(2432, 1),
+    LeafyGrass(1284, 15),
+    Sandstone2(912, 6);
 
     companion object {
         fun fromEnumValue(value: Int): RbxMaterial =

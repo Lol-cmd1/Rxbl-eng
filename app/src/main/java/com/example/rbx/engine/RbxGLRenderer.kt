@@ -135,6 +135,9 @@ class RbxGLRenderer(
             GLES30.glUniformMatrix4fv(sShader.uLightViewProj, 1, false, lightViewProjMatrix, 0)
 
             for (part in snapshot.opaqueParts) {
+                if (!part.castShadow) continue
+                val shadowRad = part.cachedBoundingRadius + 145f
+                if ((part.cframe.position - focus).lengthSq() > shadowRad * shadowRad) continue
                 val (gpuMesh, scale, offset) = resolvePartGeometry(part)
                 val cf = if (offset != Vec3.ZERO) part.cframe * CFrame.fromTranslation(offset.x, offset.y, offset.z) else part.cframe
                 cf.toGlMatrixColumnMajor(scale, modelMatrix)

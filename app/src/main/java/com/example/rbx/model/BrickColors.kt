@@ -224,4 +224,25 @@ object BrickColors {
     fun colorFromId(id: Int): Color3 = byId[id]?.color ?: Color3.MEDIUM_STONE_GREY
     fun colorFromName(name: String): Color3 = byName[name.trim().lowercase()]?.color ?: Color3.MEDIUM_STONE_GREY
     fun nameFromId(id: Int): String = byId[id]?.name ?: "Medium stone grey"
+
+    fun entryFromId(id: Int): Entry = byId[id] ?: Entry(194, "Medium stone grey", Color3.MEDIUM_STONE_GREY)
+    fun entryFromName(name: String): Entry = byName[name.trim().lowercase()] ?: Entry(194, "Medium stone grey", Color3.MEDIUM_STONE_GREY)
+    fun randomEntry(): Entry = entries[kotlin.random.Random.nextInt(entries.size)]
+    fun paletteEntry(index: Int): Entry = entries.getOrElse(index.coerceIn(0, entries.lastIndex)) { entryFromId(194) }
+
+    fun closestTo(color: Color3): Entry {
+        var best = entries.first()
+        var bestDistSq = Float.MAX_VALUE
+        for (e in entries) {
+            val dr = e.color.r - color.r
+            val dg = e.color.g - color.g
+            val db = e.color.b - color.b
+            val d = dr * dr + dg * dg + db * db
+            if (d < bestDistSq) {
+                bestDistSq = d
+                best = e
+            }
+        }
+        return best
+    }
 }

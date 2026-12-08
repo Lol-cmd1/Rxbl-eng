@@ -99,12 +99,16 @@ class RbxAssetManager(private val context: Context) {
     }
 
     fun preparePlaceAssets(place: RbxPlace) {
-        // 1. Decode inline MeshData & UnionOperation ChildData immediately
+        // 1. Decode inline MeshData & UnionOperation ChildData immediately, deduplicating shared blobs
+        val meshBlobCache = java.util.IdentityHashMap<ByteArray, DecodedMesh>()
+        val childBlobCache = java.util.IdentityHashMap<ByteArray, List<RbxInstance>>()
         for (part in place.allParts) {
             val meshBytes = part.meshDataBytes
             if (meshBytes != null && meshBytes.isNotEmpty()) {
-                val decoded = RobloxMeshDecoder.decodeUnionMeshData(meshBytes)
-                    ?: RobloxMeshDecoder.decodeFileMesh(meshBytes)
+                val decoded = meshBlobCache[meshBytes] ?: (
+                    RobloxMeshDecoder.decodeUnionMeshData(meshBytes)
+                        ?: RobloxMeshDecoder.decodeFileMesh(meshBytes)
+                    )?.also { meshBlobCache[meshBytes] = it }
                 if (decoded != null) {
                     val key = if (part.className == "UnionOperation" || part.className == "IntersectOperation") {
                         "csg:${part.id}"
@@ -114,11 +118,14 @@ class RbxAssetManager(private val context: Context) {
                     decodedMeshes[key] = decoded
                 }
             }
+            val childBytes = part.childDataBytes
             if ((part.className == "UnionOperation" || part.className == "IntersectOperation") &&
                 !decodedMeshes.containsKey("csg:${part.id}") &&
-                part.childDataBytes != null
+                childBytes != null
             ) {
-                val children = RobloxMeshDecoder.extractUnionChildParts(part.childDataBytes!!)
+                val children = childBlobCache[childBytes] ?: RobloxMeshDecoder.extractUnionChildParts(childBytes).also {
+                    if (it.isNotEmpty()) childBlobCache[childBytes] = it
+                }
                 if (children.isNotEmpty()) {
                     unionFallbackChildren[part.id] = children
                 }

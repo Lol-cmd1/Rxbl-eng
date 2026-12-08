@@ -1920,6 +1920,779 @@ out.Parent = workspace
         assertTrue("Welded chassis should move with VehicleSeat", chassis.cframe.position.z < startChassisZ - 2f)
     }
 
+    private fun int32ZigZag(v: Int): Int = (v shl 1) xor (v shr 31)
+    private fun int64ZigZag(v: Long): Long = (v shl 1) xor (v shr 63)
+
+    private fun writeTransformedInts(values: IntArray): ByteArray {
+        val b = ByteArray(values.size * 4)
+        for (idx in values.indices) {
+            val v = values[idx]
+            b[idx] = ((v ushr 24) and 0xFF).toByte()
+            b[values.size + idx] = ((v ushr 16) and 0xFF).toByte()
+            b[values.size * 2 + idx] = ((v ushr 8) and 0xFF).toByte()
+            b[values.size * 3 + idx] = (v and 0xFF).toByte()
+        }
+        return b
+    }
+
+    private fun writeTransformedLongs(values: LongArray): ByteArray {
+        val b = ByteArray(values.size * 8)
+        for (idx in values.indices) {
+            val v = values[idx]
+            for (s in 0 until 8) {
+                b[s * values.size + idx] = ((v ushr (56 - s * 8)) and 0xFFL).toByte()
+            }
+        }
+        return b
+    }
+
+    private fun writeTransformedFloats(values: FloatArray): ByteArray {
+        val ints = IntArray(values.size) { i ->
+            val raw = java.lang.Float.floatToRawIntBits(values[i])
+            (raw shl 1) or (raw ushr 31)
+        }
+        return writeTransformedInts(ints)
+    }
+
+    @Test
+    fun testBinaryRbxlModernTypesAndGenericRefs() {
+        // Build a synthetic binary .rbxl with:
+        // 0: Workspace, 1: Model, 2: Part (TargetPart), 3: ObjectValue, 4: RayValue, 5: MeshPart
+        val out = ByteArrayOutputStream()
+        out.write(
+            byteArrayOf(
+                0x3C, 0x72, 0x6F, 0x62, 0x6C, 0x6F, 0x78, 0x21,
+                0x89.toByte(), 0xFF.toByte(), 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00
+            )
+        )
+        val hdr = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN)
+        hdr.putShort(0) // version
+        hdr.putInt(6)   // classCount
+        hdr.putInt(6)   // instanceCount
+        hdr.putLong(0)  // reserved
+        out.write(hdr.array())
+
+        fun writeInstChunk(classIdx: Int, clsName: String, refId: Int, isService: Boolean) {
+            val p = ByteArrayOutputStream()
+            val hdrB = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            hdrB.putInt(classIdx)
+            val cb = clsName.toByteArray(StandardCharsets.UTF_8)
+            hdrB.putInt(cb.size)
+            p.write(hdrB.array())
+            p.write(cb)
+            p.write(if (isService) 1 else 0)
+            p.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(1).array()) // count = 1
+            p.write(writeTransformedInts(intArrayOf(int32ZigZag(refId)))) // interleaved delta ref
+            if (isService) p.write(1)
+            writeChunk(out, "INST", p.toByteArray())
+        }
+
+        writeInstChunk(0, "Workspace", 0, true)
+        writeInstChunk(1, "Model", 1, false)
+        writeInstChunk(2, "Part", 2, false)
+        writeInstChunk(3, "ObjectValue", 3, false)
+        writeInstChunk(4, "RayValue", 4, false)
+        writeInstChunk(5, "MeshPart", 5, false)
+
+        fun propHeader(classIdx: Int, name: String, typeId: Int): ByteArrayOutputStream {
+            val p = ByteArrayOutputStream()
+            val b = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            b.putInt(classIdx)
+            val nb = name.toByteArray(StandardCharsets.UTF_8)
+            b.putInt(nb.size)
+            p.write(b.array())
+            p.write(nb)
+            p.write(typeId)
+            return p
+        }
+
+        // Part.Name = "TargetPart"
+        propHeader(2, "Name", 0x01).apply {
+            val sb = "TargetPart".toByteArray(StandardCharsets.UTF_8)
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(sb.size).array())
+            write(sb)
+            writeChunk(out, "PROP", toByteArray())
+        }
+        // Part.Size = (4, 6, 8)
+        propHeader(2, "size", 0x10).apply {
+            write(byteArrayOf(0x01)) // identity rot id=1
+            write(writeTransformedFloats(floatArrayOf(0f)))
+            write(writeTransformedFloats(floatArrayOf(0f)))
+            write(writeTransformedFloats(floatArrayOf(0f)))
+            writeChunk(out, "PROP", toByteArray())
+        }
+        propHeader(2, "size", 0x0E).apply {
+            write(writeTransformedFloats(floatArrayOf(4f)))
+            write(writeTransformedFloats(floatArrayOf(6f)))
+            write(writeTransformedFloats(floatArrayOf(8f)))
+            writeChunk(out, "PROP", toByteArray())
+        }
+
+        // Model.PrimaryPart = ref 2
+        propHeader(1, "PrimaryPart", 0x13).apply {
+            write(writeTransformedInts(intArrayOf(int32ZigZag(2))))
+            writeChunk(out, "PROP", toByteArray())
+        }
+        // Model.WorldPivot (0x1E OptionalCoordinateFrame): CFrame data first, then 0x02 Bool marker, then hasValue=1
+        propHeader(1, "WorldPivot", 0x1E).apply {
+            write(byteArrayOf(0x01)) // identity rot id=1
+            write(writeTransformedFloats(floatArrayOf(12f)))
+            write(writeTransformedFloats(floatArrayOf(5f)))
+            write(writeTransformedFloats(floatArrayOf(-3f)))
+            write(0x02) // Studio Bool type marker before hasValue array
+            write(byteArrayOf(0x01)) // presence flag = true
+            writeChunk(out, "PROP", toByteArray())
+        }
+
+        // ObjectValue.Value = ref 2 (Part TargetPart)
+        propHeader(3, "Value", 0x13).apply {
+            write(writeTransformedInts(intArrayOf(int32ZigZag(2))))
+            writeChunk(out, "PROP", toByteArray())
+        }
+        // ObjectValue Int64 custom prop 0x1B = 9876543210123L
+        propHeader(3, "BigCount", 0x1B).apply {
+            write(writeTransformedLongs(longArrayOf(int64ZigZag(9876543210123L))))
+            writeChunk(out, "PROP", toByteArray())
+        }
+
+        // RayValue.Value (0x08 Ray) + Rect2D custom prop (0x18)
+        propHeader(4, "Value", 0x08).apply {
+            val rb = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
+            rb.putFloat(1f); rb.putFloat(2f); rb.putFloat(3f)
+            rb.putFloat(0f); rb.putFloat(1f); rb.putFloat(0f)
+            write(rb.array())
+            writeChunk(out, "PROP", toByteArray())
+        }
+        propHeader(4, "ClipRect", 0x18).apply {
+            write(writeTransformedFloats(floatArrayOf(10f)))
+            write(writeTransformedFloats(floatArrayOf(20f)))
+            write(writeTransformedFloats(floatArrayOf(110f)))
+            write(writeTransformedFloats(floatArrayOf(220f)))
+            writeChunk(out, "PROP", toByteArray())
+        }
+
+        // MeshPart.MeshContent (0x22 Content with URI) + Capabilities (0x21)
+        propHeader(5, "MeshContent", 0x22).apply {
+            val uriBytes = "rbxassetid://99887766".toByteArray(StandardCharsets.UTF_8)
+            write(writeTransformedInts(intArrayOf(1))) // sourceType = 1 (Uri)
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(1).array()) // uriCount = 1
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(uriBytes.size).array())
+            write(uriBytes)
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(0).array()) // objCount = 0
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(0).array()) // extObjCount = 0
+            writeChunk(out, "PROP", toByteArray())
+        }
+        propHeader(5, "Capabilities", 0x21).apply {
+            write(writeTransformedLongs(longArrayOf(0x15L)))
+            writeChunk(out, "PROP", toByteArray())
+        }
+
+        // PRNT chunk: version(0), count(6), children(0..5), parents(-1, 0, 1, 0, 0, 0)
+        ByteArrayOutputStream().apply {
+            write(0)
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(6).array())
+            write(writeTransformedInts(intArrayOf(int32ZigZag(0), int32ZigZag(1), int32ZigZag(1), int32ZigZag(1), int32ZigZag(1), int32ZigZag(1))))
+            // parent deltas: -1, then 0 - (-1) = 1, 1 - 0 = 1, 0 - 1 = -1, 0 - 0 = 0, 0 - 0 = 0
+            write(writeTransformedInts(intArrayOf(int32ZigZag(-1), int32ZigZag(1), int32ZigZag(1), int32ZigZag(-1), int32ZigZag(0), int32ZigZag(0))))
+            writeChunk(out, "PRNT", toByteArray())
+        }
+        writeChunk(out, "END\u0000", ByteArray(0))
+
+        val place = RbxPlaceLoader.load("bin_modern", "Binary Modern", ByteArrayInputStream(out.toByteArray()))
+        val model = place.workspace.findFirstChild("Model")!!
+        val targetPart = model.findFirstChild("TargetPart")!!
+        val objVal = place.workspace.findFirstChild("ObjectValue")!!
+        val rayVal = place.workspace.findFirstChild("RayValue")!!
+        val meshPart = place.workspace.findFirstChild("MeshPart")!!
+
+        assertEquals(targetPart, model.primaryPart)
+        assertNotNull(model.worldPivot)
+        assertEquals(12f, model.worldPivot!!.position.x, 0.01f)
+        assertEquals(targetPart, objVal.valueData)
+        assertEquals(9876543210123L, objVal.properties["BigCount"])
+        val decodedRay = rayVal.valueData as com.example.rbx.model.RbxRay
+        assertEquals(Vec3(1f, 2f, 3f), decodedRay.origin)
+        assertEquals(Vec3(0f, 1f, 0f), decodedRay.direction)
+        val decodedRect = rayVal.properties["ClipRect"] as com.example.rbx.model.RbxRect
+        assertEquals(100f, decodedRect.width, 0.01f)
+        assertEquals(200f, decodedRect.height, 0.01f)
+        assertEquals("rbxassetid://99887766", meshPart.meshId)
+        assertEquals(0x15L, meshPart.properties["Capabilities"])
+    }
+
+    @Test
+    fun testRunContextStarterCharacterModelsSpatialCastsAndChanged() {
+        val xml = """
+            <roblox version="4">
+              <Item class="Workspace">
+                <Properties><string name="Name">Workspace</string></Properties>
+                <Item class="Model">
+                  <Properties><string name="Name">GateModel</string></Properties>
+                  <Item class="Part">
+                    <Properties>
+                      <string name="Name">PillarA</string>
+                      <bool name="Anchored">true</bool>
+                      <bool name="CanQuery">true</bool>
+                      <Vector3 name="size"><X>4</X><Y>4</Y><Z>4</Z></Vector3>
+                      <CoordinateFrame name="CFrame"><X>0</X><Y>2</Y><Z>0</Z></CoordinateFrame>
+                    </Properties>
+                  </Item>
+                  <Item class="Part">
+                    <Properties>
+                      <string name="Name">PillarB</string>
+                      <bool name="Anchored">true</bool>
+                      <bool name="CanQuery">false</bool>
+                      <Vector3 name="size"><X>4</X><Y>4</Y><Z>4</Z></Vector3>
+                      <CoordinateFrame name="CFrame"><X>10</X><Y>2</Y><Z>0</Z></CoordinateFrame>
+                    </Properties>
+                  </Item>
+                </Item>
+                <Item class="Script">
+                  <Properties>
+                    <string name="Name">WorldMain</string>
+                    <ProtectedString name="Source"><![CDATA[
+local Players = game:GetService("Players")
+local lp = Players.LocalPlayer
+assert(lp.UserId == 1, "UserId should be 1")
+local char = lp.Character
+assert(char ~= nil and char:FindFirstChild("HumanoidRootPart") ~= nil, "Real HRP expected")
+assert(Players:GetPlayerFromCharacter(char) == lp, "GetPlayerFromCharacter should map back to LocalPlayer")
+
+-- Model PivotTo, GetBoundingBox, GetExtentsSize
+local gate = workspace:WaitForChild("GateModel")
+local pA = gate:FindFirstChild("PillarA")
+gate.PrimaryPart = pA
+local boxCf, boxSz = gate:GetBoundingBox()
+assert(boxSz.X > 13.9 and boxSz.Y > 3.9, "GetBoundingBox extents mismatch")
+gate:PivotTo(CFrame.new(50, 10, 0))
+assert((pA.Position - Vector3.new(50, 10, 0)).Magnitude < 0.01, "Model:PivotTo should translate child parts")
+
+-- Spherecast & Blockcast + CanQuery filtering
+local sHit = workspace:Spherecast(Vector3.new(50, 22, 0), 1.5, Vector3.new(0, -30, 0))
+assert(sHit ~= nil and sHit.Instance == pA, "Spherecast should hit PillarA")
+local ghostHit = workspace:Raycast(Vector3.new(60, 20, 0), Vector3.new(0, -30, 0))
+assert(ghostHit == nil, "CanQuery=false PillarB should be ignored by default Raycast")
+local radParts = workspace:GetPartBoundsInRadius(Vector3.new(50, 10, 0), 3)
+assert(#radParts == 1 and radParts[1] == pA, "GetPartBoundsInRadius should find PillarA only")
+
+-- ValueBase Changed + Instance.Changed + AncestryChanged
+local nv = Instance.new("NumberValue")
+nv.Name = "ScoreVal"
+local seenVal = nil
+local ancestryCount = 0
+nv.Changed:Connect(function(newVal)
+    seenVal = newVal
+end)
+nv.AncestryChanged:Connect(function(inst, parent)
+    ancestryCount += 1
+end)
+nv.Parent = workspace
+nv.Value = 42.5
+task.wait()
+assert(seenVal == 42.5, "NumberValue.Changed should pass new value")
+assert(ancestryCount >= 1, "AncestryChanged should fire")
+
+local out = Instance.new("StringValue", workspace)
+out.Name = "CharModelOut"
+out.Value = "OK"
+                    ]]></ProtectedString>
+                  </Properties>
+                </Item>
+              </Item>
+              <Item class="ServerStorage">
+                <Properties><string name="Name">ServerStorage</string></Properties>
+                <Item class="Script">
+                  <Properties>
+                    <string name="Name">StoredLegacyScript</string>
+                    <token name="RunContext">0</token>
+                    <ProtectedString name="Source"><![CDATA[
+local marker = Instance.new("BoolValue", workspace)
+marker.Name = "LegacyStoredRan"
+marker.Value = true
+                    ]]></ProtectedString>
+                  </Properties>
+                </Item>
+              </Item>
+              <Item class="ReplicatedStorage">
+                <Properties><string name="Name">ReplicatedStorage</string></Properties>
+                <Item class="LocalScript">
+                  <Properties>
+                    <string name="Name">RepClientRunContext</string>
+                    <token name="RunContext">2</token>
+                    <ProtectedString name="Source"><![CDATA[
+local marker = Instance.new("BoolValue", workspace)
+marker.Name = "RepRunContextRan"
+marker.Value = true
+                    ]]></ProtectedString>
+                  </Properties>
+                </Item>
+              </Item>
+              <Item class="StarterPlayer">
+                <Properties><string name="Name">StarterPlayer</string></Properties>
+                <Item class="StarterCharacterScripts">
+                  <Properties><string name="Name">StarterCharacterScripts</string></Properties>
+                  <Item class="LocalScript">
+                    <Properties>
+                      <string name="Name">CharBoost</string>
+                      <ProtectedString name="Source"><![CDATA[
+local char = script.Parent
+local hum = char:FindFirstChild("Humanoid")
+assert(hum ~= nil, "StarterCharacterScripts script parent must be Character with Humanoid")
+local tag = Instance.new("BoolValue", workspace)
+tag.Name = "StarterCharRan"
+tag.Value = true
+                      ]]></ProtectedString>
+                    </Properties>
+                  </Item>
+                </Item>
+              </Item>
+            </roblox>
+        """.trimIndent()
+
+        val place = RbxPlaceLoader.load("rc1", "RunContext", ByteArrayInputStream(xml.toByteArray()))
+        val physics = PhysicsWorld(place)
+        val errors = mutableListOf<String>()
+        val runtime = LuauRuntime(place, physics, { lvl, src, msg ->
+            if (lvl == com.example.rbx.engine.ConsoleEntry.Level.ERROR) errors.add("$src: $msg")
+        })
+        runtime.startAllScripts()
+        repeat(6) { runtime.step(0.016f) }
+        runtime.stop()
+
+        assertTrue("Unexpected Luau errors: $errors", errors.isEmpty())
+        assertEquals("OK", place.workspace.findFirstChild("CharModelOut")?.valueData)
+        assertEquals(null, place.workspace.findFirstChild("LegacyStoredRan"))
+        assertEquals(true, place.workspace.findFirstChild("RepRunContextRan")?.valueData)
+        assertEquals(true, place.workspace.findFirstChild("StarterCharRan")?.valueData)
+    }
+
+    @Test
+    fun testLuau1To1LibrariesBufferRandomBrickColorAndMetamethods() {
+        val xml = """
+            <roblox version="4">
+              <Item class="Workspace">
+                <Properties><string name="Name">Workspace</string></Properties>
+                <Item class="ModuleScript">
+                  <Properties>
+                    <string name="Name">FalseModule</string>
+                    <ProtectedString name="Source"><![CDATA[
+_G.ModRuns = (_G.ModRuns or 0) + 1
+return false
+                    ]]></ProtectedString>
+                  </Properties>
+                </Item>
+                <Item class="Script">
+                  <Properties>
+                    <string name="Name">LibTest</string>
+                    <ProtectedString name="Source"><![CDATA[
+-- 1. require() caching falsy return without re-running
+local m = workspace:FindFirstChild("FalseModule")
+assert(require(m) == false and require(m) == false and _G.ModRuns == 1, "Module cache should store false/nil")
+
+-- 2. buffer library + #buf
+local buf = buffer.create(12)
+assert(#buf == 12 and typeof(buf) == "buffer", "buffer len/typeof")
+buffer.writei32(buf, 0, -4242)
+buffer.writef32(buf, 4, 3.5)
+buffer.writestring(buf, 8, "ABXY")
+assert(buffer.readi32(buf, 0) == -4242, "buffer readi32")
+assert(math.abs(buffer.readf32(buf, 4) - 3.5) < 0.001, "buffer readf32")
+assert(buffer.readstring(buf, 8, 4) == "ABXY", "buffer readstring")
+buffer.writebits(buf, 0, 5, 21)
+assert(buffer.readbits(buf, 0, 5) == 21, "buffer bitfields")
+
+-- 3. Random.new determinism + Shuffle + NextUnitVector
+local r1 = Random.new(12345)
+local r2 = r1:Clone()
+assert(r1:NextInteger(1, 1000) == r2:NextInteger(1, 1000), "Random Clone deterministic")
+local uv = r1:NextUnitVector()
+assert(math.abs(uv.Magnitude - 1) < 0.001, "NextUnitVector length 1")
+local deck = {1, 2, 3, 4, 5}
+r1:Shuffle(deck)
+assert(#deck == 5, "Shuffle preserves length")
+
+-- 4. BrickColor, Color3 hex/HSV, Ray, Rect, Vector3, CFrame, UDim2
+local p = Instance.new("Part", workspace)
+p.BrickColor = BrickColor.new("Bright red")
+assert(p.BrickColor.Name == "Bright red" and typeof(p.BrickColor) == "BrickColor", "BrickColor property")
+local cHex = Color3.fromHex("#336699")
+assert(cHex:ToHex() == "336699", "Color3 hex roundtrip")
+local h, s, v = Color3.new(1, 0, 0):ToHSV()
+assert(math.abs(v - 1) < 0.01 and math.abs(s - 1) < 0.01, "ToHSV")
+
+local ray = Ray.new(Vector3.new(0, 0, 0), Vector3.new(10, 0, 0))
+assert((ray:ClosestPoint(Vector3.new(4, 3, 0)) - Vector3.new(4, 0, 0)).Magnitude < 0.01, "Ray ClosestPoint")
+local rc = Rect.new(10, 20, 50, 80)
+assert(rc.Width == 40 and rc.Height == 60, "Rect dims")
+
+assert(Vector3.new(-3, 4, -5):Abs() == Vector3.new(3, 4, 5), "Vector3:Abs")
+local cf = CFrame.new(1, 2, 3)
+local x, y, z, r00 = cf:GetComponents()
+assert(x == 1 and y == 2 and z == 3 and r00 == 1, "CFrame:GetComponents")
+local uSum = UDim2.new(0.2, 10, 0, 0) + UDim2.new(0.3, 5, 0.5, 2)
+assert(math.abs(uSum.X.Scale - 0.5) < 0.001 and uSum.X.Offset == 15, "UDim2 +")
+
+-- 5. math.map, debug, table.maxn, TweenService:GetValue
+assert(math.map(5, 0, 10, 100, 200) == 150, "math.map")
+assert(type(debug.traceback()) == "string", "debug.traceback")
+local sparse = {[1] = "a", [7] = "b"}
+assert(table.maxn(sparse) == 7, "table.maxn")
+local TweenService = game:GetService("TweenService")
+assert(TweenService:GetValue(0.5, Enum.EasingStyle.Linear, Enum.EasingDirection.In) == 0.5, "TweenService:GetValue")
+
+-- 6. __iter metamethod, __call method, single-eval compound assign, \u{} & \z escapes
+local uni = "\u{0041}\u{0042}\z
+    C"
+assert(uni == "ABC", "Unicode & \\z escape: " .. uni)
+
+local seqObj = setmetatable({items = {"x", "y"}}, {
+    __iter = function(self)
+        local i = 0
+        return function()
+            i += 1
+            if self.items[i] then return i, self.items[i] end
+        end
+    end
+})
+local joined = ""
+for idx, val in seqObj do
+    joined = joined .. tostring(idx) .. val
+end
+assert(joined == "1x2y", "__iter failed: " .. joined)
+
+local hits = 0
+local boxes = { {v = 10}, {v = 20} }
+local function nextIdx()
+    hits += 1
+    return 2
+end
+boxes[nextIdx()].v += 5
+assert(hits == 1 and boxes[2].v == 25, "Compound assign should evaluate target base once")
+
+-- 7. GuiObject:TweenPosition
+local sg = Instance.new("ScreenGui", Players.LocalPlayer.PlayerGui)
+local lbl = Instance.new("TextLabel", sg)
+lbl.Position = UDim2.new(0, 0, 0, 0)
+lbl:TweenPosition(UDim2.new(1, 0, 0, 0), Enum.EasingDirection.Out, Enum.EasingStyle.Linear, 0.1)
+task.wait(0.2)
+assert(lbl.Position.X.Scale > 0.9, "GuiObject:TweenPosition should animate Position")
+
+local out = Instance.new("StringValue", workspace)
+out.Name = "Luau1To1Out"
+out.Value = "OK"
+                    ]]></ProtectedString>
+                  </Properties>
+                </Item>
+              </Item>
+            </roblox>
+        """.trimIndent()
+
+        val place = RbxPlaceLoader.load("luau1to1", "Luau 1:1", ByteArrayInputStream(xml.toByteArray()))
+        val physics = PhysicsWorld(place)
+        val errors = mutableListOf<String>()
+        val runtime = LuauRuntime(place, physics, { lvl, src, msg ->
+            if (lvl == com.example.rbx.engine.ConsoleEntry.Level.ERROR) errors.add("$src: $msg")
+        })
+        runtime.startAllScripts()
+        repeat(20) { runtime.step(0.016f) }
+        runtime.stop()
+
+        assertTrue("Unexpected Luau errors: $errors", errors.isEmpty())
+        assertEquals("OK", place.workspace.findFirstChild("Luau1To1Out")?.valueData)
+    }
+
+    @Test
+    fun testLargeBinaryRbxlTypesPhysicalPropsAttributesAndSharedMesh() {
+        val out = ByteArrayOutputStream()
+        out.write(
+            byteArrayOf(
+                0x3C, 0x72, 0x6F, 0x62, 0x6C, 0x6F, 0x78, 0x21,
+                0x89.toByte(), 0xFF.toByte(), 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00
+            )
+        )
+        val hdr = ByteBuffer.allocate(18).order(ByteOrder.LITTLE_ENDIAN)
+        hdr.putShort(0) // version
+        hdr.putInt(3)   // classCount: Workspace, Part, Terrain
+        hdr.putInt(3)   // instanceCount
+        hdr.putLong(0)
+        out.write(hdr.array())
+
+        fun writeInstChunk(classIdx: Int, clsName: String, refId: Int, isService: Boolean) {
+            val p = ByteArrayOutputStream()
+            val hdrB = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            hdrB.putInt(classIdx)
+            val cb = clsName.toByteArray(StandardCharsets.UTF_8)
+            hdrB.putInt(cb.size)
+            p.write(hdrB.array())
+            p.write(cb)
+            p.write(if (isService) 1 else 0)
+            p.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(1).array())
+            p.write(writeTransformedInts(intArrayOf(int32ZigZag(refId))))
+            if (isService) p.write(1)
+            writeChunk(out, "INST", p.toByteArray())
+        }
+
+        writeInstChunk(0, "Workspace", 0, true)
+        writeInstChunk(1, "Part", 1, false)
+        writeInstChunk(2, "Terrain", 2, false)
+
+        fun propHeader(classIdx: Int, name: String, typeId: Int): ByteArrayOutputStream {
+            val p = ByteArrayOutputStream()
+            val b = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            b.putInt(classIdx)
+            val nb = name.toByteArray(StandardCharsets.UTF_8)
+            b.putInt(nb.size)
+            p.write(b.array())
+            p.write(nb)
+            p.write(typeId)
+            return p
+        }
+
+        // Part.CustomPhysicalProperties (0x19) with bit 0x02 AcousticAbsorption flag + 6 floats
+        propHeader(1, "CustomPhysicalProperties", 0x19).apply {
+            val pb = ByteBuffer.allocate(1 + 24).order(ByteOrder.LITTLE_ENDIAN)
+            pb.put(0x03.toByte()) // CustomPhysics + AcousticAbsorption bits
+            pb.putFloat(2.5f)  // density
+            pb.putFloat(0.45f) // friction
+            pb.putFloat(0.8f)  // elasticity
+            pb.putFloat(1.0f)  // frictionWeight
+            pb.putFloat(1.0f)  // elasticityWeight
+            pb.putFloat(0.33f) // acousticAbsorption
+            write(pb.array())
+            writeChunk(out, "PROP", toByteArray())
+        }
+
+        // Part.Vector2int16 property (0x0F)
+        propHeader(1, "GridCell", 0x0F).apply {
+            val v2b = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            v2b.putShort((-12).toShort())
+            v2b.putShort(34.toShort())
+            write(v2b.array())
+            writeChunk(out, "PROP", toByteArray())
+        }
+
+        // Part.AttributesSerialize with Int32 (0x06) and NumberRange (0x1A)
+        propHeader(1, "AttributesSerialize", 0x01).apply {
+            val attrOut = ByteArrayOutputStream()
+            attrOut.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(2).array())
+            fun writeKey(k: String) {
+                val kb = k.toByteArray(StandardCharsets.UTF_8)
+                attrOut.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(kb.size).array())
+                attrOut.write(kb)
+            }
+            writeKey("DamageFloat")
+            attrOut.write(0x06)
+            attrOut.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(99.5f).array())
+            writeKey("ClipRect")
+            attrOut.write(0x1A)
+            attrOut.write(ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).putFloat(10f).putFloat(20f).putFloat(50f).putFloat(80f).array())
+            val ab = attrOut.toByteArray()
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(ab.size).array())
+            write(ab)
+            writeChunk(out, "PROP", toByteArray())
+        }
+
+        // Terrain.SmoothGrid & MaterialColors preserved as ByteArray (0x1D / 0x01 BinaryString)
+        val rawGrid = byteArrayOf(0x01, 0x02, 0x03, 0x04, 0x05)
+        propHeader(2, "SmoothGrid", 0x01).apply {
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(rawGrid.size).array())
+            write(rawGrid)
+            writeChunk(out, "PROP", toByteArray())
+        }
+
+        // PRNT chunk: 0 -> -1, 1 -> 0, 2 -> 0
+        ByteArrayOutputStream().apply {
+            write(0)
+            write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(3).array())
+            write(writeTransformedInts(intArrayOf(int32ZigZag(0), int32ZigZag(1), int32ZigZag(1))))
+            write(writeTransformedInts(intArrayOf(int32ZigZag(-1), int32ZigZag(1), int32ZigZag(0))))
+            writeChunk(out, "PRNT", toByteArray())
+        }
+        writeChunk(out, "END\u0000", ByteArray(0))
+
+        val place = RbxPlaceLoader.load("bin_ext", "Binary Ext", ByteArrayInputStream(out.toByteArray()))
+        val part = place.workspace.findFirstChild("Part")!!
+        val terrain = place.workspace.findFirstChild("Terrain")!!
+
+        assertEquals(0.45f, part.friction, 0.01f)
+        assertEquals(0.8f, part.restitution, 0.01f)
+        assertEquals(2.5f, part.density, 0.01f)
+        assertEquals(com.example.rbx.model.Vec2(-12f, 34f), part.properties["GridCell"])
+        assertEquals(99.5, (part.attributes["DamageFloat"] as Number).toDouble(), 0.01)
+        val clipRect = part.attributes["ClipRect"] as com.example.rbx.model.RbxRect
+        assertEquals(40f, clipRect.width, 0.01f)
+        assertEquals(60f, clipRect.height, 0.01f)
+        assertTrue(terrain.properties["SmoothGrid"] is ByteArray)
+        assertEquals(5, (terrain.properties["SmoothGrid"] as ByteArray).size)
+    }
+
+    @Test
+    fun testSpatialHashPhysicsScale2500Parts() {
+        val sb = StringBuilder()
+        sb.append("<roblox version=\"4\"><Item class=\"Workspace\"><Properties><string name=\"Name\">Workspace</string></Properties>")
+        sb.append("""
+            <Item class="Part"><Properties>
+                <string name="Name">MainFloor</string>
+                <bool name="Anchored">true</bool>
+                <Vector3 name="size"><X>200</X><Y>4</Y><Z>200</Z></Vector3>
+                <CoordinateFrame name="CFrame"><X>0</X><Y>-2</Y><Z>0</Z></CoordinateFrame>
+            </Properties></Item>
+        """.trimIndent())
+        for (i in 0 until 2550) {
+            val gx = (i % 50) * 8 - 200
+            val gz = (i / 50) * 8 - 200
+            sb.append(
+                "<Item class=\"Part\"><Properties><string name=\"Name\">P$i</string>" +
+                    "<bool name=\"Anchored\">true</bool>" +
+                    "<Vector3 name=\"size\"><X>2</X><Y>2</Y><Z>2</Z></Vector3>" +
+                    "<CoordinateFrame name=\"CFrame\"><X>$gx</X><Y>1</Y><Z>$gz</Z></CoordinateFrame>" +
+                    "</Properties></Item>"
+            )
+        }
+        // High-index platform right under spawn test spot + 10 dynamic blocks
+        sb.append("""
+            <Item class="Part"><Properties>
+                <string name="Name">HighPad</string>
+                <bool name="Anchored">true</bool>
+                <Vector3 name="size"><X>10</X><Y>2</Y><Z>10</Z></Vector3>
+                <CoordinateFrame name="CFrame"><X>0</X><Y>9</Y><Z>0</Z></CoordinateFrame>
+            </Properties></Item>
+        """.trimIndent())
+        for (d in 0 until 10) {
+            sb.append(
+                "<Item class=\"Part\"><Properties><string name=\"Name\">Dyn$d</string>" +
+                    "<bool name=\"Anchored\">false</bool>" +
+                    "<Vector3 name=\"size\"><X>2</X><Y>2</Y><Z>2</Z></Vector3>" +
+                    "<CoordinateFrame name=\"CFrame\"><X>${d * 5}</X><Y>12</Y><Z>10</Z></CoordinateFrame>" +
+                    "</Properties></Item>"
+            )
+        }
+        sb.append("</Item></roblox>")
+
+        val place = RbxPlaceLoader.load("scale2500", "Scale 2500", ByteArrayInputStream(sb.toString().toByteArray()))
+        assertTrue(place.allParts.size > 2550)
+        val physics = PhysicsWorld(place)
+        physics.teleportAvatarTo(Vec3(0f, 15f, 0f))
+        repeat(45) {
+            physics.step(0.016f, 0f, 0f, 0f, jumpRequested = false, isFreeCam = false)
+        }
+        // Avatar should land on top of HighPad (top = Y 10.0) without falling through Floor
+        assertTrue("Avatar should rest above HighPad (Y >= 10), was ${physics.avatarPos.y}", physics.avatarPos.y >= 10.0f)
+        val dyn0 = place.workspace.findFirstChild("Dyn0")!!
+        assertTrue("Dynamic part Dyn0 should settle cleanly on MainFloor", dyn0.cframe.position.y in 0.8f..12.0f)
+    }
+
+    @Test
+    fun testLuauContextualContinueGenericTypesBudgetTerrainServicesAndInput() {
+        val xml = """
+            <roblox version="4">
+              <Item class="Workspace">
+                <Properties><string name="Name">Workspace</string></Properties>
+                <Item class="Script">
+                  <Properties>
+                    <string name="Name">CompatSuite</string>
+                    <ProtectedString name="Source"><![CDATA[
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+
+-- 1. Contextual `continue` as identifier & table field vs loop control
+local continue = 7
+local cfg = { continue = 5 }
+local oddSum = 0
+for i = 1, 5 do
+    if i % 2 == 0 then
+        continue
+    end
+    oddSum += i
+end
+assert(continue + cfg.continue == 12 and oddSum == 9, "contextual continue")
+
+-- 2. Generic function types & variadic pack tails
+local function echoFirst<T>(val: T, ...: number): ...string
+    return tostring(val)
+end
+local typedFn: <U>(U) -> ...string = echoFirst
+assert(typedFn(42, 1, 2) == "42", "generic type annotation")
+
+-- 3. Multi-coroutine budget isolation (should not trigger script timeout exhaustion)
+local doneCount = 0
+for w = 1, 20 do
+    task.spawn(function()
+        local acc = 0
+        for j = 1, 2000 do
+            acc += 1
+        end
+        task.wait(0.02)
+        doneCount += 1
+    end)
+end
+
+-- 4. Workspace.Terrain API
+local terrain = workspace.Terrain
+assert(terrain ~= nil, "Workspace.Terrain should exist")
+terrain.WaterColor = Color3.fromRGB(20, 120, 210)
+terrain:FillBlock(CFrame.new(30, 2, 0), Vector3.new(6, 4, 6), Enum.Material.Grass)
+terrain:FillBall(Vector3.new(40, 4, 0), 3, Enum.Material.Rock)
+assert(#terrain:GetChildren() >= 2, "Terrain FillBlock/FillBall should populate terrain cells")
+
+-- 5. All Studio services exist cleanly
+local svcs = {
+    "GuiService", "TextService", "TextChatService", "Chat", "Teams",
+    "TeleportService", "BadgeService", "PolicyService", "LocalizationService",
+    "ProximityPromptService", "PhysicsService", "HapticService", "GroupService"
+}
+for _, sName in ipairs(svcs) do
+    assert(game:GetService(sName) ~= nil, "Missing service: " .. sName)
+end
+assert(UIS:GetPlatform() == "Android", "Platform should be Android")
+
+-- 6. UserInputService events & pressed-key state
+local beganKey = ""
+local endedKey = ""
+local wasDownDuringBegan = false
+UIS.InputBegan:Connect(function(inp, gpe)
+    if inp.UserInputType == Enum.UserInputType.Keyboard then
+        beganKey = inp.KeyCode.Name
+        wasDownDuringBegan = UIS:IsKeyDown(Enum.KeyCode.Space)
+    end
+end)
+UIS.InputEnded:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.Keyboard then
+        endedKey = inp.KeyCode.Name
+    end
+end)
+
+task.delay(0.1, function()
+    local out = Instance.new("StringValue", workspace)
+    out.Name = "SuiteOut"
+    out.Value = `{doneCount}|{beganKey}|{endedKey}|{tostring(wasDownDuringBegan)}|{tostring(UIS:IsKeyDown(Enum.KeyCode.Space))}`
+end)
+                    ]]></ProtectedString>
+                  </Properties>
+                </Item>
+              </Item>
+            </roblox>
+        """.trimIndent()
+
+        val place = RbxPlaceLoader.load("compat_suite", "Compat Suite", ByteArrayInputStream(xml.toByteArray()))
+        val physics = PhysicsWorld(place)
+        val errors = mutableListOf<String>()
+        val runtime = LuauRuntime(place, physics, { lvl, src, msg ->
+            if (lvl == com.example.rbx.engine.ConsoleEntry.Level.ERROR) errors.add("$src: $msg")
+        })
+        runtime.startAllScripts()
+
+        // Drive live UserInputService press & release events + advance coroutines/timers
+        runtime.fireUserInput(began = true, keyName = "Space", isTouch = false)
+        repeat(4) { runtime.step(0.016f) }
+        runtime.fireUserInput(began = false, keyName = "Space", isTouch = false)
+        repeat(10) { runtime.step(0.016f) }
+        runtime.stop()
+
+        assertTrue("Unexpected Luau errors: $errors", errors.isEmpty())
+        assertEquals("20|Space|Space|true|false", place.workspace.findFirstChild("SuiteOut")?.valueData)
+    }
+
     private fun writeChunk(out: ByteArrayOutputStream, name: String, payload: ByteArray) {
         out.write(name.toByteArray(StandardCharsets.US_ASCII))
         val b = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)

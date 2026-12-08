@@ -3,6 +3,8 @@ package com.example.rbx.parser
 import com.example.rbx.model.CFrame
 import com.example.rbx.model.Color3
 import com.example.rbx.model.RbxInstance
+import com.example.rbx.model.RbxRay
+import com.example.rbx.model.RbxRect
 import com.example.rbx.model.UDim
 import com.example.rbx.model.UDim2
 import com.example.rbx.model.Vec2
@@ -26,7 +28,8 @@ object RbxlBinaryParser {
 
     private val BINARY_BLOB_PROPS = setOf(
         "MeshData", "MeshData2", "ChildData", "PhysicsData",
-        "Bytecode", "ScriptBytecode", "Tags", "AttributesSerialize"
+        "Bytecode", "ScriptBytecode", "Tags", "AttributesSerialize",
+        "SmoothGrid", "MaterialColors", "PhysicsGrid", "VoxelGridAssetContentMap"
     )
 
     fun isBinaryRbxl(bytes: ByteArray): Boolean {
@@ -64,6 +67,8 @@ object RbxlBinaryParser {
         val instancesByRef = HashMap<Int, RbxInstance>(instanceCount.coerceAtLeast(16))
         val instancesByClass = HashMap<Int, List<RbxInstance>>(classCount.coerceAtLeast(8))
         val sharedStrings = mutableListOf<ByteArray>()
+        val refBindings = mutableListOf<Triple<RbxInstance, String, Int>>()
+        val metaEntries = HashMap<String, String>()
 
         while (buf.remaining() >= 16) {
             val nameBytes = ByteArray(4)
@@ -105,7 +110,16 @@ object RbxlBinaryParser {
             val pBuf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
             when (chunkName) {
                 "META" -> {
-                    // Metadata key-value pairs
+                    if (pBuf.remaining() >= 4) {
+                        val count = pBuf.int.coerceIn(0, 256)
+                        repeat(count) {
+                            if (pBuf.remaining() >= 8) {
+                                val k = readUtf8String(pBuf)
+                                val v = readUtf8String(pBuf)
+                                metaEntries[k] = v
+                            }
+                        }
+                    }
                 }
                 "SSTR" -> {
                     if (pBuf.remaining() >= 8) {
@@ -142,7 +156,7 @@ object RbxlBinaryParser {
                     val typeId = pBuf.get().toInt() and 0xFF
                     val targets = instancesByClass[classIndex] ?: continue
                     try {
-                        readPropertyArray(pBuf, propName, typeId, targets, sharedStrings)
+                        readPropertyArray(pBuf, propName, typeId, targets, sharedStrings, refBindings)
                     } catch (e: Exception) {
                         warnings.add("Skipped PROP $propName (type=0x${typeId.toString(16)}): ${e.message}")
                     }
@@ -166,14 +180,22 @@ object RbxlBinaryParser {
             }
         }
 
+        // Resolve ALL binary Ref / Content-Object references generically (ObjectValue.Value, PrimaryPart, Welds, CameraSubject, etc.)
+        for ((inst, propName, refId) in refBindings) {
+            if (refId >= 0) {
+                val target = instancesByRef[refId]
+                if (target != null) {
+                    inst.properties[propName] = target
+                } else {
+                    inst.properties.remove(propName)
+                }
+            } else {
+                inst.properties.remove(propName)
+            }
+        }
+
         for (inst in instancesByRef.values) {
             if (inst.parent == null) root.addChild(inst)
-            for (refProp in arrayOf("Adornee", "PrimaryPart", "Part0", "Part1", "Attachment0", "Attachment1")) {
-                val refId = inst.properties[refProp] as? Int
-                if (refId != null && refId >= 0) {
-                    instancesByRef[refId]?.let { inst.properties[refProp] = it }
-                }
-            }
             inst.finalizeProperties()
         }
 
@@ -201,7 +223,8 @@ object RbxlBinaryParser {
         propName: String,
         typeId: Int,
         targets: List<RbxInstance>,
-        sharedStrings: List<ByteArray>
+        sharedStrings: List<ByteArray>,
+        refBindings: MutableList<Triple<RbxInstance, String, Int>>
     ) {
         val count = targets.size
         if (count == 0) return
@@ -257,7 +280,13 @@ object RbxlBinaryParser {
                     )
                 }
             }
-            0x08 -> buf.position(buf.position() + count * 24)
+            0x08 -> { // Ray (6 IEEE754 floats per item)
+                for (i in 0 until count) {
+                    val ox = buf.float; val oy = buf.float; val oz = buf.float
+                    val dx = buf.float; val dy = buf.float; val dz = buf.float
+                    targets[i].properties[propName] = RbxRay(Vec3(ox, oy, oz), Vec3(dx, dy, dz))
+                }
+            }
             0x09, 0x0A -> buf.position(buf.position() + count)
             0x0B -> {
                 val vals = readInterleavedInts(buf, count)
@@ -286,6 +315,14 @@ object RbxlBinaryParser {
                 val zs = readInterleavedFloats(buf, count)
                 for (i in 0 until count) {
                     targets[i].properties[propName] = Vec3(xs[i], ys[i], zs[i])
+                }
+            }
+            0x0F -> { // Vector2int16 (4 bytes per item)
+                for (i in 0 until count) {
+                    if (buf.remaining() < 4) break
+                    val x = buf.short.toFloat()
+                    val y = buf.short.toFloat()
+                    targets[i].properties[propName] = Vec2(x, y)
                 }
             }
             0x10 -> {
@@ -325,7 +362,7 @@ object RbxlBinaryParser {
             0x13 -> {
                 val refs = readDeltaReferents(buf, count)
                 for (i in 0 until count) {
-                    targets[i].properties[propName] = refs[i]
+                    refBindings.add(Triple(targets[i], propName, refs[i]))
                 }
             }
             0x14 -> buf.position(buf.position() + count * 6)
@@ -368,16 +405,32 @@ object RbxlBinaryParser {
                     targets[i].properties[propName] = com.example.rbx.model.NumberRange(min, max)
                 }
             }
-            0x18 -> repeat(4) { readInterleavedFloats(buf, count) }
-            0x19 -> {
+            0x18 -> { // Rect
+                val xMins = readInterleavedFloats(buf, count)
+                val yMins = readInterleavedFloats(buf, count)
+                val xMaxs = readInterleavedFloats(buf, count)
+                val yMaxs = readInterleavedFloats(buf, count)
                 for (i in 0 until count) {
-                    val custom = buf.get().toInt()
-                    if (custom != 0) {
+                    targets[i].properties[propName] = RbxRect(
+                        Vec2(xMins[i], yMins[i]),
+                        Vec2(xMaxs[i], yMaxs[i])
+                    )
+                }
+            }
+            0x19 -> { // PhysicalProperties (bit 0 = custom, bit 1 = AcousticAbsorption)
+                for (i in 0 until count) {
+                    if (!buf.hasRemaining()) break
+                    val flags = buf.get().toInt() and 0xFF
+                    if ((flags and 0x01) != 0) {
+                        if (buf.remaining() < 20) break
                         val dens = buf.float
                         val fric = buf.float
                         val elast = buf.float
                         buf.float // frictionWeight
                         buf.float // elasticityWeight
+                        if ((flags and 0x02) != 0 && buf.remaining() >= 4) {
+                            targets[i].properties["AcousticAbsorption"] = buf.float
+                        }
                         targets[i].properties["Density"] = dens
                         targets[i].properties["Friction"] = fric
                         targets[i].properties["Elasticity"] = elast
@@ -397,7 +450,12 @@ object RbxlBinaryParser {
                     )
                 }
             }
-            0x1B -> buf.position(buf.position() + count * 8)
+            0x1B -> { // Int64
+                val vals = readInterleavedLongs(buf, count)
+                for (i in 0 until count) {
+                    targets[i].properties[propName] = unzig64(vals[i])
+                }
+            }
             0x1C -> { // SharedString -> preserve raw ByteArray!
                 val idxs = readInterleavedInts(buf, count)
                 val keepBinary = propName in BINARY_BLOB_PROPS
@@ -409,7 +467,7 @@ object RbxlBinaryParser {
                     }
                 }
             }
-            0x1E -> {
+            0x1E -> { // OptionalCoordinateFrame
                 val rotations = ArrayList<FloatArray?>(count)
                 val orientIds = IntArray(count)
                 for (i in 0 until count) {
@@ -426,9 +484,13 @@ object RbxlBinaryParser {
                 val xs = readInterleavedFloats(buf, count)
                 val ys = readInterleavedFloats(buf, count)
                 val zs = readInterleavedFloats(buf, count)
-                val hasValue = ByteArray(count)
+                // Studio writes a 0x02 Bool type marker byte before hasValue[count]
+                if (buf.remaining() >= count + 1 && (buf.get(buf.position()).toInt() and 0xFF) == 0x02) {
+                    buf.get()
+                }
+                val hasValue = ByteArray(count.coerceAtMost(buf.remaining()))
                 buf.get(hasValue)
-                for (i in 0 until count) {
+                for (i in hasValue.indices) {
                     if (hasValue[i].toInt() != 0) {
                         val pos = Vec3(xs[i], ys[i], zs[i])
                         val cf = if (orientIds[i] > 0) {
@@ -442,15 +504,53 @@ object RbxlBinaryParser {
                 }
             }
             0x1F -> buf.position(buf.position() + count * 16)
-            0x20 -> {
+            0x20 -> { // Font
                 for (i in 0 until count) {
                     readRawBytes(buf); buf.short; buf.get(); readRawBytes(buf)
                 }
+            }
+            0x21 -> { // SecurityCapabilities (interleaved int64 array)
+                if (buf.remaining() >= count * 8) {
+                    val caps = readInterleavedLongs(buf, count)
+                    for (i in 0 until count) {
+                        targets[i].properties[propName] = caps[i]
+                    }
+                }
+            }
+            0x22 -> { // Content (SourceType + URIs + Object referents)
+                val sourceTypes = readInterleavedInts(buf, count)
+                val uriCount = buf.int.coerceIn(0, count * 2 + 16)
+                val uris = ArrayList<String>(uriCount)
+                repeat(uriCount) { uris.add(readUtf8String(buf)) }
+                val objCount = buf.int.coerceIn(0, count * 2 + 16)
+                val objRefs = if (objCount > 0) readDeltaReferents(buf, objCount) else IntArray(0)
+                val extObjCount = if (buf.remaining() >= 4) buf.int.coerceIn(0, count * 2 + 16) else 0
+                if (extObjCount > 0 && buf.remaining() >= extObjCount * 4) {
+                    readDeltaReferents(buf, extObjCount)
+                }
+                var uriIdx = 0
+                var objIdx = 0
+                for (i in 0 until count) {
+                    when (sourceTypes[i]) {
+                        1 -> {
+                            val u = uris.getOrElse(uriIdx++) { "" }
+                            if (u.isNotEmpty()) targets[i].properties[propName] = u
+                        }
+                        2 -> {
+                            val ref = objRefs.getOrElse(objIdx++) { -1 }
+                            refBindings.add(Triple(targets[i], propName, ref))
+                        }
+                    }
+                }
+            }
+            0x23 -> { // AssetContentMap / NetAssetRef (graceful no-crash consume)
+                buf.position(buf.limit())
             }
         }
     }
 
     private fun readRawBytes(buf: ByteBuffer): ByteArray {
+        if (buf.remaining() < 4) return ByteArray(0)
         val len = buf.int
         if (len <= 0) return ByteArray(0)
         val bytes = ByteArray(len.coerceAtMost(buf.remaining()))
@@ -462,7 +562,9 @@ object RbxlBinaryParser {
         String(readRawBytes(buf), StandardCharsets.UTF_8)
 
     private fun readInterleavedInts(buf: ByteBuffer, count: Int): IntArray {
-        val raw = ByteArray(count * 4)
+        val needed = count * 4
+        if (count <= 0 || buf.remaining() < needed) return IntArray(count.coerceAtLeast(0))
+        val raw = ByteArray(needed)
         buf.get(raw)
         val out = IntArray(count)
         for (i in 0 until count) {
@@ -477,7 +579,7 @@ object RbxlBinaryParser {
 
     private fun readInterleavedFloats(buf: ByteBuffer, count: Int): FloatArray {
         val ints = readInterleavedInts(buf, count)
-        val out = FloatArray(count)
+        val out = FloatArray(count.coerceAtLeast(0))
         for (i in 0 until count) {
             val v = ints[i]
             val unrotated = (v ushr 1) or (v shl 31)
@@ -488,7 +590,7 @@ object RbxlBinaryParser {
 
     private fun readDeltaReferents(buf: ByteBuffer, count: Int): IntArray {
         val raw = readInterleavedInts(buf, count)
-        val out = IntArray(count)
+        val out = IntArray(count.coerceAtLeast(0))
         var acc = 0
         for (i in 0 until count) {
             acc += unzig32(raw[i])
@@ -497,5 +599,22 @@ object RbxlBinaryParser {
         return out
     }
 
+    private fun readInterleavedLongs(buf: ByteBuffer, count: Int): LongArray {
+        val needed = count * 8
+        if (count <= 0 || buf.remaining() < needed) return LongArray(count.coerceAtLeast(0))
+        val raw = ByteArray(needed)
+        buf.get(raw)
+        val out = LongArray(count)
+        for (i in 0 until count) {
+            var acc = 0L
+            for (b in 0 until 8) {
+                acc = (acc shl 8) or (raw[b * count + i].toLong() and 0xFFL)
+            }
+            out[i] = acc
+        }
+        return out
+    }
+
     private fun unzig32(v: Int): Int = (v ushr 1) xor -(v and 1)
+    private fun unzig64(v: Long): Long = (v ushr 1) xor -(v and 1L)
 }

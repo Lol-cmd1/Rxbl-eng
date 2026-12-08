@@ -262,7 +262,8 @@ object LuauTweenHelper {
         var bestLocalNormal = Vec3.UP
 
         for (part in place.allParts) {
-            if (!part.canCollide && !part.isBasePart) continue
+            if (!part.isBasePart) continue
+            if (!part.canQuery && !isInclude) continue
             val matchedFilter = filterList.any { f -> isSelfOrDescendant(part, f) }
             if (isInclude && !matchedFilter) continue
             if (!isInclude && matchedFilter) continue
@@ -288,6 +289,201 @@ object LuauTweenHelper {
             distance = bestDist,
             material = hit.material
         )
+    }
+
+    fun spherecast(
+        place: RbxPlace,
+        origin: Vec3,
+        radius: Float,
+        direction: Vec3,
+        filterList: List<RbxInstance> = emptyList(),
+        isInclude: Boolean = false
+    ): RaycastResult? {
+        val r = radius.coerceAtLeast(0.01f)
+        val maxDist = direction.length()
+        if (maxDist <= 1e-4f) return null
+        val dirNorm = direction / maxDist
+
+        var bestDist = maxDist
+        var bestPart: RbxInstance? = null
+        var bestWorldNormal = Vec3.UP
+        var bestContactPos = origin
+
+        for (part in place.allParts) {
+            if (!part.isBasePart) continue
+            if (!part.canQuery && !isInclude) continue
+            val matchedFilter = filterList.any { f -> isSelfOrDescendant(part, f) }
+            if (isInclude && !matchedFilter) continue
+            if (!isInclude && matchedFilter) continue
+
+            val localOrigin = part.cframe.pointToObjectSpace(origin)
+            val localDir = part.cframe.vectorToObjectSpace(dirNorm)
+            val inflatedSize = part.size + Vec3(r * 2f, r * 2f, r * 2f)
+            val approxDist = Math3D.rayIntersectsObb(
+                Math3D.Ray(localOrigin, localDir),
+                CFrame.IDENTITY,
+                inflatedSize
+            ) ?: continue
+            if (approxDist > bestDist) continue
+
+            val half = part.size * 0.5f
+            fun overlapsAt(d: Float): Vec3? {
+                val p = localOrigin + localDir * d
+                val cx = p.x.coerceIn(-half.x, half.x)
+                val cy = p.y.coerceIn(-half.y, half.y)
+                val cz = p.z.coerceIn(-half.z, half.z)
+                val closest = Vec3(cx, cy, cz)
+                val diff = p - closest
+                return if (diff.lengthSq() <= r * r + 1e-4f) closest else null
+            }
+
+            // Refine exact entry t between 0 and maxDist
+            var lo = (approxDist - r).coerceAtLeast(0f)
+            val hiSearch = min(maxDist, approxDist + r * 2f + 0.5f)
+            var hitDist: Float? = null
+            var hitLocalClosest: Vec3? = null
+            val probeSteps = 12
+            for (s in 0..probeSteps) {
+                val cand = lo + (hiSearch - lo) * (s.toFloat() / probeSteps)
+                val cl = overlapsAt(cand)
+                if (cl != null) {
+                    var a = (cand - (hiSearch - lo) / probeSteps).coerceAtLeast(0f)
+                    var b = cand
+                    var bestCl = cl
+                    repeat(10) {
+                        val mid = (a + b) * 0.5f
+                        val mcl = overlapsAt(mid)
+                        if (mcl != null) {
+                            b = mid
+                            bestCl = mcl
+                        } else {
+                            a = mid
+                        }
+                    }
+                    hitDist = b
+                    hitLocalClosest = bestCl
+                    break
+                }
+            }
+
+            if (hitDist != null && hitLocalClosest != null && hitDist in 0f..bestDist) {
+                bestDist = hitDist
+                bestPart = part
+                val sphereCenterLocal = localOrigin + localDir * hitDist
+                val localNormal = (sphereCenterLocal - hitLocalClosest).let {
+                    if (it.lengthSq() > 1e-6f) it.normalized() else -localDir.normalized()
+                }
+                bestWorldNormal = part.cframe.vectorToWorldSpace(localNormal).normalized()
+                bestContactPos = part.cframe.pointToWorldSpace(hitLocalClosest)
+            }
+        }
+
+        val hit = bestPart ?: return null
+        return RaycastResult(
+            instance = hit,
+            position = bestContactPos,
+            normal = bestWorldNormal,
+            distance = bestDist,
+            material = hit.material
+        )
+    }
+
+    fun blockcast(
+        place: RbxPlace,
+        cframe: CFrame,
+        size: Vec3,
+        direction: Vec3,
+        filterList: List<RbxInstance> = emptyList(),
+        isInclude: Boolean = false
+    ): RaycastResult? {
+        val maxDist = direction.length()
+        if (maxDist <= 1e-4f) return null
+        val dirNorm = direction / maxDist
+
+        var bestT = 1.0f
+        var bestPart: RbxInstance? = null
+        var bestNormal = -dirNorm
+
+        for (part in place.allParts) {
+            if (!part.isBasePart) continue
+            if (!part.canQuery && !isInclude) continue
+            val matchedFilter = filterList.any { f -> isSelfOrDescendant(part, f) }
+            if (isInclude && !matchedFilter) continue
+            if (!isInclude && matchedFilter) continue
+
+            val hit = sweepObbVsObb(cframe, size, direction, part.cframe, part.size) ?: continue
+            if (hit.first in 0f..bestT) {
+                bestT = hit.first
+                bestPart = part
+                bestNormal = hit.second
+            }
+        }
+
+        val hit = bestPart ?: return null
+        val dist = bestT * maxDist
+        return RaycastResult(
+            instance = hit,
+            position = cframe.position + direction * bestT,
+            normal = bestNormal,
+            distance = dist,
+            material = hit.material
+        )
+    }
+
+    private fun sweepObbVsObb(
+        cfA: CFrame,
+        sizeA: Vec3,
+        velA: Vec3,
+        cfB: CFrame,
+        sizeB: Vec3
+    ): Pair<Float, Vec3>? {
+        val hA = sizeA * 0.5f
+        val hB = sizeB * 0.5f
+        val axesA = arrayOf(cfA.rightVector, cfA.upVector, -cfA.lookVector)
+        val axesB = arrayOf(cfB.rightVector, cfB.upVector, -cfB.lookVector)
+        val deltaCenter = cfA.position - cfB.position
+
+        val axes = ArrayList<Vec3>(15)
+        axes.addAll(axesA)
+        axes.addAll(axesB)
+        for (a in axesA) {
+            for (b in axesB) {
+                val c = a.cross(b)
+                if (c.lengthSq() > 1e-5f) axes.add(c.normalized())
+            }
+        }
+
+        var tFirst = 0f
+        var tLast = 1f
+        var hitAxis = -velA.normalized()
+
+        for (axis in axes) {
+            val projA = abs(axis.dot(axesA[0])) * hA.x + abs(axis.dot(axesA[1])) * hA.y + abs(axis.dot(axesA[2])) * hA.z
+            val projB = abs(axis.dot(axesB[0])) * hB.x + abs(axis.dot(axesB[1])) * hB.y + abs(axis.dot(axesB[2])) * hB.z
+            val radiusSum = projA + projB
+            val dist0 = deltaCenter.dot(axis)
+            val v = velA.dot(axis)
+
+            if (abs(v) < 1e-6f) {
+                if (abs(dist0) > radiusSum) return null
+            } else {
+                var t0 = (-radiusSum - dist0) / v
+                var t1 = (radiusSum - dist0) / v
+                val signNormal = if (v > 0f) -axis else axis
+                if (t0 > t1) {
+                    val tmp = t0
+                    t0 = t1
+                    t1 = tmp
+                }
+                if (t0 > tFirst) {
+                    tFirst = t0
+                    hitAxis = signNormal
+                }
+                if (t1 < tLast) tLast = t1
+                if (tFirst > tLast || tLast < 0f || tFirst > 1f) return null
+            }
+        }
+        return tFirst.coerceIn(0f, 1f) to hitAxis.normalized()
     }
 
     private fun isSelfOrDescendant(candidate: RbxInstance, root: RbxInstance): Boolean {

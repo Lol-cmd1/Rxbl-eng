@@ -63,6 +63,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -121,7 +126,17 @@ fun EnginePlayerScreen(
         }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { ev ->
+                val kc = composeKeyToRobloxKeyCode(ev.key)
+                if (kc != null && (ev.type == KeyEventType.KeyDown || ev.type == KeyEventType.KeyUp)) {
+                    controller.fireUserInput(ev.type == KeyEventType.KeyDown, kc, isTouch = false)
+                }
+                false
+            }
+    ) {
         // 1. Native OpenGL ES 3.0 Custom Engine Viewport
         AndroidView(
             factory = { ctx ->
@@ -145,20 +160,25 @@ fun EnginePlayerScreen(
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val startPos = down.position
+                        controller.fireUserInput(true, "Touch", isTouch = true)
                         var movedDist = 0f
-                        do {
-                            val event = awaitPointerEvent()
-                            val zoom = event.calculateZoom()
-                            val pan = event.calculatePan()
-                            if (zoom != 1f) {
-                                controller.zoomCamera(zoom)
-                            }
-                            if (pan != Offset.Zero) {
-                                movedDist += hypot(pan.x, pan.y)
-                                val sens = 0.0055f * cameraSensitivity
-                                controller.rotateCamera(-pan.x * sens, pan.y * sens)
-                            }
-                        } while (event.changes.any { it.pressed })
+                        try {
+                            do {
+                                val event = awaitPointerEvent()
+                                val zoom = event.calculateZoom()
+                                val pan = event.calculatePan()
+                                if (zoom != 1f) {
+                                    controller.zoomCamera(zoom)
+                                }
+                                if (pan != Offset.Zero) {
+                                    movedDist += hypot(pan.x, pan.y)
+                                    val sens = 0.0055f * cameraSensitivity
+                                    controller.rotateCamera(-pan.x * sens, pan.y * sens)
+                                }
+                            } while (event.changes.any { it.pressed })
+                        } finally {
+                            controller.fireUserInput(false, "Touch", isTouch = true)
+                        }
 
                         // Short tap triggers Studio part picking or Play ClickDetector / equipped Tool activation
                         if (movedDist < 14f) {
@@ -664,3 +684,65 @@ private fun VirtualThumbstick(
         )
     }
 }
+
+private fun composeKeyToRobloxKeyCode(key: Key): String? = when (key) {
+    Key.A -> "A"
+    Key.B -> "B"
+    Key.C -> "C"
+    Key.D -> "D"
+    Key.E -> "E"
+    Key.F -> "F"
+    Key.G -> "G"
+    Key.H -> "H"
+    Key.I -> "I"
+    Key.J -> "J"
+    Key.K -> "K"
+    Key.L -> "L"
+    Key.M -> "M"
+    Key.N -> "N"
+    Key.O -> "O"
+    Key.P -> "P"
+    Key.Q -> "Q"
+    Key.R -> "R"
+    Key.S -> "S"
+    Key.T -> "T"
+    Key.U -> "U"
+    Key.V -> "V"
+    Key.W -> "W"
+    Key.X -> "X"
+    Key.Y -> "Y"
+    Key.Z -> "Z"
+    Key.Zero -> "Zero"
+    Key.One -> "One"
+    Key.Two -> "Two"
+    Key.Three -> "Three"
+    Key.Four -> "Four"
+    Key.Five -> "Five"
+    Key.Six -> "Six"
+    Key.Seven -> "Seven"
+    Key.Eight -> "Eight"
+    Key.Nine -> "Nine"
+    Key.Spacebar -> "Space"
+    Key.ShiftLeft -> "LeftShift"
+    Key.ShiftRight -> "RightShift"
+    Key.CtrlLeft -> "LeftControl"
+    Key.CtrlRight -> "RightControl"
+    Key.AltLeft -> "LeftAlt"
+    Key.AltRight -> "RightAlt"
+    Key.Enter -> "Return"
+    Key.Escape -> "Escape"
+    Key.Tab -> "Tab"
+    Key.Backspace -> "Backspace"
+    Key.DirectionUp -> "Up"
+    Key.DirectionDown -> "Down"
+    Key.DirectionLeft -> "Left"
+    Key.DirectionRight -> "Right"
+    Key.F1 -> "F1"
+    Key.F2 -> "F2"
+    Key.F3 -> "F3"
+    Key.F4 -> "F4"
+    Key.F5 -> "F5"
+    Key.F6 -> "F6"
+    else -> null
+}
+

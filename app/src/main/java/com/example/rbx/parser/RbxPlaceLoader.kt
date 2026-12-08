@@ -60,6 +60,10 @@ object RbxPlaceLoader {
             }
         }
 
+        val serverStorage = root.findFirstChildOfClass("ServerStorage") ?: root.findFirstChild("ServerStorage")
+        val replicatedStorage = root.findFirstChildOfClass("ReplicatedStorage") ?: root.findFirstChild("ReplicatedStorage")
+        val replicatedFirst = root.findFirstChildOfClass("ReplicatedFirst") ?: root.findFirstChild("ReplicatedFirst")
+
         val sounds = mutableListOf<RbxInstance>()
         val scripts = mutableListOf<RbxInstance>()
         val proximityPrompts = mutableListOf<RbxInstance>()
@@ -87,13 +91,23 @@ object RbxPlaceLoader {
                 "Highlight" -> highlights.add(node)
                 "WeldConstraint", "Weld", "Motor6D", "HingeConstraint", "RopeConstraint", "SpringConstraint",
                 "AlignPosition", "AlignOrientation", "LinearVelocity", "BodyVelocity", "BodyForce" -> constraints.add(node)
-                "Script", "LocalScript" -> if (!node.scriptDisabled && (node.scriptSource.isNotBlank() || node.scriptBytecode != null)) {
-                    scripts.add(node)
+                "Script", "LocalScript" -> {
+                    val hasCode = node.scriptSource.isNotBlank() || node.scriptBytecode != null
+                    if (!node.scriptDisabled && hasCode) {
+                        val inStorage = node.isDescendantOf(serverStorage) ||
+                            node.isDescendantOf(replicatedStorage) ||
+                            node.isDescendantOf(lightingInstance)
+                        // In 1:1 Roblox, Legacy (0) scripts inside ServerStorage/ReplicatedStorage/Lighting do not auto-run;
+                        // modern Scripts/LocalScripts with explicit RunContext Server (1) or Client (2) DO execute.
+                        val isExplicitRunContext = (node.runContext == 1 || node.runContext == 2)
+                        if (!inStorage || isExplicitRunContext) {
+                            scripts.add(node)
+                        }
+                    }
                 }
             }
         }
 
-        val replicatedFirst = root.findFirstChildOfClass("ReplicatedFirst") ?: root.findFirstChild("ReplicatedFirst")
         if (replicatedFirst != null) {
             val rfScripts = scripts.filter { it.isDescendantOf(replicatedFirst) }
             val otherScripts = scripts.filterNot { it.isDescendantOf(replicatedFirst) }

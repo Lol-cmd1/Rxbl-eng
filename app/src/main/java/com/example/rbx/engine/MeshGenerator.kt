@@ -9,6 +9,7 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.IntBuffer
 import java.nio.ShortBuffer
+import java.util.IdentityHashMap
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -53,6 +54,7 @@ class MeshLibrary {
 
     private val meshes = HashMap<PartShape, GpuMesh>()
     private val customMeshes = HashMap<String, CustomGpuMesh>()
+    private val customMeshesByDecoded = IdentityHashMap<DecodedMesh, CustomGpuMesh>()
     lateinit var skyMesh: GpuMesh
         private set
     lateinit var wireBoxMesh: GpuMesh
@@ -109,6 +111,10 @@ class MeshLibrary {
 
     fun getOrUploadCustomMesh(key: String, decoded: DecodedMesh): CustomGpuMesh {
         customMeshes[key]?.let { return it }
+        customMeshesByDecoded[decoded]?.let { shared ->
+            customMeshes[key] = shared
+            return shared
+        }
         val vaos = IntArray(1)
         val vbos = IntArray(1)
         val ibos = IntArray(1)
@@ -147,14 +153,21 @@ class MeshLibrary {
         val gpu = GpuMesh(vaos[0], vbos[0], ibos[0], decoded.indices.size, GLES30.GL_TRIANGLES, GLES30.GL_UNSIGNED_INT)
         val entry = CustomGpuMesh(gpu, decoded.boundsCenter, decoded.boundsSize)
         customMeshes[key] = entry
+        customMeshesByDecoded[decoded] = entry
         return entry
     }
 
     fun releaseAll() {
         meshes.values.forEach { it.release() }
         meshes.clear()
-        customMeshes.values.forEach { it.gpuMesh.release() }
+        val releasedCustom = HashSet<GpuMesh>(customMeshes.size)
+        for (entry in customMeshes.values) {
+            if (releasedCustom.add(entry.gpuMesh)) {
+                entry.gpuMesh.release()
+            }
+        }
         customMeshes.clear()
+        customMeshesByDecoded.clear()
         if (::skyMesh.isInitialized) skyMesh.release()
         if (::wireBoxMesh.isInitialized) wireBoxMesh.release()
         if (::particleQuadMesh.isInitialized) particleQuadMesh.release()
