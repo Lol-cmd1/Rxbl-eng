@@ -1,0 +1,260 @@
+package com.example.rbx.engine
+
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.MediaPlayer
+import android.os.Build
+import com.example.rbx.model.RbxInstance
+import com.example.rbx.model.Vec3
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import kotlin.math.PI
+import kotlin.math.exp
+import kotlin.math.sin
+
+/**
+ * In-experience Roblox Audio Engine:
+ * - Plays local/cached/fetched SoundId files (.ogg/.mp3/.wav) via MediaPlayer with 3D spatial rolloff
+ * - Synthesizes crisp procedural PCM SFX for avatar footsteps, jump, landing, death, and UI click
+ */
+class RbxAudioEngine(
+    private val assetManager: RbxAssetManager
+) {
+    private val sfxExecutor = Executors.newSingleThreadExecutor()
+    private val players = ConcurrentHashMap<String, MediaPlayer>()
+    private val failedSoundIds = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile var masterVolume: Float = 0.8f
+    @Volatile var isPaused: Boolean = false
+
+    private val footstepSamples = buildFootstepPcm()
+    private val jumpSamples = buildJumpPcm()
+    private val landSamples = buildLandPcm()
+    private val deathSamples = buildDeathPcm()
+    private val clickSamples = buildClickPcm()
+
+    fun syncSounds(sounds: List<RbxInstance>, cameraPos: Vec3) {
+        if (isPaused || masterVolume <= 0.01f) {
+            players.values.forEach { mp ->
+                runCatching { if (mp.isPlaying) mp.pause() }
+            }
+            return
+        }
+
+        for (sound in sounds) {
+            if (!sound.soundPlaying || sound.soundId.isBlank()) {
+                players[sound.id]?.let { mp ->
+                    runCatching { if (mp.isPlaying) mp.pause() }
+                }
+                continue
+            }
+            if (failedSoundIds.contains(sound.id)) continue
+
+            val file = assetManager.resolveAudioFile(sound.soundId) ?: continue
+            val mp = players[sound.id] ?: createMediaPlayer(sound, file)
+            if (mp == null) {
+                failedSoundIds.add(sound.id)
+                continue
+            }
+
+            val spatialGain = computeSpatialGain(sound, cameraPos)
+            val vol = (sound.soundVolume * masterVolume * spatialGain).coerceIn(0f, 1f)
+            runCatching {
+                mp.setVolume(vol, vol)
+                mp.isLooping = sound.soundLooped
+                if (!mp.isPlaying) {
+                    mp.start()
+                }
+            }
+        }
+    }
+
+    fun playSoundNow(sound: RbxInstance) {
+        sound.soundPlaying = true
+        val file = assetManager.resolveAudioFile(sound.soundId)
+        if (file == null) {
+            // Subtle click/chime fallback when a SoundId hasn't finished downloading or is offline
+            playClick()
+            return
+        }
+        val mp = players[sound.id] ?: createMediaPlayer(sound, file) ?: return
+        val vol = (sound.soundVolume * masterVolume).coerceIn(0f, 1f)
+        runCatching {
+            mp.setVolume(vol, vol)
+            mp.isLooping = sound.soundLooped
+            mp.seekTo(0)
+            mp.start()
+        }
+    }
+
+    fun stopSound(sound: RbxInstance) {
+        sound.soundPlaying = false
+        players[sound.id]?.let { mp ->
+            runCatching {
+                if (mp.isPlaying) mp.pause()
+                mp.seekTo(0)
+            }
+        }
+    }
+
+    fun pauseSound(sound: RbxInstance) {
+        sound.soundPlaying = false
+        players[sound.id]?.let { mp ->
+            runCatching { if (mp.isPlaying) mp.pause() }
+        }
+    }
+
+    private fun createMediaPlayer(sound: RbxInstance, file: File): MediaPlayer? {
+        return runCatching {
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            mp.setDataSource(file.absolutePath)
+            mp.isLooping = sound.soundLooped
+            mp.prepare()
+            mp.setOnCompletionListener {
+                if (!sound.soundLooped) sound.soundPlaying = false
+            }
+            players[sound.id] = mp
+            mp
+        }.getOrNull()
+    }
+
+    private fun computeSpatialGain(sound: RbxInstance, cameraPos: Vec3): Float {
+        val parent = sound.parent
+        if (parent != null && parent.isBasePart) {
+            val dist = (parent.cframe.position - cameraPos).length()
+            val maxD = sound.rollOffMaxDistance.coerceAtLeast(10f)
+            if (dist >= maxD) return 0f
+            return (1f - (dist / maxD)).coerceIn(0f, 1f)
+        }
+        return 1f
+    }
+
+    fun playFootstep() = playPcmAsync(footstepSamples, 0.25f)
+    fun playJump() = playPcmAsync(jumpSamples, 0.35f)
+    fun playLand() = playPcmAsync(landSamples, 0.3f)
+    fun playDeath() = playPcmAsync(deathSamples, 0.45f)
+    fun playClick() = playPcmAsync(clickSamples, 0.28f)
+
+    private fun playPcmAsync(samples: ShortArray, baseGain: Float) {
+        if (isPaused || masterVolume <= 0.01f) return
+        val gain = (baseGain * masterVolume).coerceIn(0f, 1f)
+        sfxExecutor.execute {
+            runCatching {
+                val sampleRate = 22050
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                val byteLen = (samples.size * 2).coerceAtLeast(minBuf)
+                val track = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_GAME)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(sampleRate)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build()
+                        )
+                        .setTransferMode(AudioTrack.MODE_STATIC)
+                        .setBufferSizeInBytes(byteLen)
+                        .build()
+                } else {
+                    @Suppress("DEPRECATION")
+                    AudioTrack(
+                        AudioManager.STREAM_MUSIC,
+                        sampleRate,
+                        AudioFormat.CHANNEL_OUT_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        byteLen,
+                        AudioTrack.MODE_STATIC
+                    )
+                }
+                val scaled = ShortArray(samples.size) { i ->
+                    (samples[i] * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
+                track.write(scaled, 0, scaled.size)
+                track.play()
+                Thread.sleep((samples.size * 1000L) / sampleRate + 20L)
+                track.stop()
+                track.release()
+            }
+        }
+    }
+
+    fun release() {
+        players.values.forEach { mp ->
+            runCatching {
+                if (mp.isPlaying) mp.stop()
+                mp.release()
+            }
+        }
+        players.clear()
+        sfxExecutor.shutdownNow()
+    }
+
+    private fun buildFootstepPcm(): ShortArray {
+        val n = (22050 * 0.055f).toInt()
+        return ShortArray(n) { i ->
+            val t = i / 22050.0
+            val env = exp(-t * 65.0)
+            val wave = sin(2.0 * PI * 145.0 * t) * 0.65 + sin(2.0 * PI * 320.0 * t) * 0.35
+            (wave * env * 14000.0).toInt().toShort()
+        }
+    }
+
+    private fun buildJumpPcm(): ShortArray {
+        val n = (22050 * 0.14f).toInt()
+        return ShortArray(n) { i ->
+            val t = i / 22050.0
+            val freq = 260.0 + t * 1800.0
+            val env = exp(-t * 14.0)
+            (sin(2.0 * PI * freq * t) * env * 12000.0).toInt().toShort()
+        }
+    }
+
+    private fun buildLandPcm(): ShortArray {
+        val n = (22050 * 0.08f).toInt()
+        return ShortArray(n) { i ->
+            val t = i / 22050.0
+            val env = exp(-t * 48.0)
+            (sin(2.0 * PI * 95.0 * t) * env * 16000.0).toInt().toShort()
+        }
+    }
+
+    private fun buildDeathPcm(): ShortArray {
+        // Classic retro descending oof-like chime
+        val n = (22050 * 0.32f).toInt()
+        return ShortArray(n) { i ->
+            val t = i / 22050.0
+            val freq = 340.0 - t * 420.0
+            val env = exp(-t * 7.0)
+            val s = sin(2.0 * PI * freq.coerceAtLeast(110.0) * t) + 0.35 * sin(4.0 * PI * freq.coerceAtLeast(110.0) * t)
+            (s * env * 12000.0).toInt().toShort()
+        }
+    }
+
+    private fun buildClickPcm(): ShortArray {
+        val n = (22050 * 0.045f).toInt()
+        return ShortArray(n) { i ->
+            val t = i / 22050.0
+            val env = exp(-t * 75.0)
+            (sin(2.0 * PI * 680.0 * t) * env * 11000.0).toInt().toShort()
+        }
+    }
+}

@@ -1,0 +1,253 @@
+package com.example.rbx.parser
+
+import com.example.rbx.model.AvatarRigType
+import com.example.rbx.model.Color3
+import com.example.rbx.model.LightingSettings
+import com.example.rbx.model.RbxInstance
+import com.example.rbx.model.RbxPlace
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+
+/**
+ * Auto-detecting loader that parses either binary .rbxl or XML .rbxlx into a playable RbxPlace.
+ */
+object RbxPlaceLoader {
+
+    fun load(id: String, title: String, input: InputStream): RbxPlace {
+        val bytes = input.readBytes()
+        val isBinary = RbxlBinaryParser.isBinaryRbxl(bytes)
+        val format = if (isBinary) "RBXL" else "RBXLX"
+
+        val (root, warnings) = if (isBinary) {
+            val res = RbxlBinaryParser.parse(bytes)
+            res.root to res.warnings
+        } else {
+            val res = RbxlxXmlParser.parse(ByteArrayInputStream(bytes))
+            res.root to res.warnings
+        }
+
+        val workspace = root.findFirstChildOfClass("Workspace")
+            ?: root.findFirstChild("Workspace")
+            ?: RbxInstance("WS_AUTO", "Workspace", "Workspace").also { ws ->
+                val topLevel = root.children.toList()
+                for (child in topLevel) {
+                    if (child.isBasePart || child.className == "Model" || child.className == "Folder") {
+                        ws.addChild(child)
+                    }
+                }
+                root.addChild(ws)
+            }
+
+        val lightingInstance = root.findFirstChildOfClass("Lighting")
+            ?: root.findFirstChild("Lighting")
+            ?: RbxInstance("LIGHT_AUTO", "Lighting", "Lighting").also { root.addChild(it) }
+
+        val starterGui = root.findFirstChildOfClass("StarterGui") ?: root.findFirstChild("StarterGui")
+        val starterPack = root.findFirstChildOfClass("StarterPack") ?: root.findFirstChild("StarterPack")
+        val starterPlayer = root.findFirstChildOfClass("StarterPlayer") ?: root.findFirstChild("StarterPlayer")
+        val starterCharacter = starterPlayer?.findFirstChild("StarterCharacter")
+
+        val lighting = extractLightingSettings(lightingInstance)
+
+        val allParts = mutableListOf<RbxInstance>()
+        val spawnLocations = mutableListOf<RbxInstance>()
+        val assetUrls = LinkedHashSet<String>()
+
+        for (node in workspace.getDescendants()) {
+            if (node.isBasePart) {
+                allParts.add(node)
+                if (node.isSpawnLocation) spawnLocations.add(node)
+            }
+        }
+
+        val sounds = mutableListOf<RbxInstance>()
+        val scripts = mutableListOf<RbxInstance>()
+        val proximityPrompts = mutableListOf<RbxInstance>()
+        val particleEmitters = mutableListOf<RbxInstance>()
+        val constraints = mutableListOf<RbxInstance>()
+        val beamsAndTrails = mutableListOf<RbxInstance>()
+        val highlights = mutableListOf<RbxInstance>()
+        for (node in root.getDescendants()) {
+            if (node.meshId.isNotBlank()) assetUrls.add(node.meshId)
+            if (node.textureId.isNotBlank()) assetUrls.add(node.textureId)
+            if (node.normalMapId.isNotBlank()) assetUrls.add(node.normalMapId)
+            if (node.roughnessMapId.isNotBlank()) assetUrls.add(node.roughnessMapId)
+            if (node.metalnessMapId.isNotBlank()) assetUrls.add(node.metalnessMapId)
+            if (node.imageUrl.isNotBlank()) assetUrls.add(node.imageUrl)
+            if (node.soundId.isNotBlank()) assetUrls.add(node.soundId)
+            if (node.className == "Sky") {
+                listOf(node.skyBk, node.skyDn, node.skyFt, node.skyLf, node.skyRt, node.skyUp)
+                    .filter { it.isNotBlank() }.forEach { assetUrls.add(it) }
+            }
+            when (node.className) {
+                "Sound" -> sounds.add(node)
+                "ProximityPrompt" -> proximityPrompts.add(node)
+                "ParticleEmitter" -> particleEmitters.add(node)
+                "Beam", "Trail" -> beamsAndTrails.add(node)
+                "Highlight" -> highlights.add(node)
+                "WeldConstraint", "Weld", "Motor6D", "HingeConstraint", "RopeConstraint", "SpringConstraint",
+                "AlignPosition", "AlignOrientation", "LinearVelocity", "BodyVelocity", "BodyForce" -> constraints.add(node)
+                "Script", "LocalScript" -> if (!node.scriptDisabled && (node.scriptSource.isNotBlank() || node.scriptBytecode != null)) {
+                    scripts.add(node)
+                }
+            }
+        }
+
+        val replicatedFirst = root.findFirstChildOfClass("ReplicatedFirst") ?: root.findFirstChild("ReplicatedFirst")
+        if (replicatedFirst != null) {
+            val rfScripts = scripts.filter { it.isDescendantOf(replicatedFirst) }
+            val otherScripts = scripts.filterNot { it.isDescendantOf(replicatedFirst) }
+            scripts.clear()
+            scripts.addAll(rfScripts)
+            scripts.addAll(otherScripts)
+        }
+
+        val rigType = detectAvatarRigType(root, starterPlayer, starterCharacter)
+
+        val gravity = (workspace.properties["Gravity"] as? Number)?.toFloat() ?: 196.2f
+        val fallenHeight = (workspace.properties["FallenPartsDestroyHeight"] as? Number)?.toFloat() ?: -500f
+
+        return RbxPlace(
+            id = id,
+            title = title,
+            format = format,
+            root = root,
+            workspace = workspace,
+            lightingInstance = lightingInstance,
+            lighting = lighting,
+            allParts = allParts,
+            scripts = scripts,
+            spawnLocations = spawnLocations,
+            sounds = sounds,
+            starterGui = starterGui,
+            starterPack = starterPack,
+            starterPlayer = starterPlayer,
+            starterCharacter = starterCharacter,
+            proximityPrompts = proximityPrompts,
+            particleEmitters = particleEmitters,
+            constraints = constraints,
+            beamsAndTrails = beamsAndTrails,
+            highlights = highlights,
+            avatarRigType = rigType,
+            referencedAssetUrls = assetUrls,
+            gravity = gravity,
+            fallenPartsDestroyHeight = fallenHeight,
+            warnings = warnings
+        )
+    }
+
+    private fun detectAvatarRigType(
+        root: RbxInstance,
+        starterPlayer: RbxInstance?,
+        starterCharacter: RbxInstance?
+    ): AvatarRigType {
+        // 1. Explicit StarterCharacter bone check
+        if (starterCharacter != null) {
+            if (starterCharacter.findFirstChild("UpperTorso", true) != null ||
+                starterCharacter.findFirstChild("LeftUpperArm", true) != null
+            ) {
+                return AvatarRigType.R15
+            }
+            val hum = starterCharacter.findFirstChildOfClass("Humanoid")
+            val rigProp = hum?.properties?.get("RigType")
+            if (rigProp == 1 || rigProp?.toString()?.equals("R15", ignoreCase = true) == true) {
+                return AvatarRigType.R15
+            }
+            if (starterCharacter.findFirstChild("Torso", true) != null) {
+                return AvatarRigType.R6
+            }
+        }
+
+        // 2. StarterPlayer properties (AvatarType / GameAvatarType / RigType)
+        if (starterPlayer != null) {
+            val spProps = starterPlayer.properties
+            val candidates = listOf(spProps["GameAvatarType"], spProps["AvatarType"], spProps["RigType"])
+            for (c in candidates) {
+                if (c == 1 || c?.toString()?.contains("R15", ignoreCase = true) == true) {
+                    return AvatarRigType.R15
+                }
+                if (c == 0 || c?.toString()?.equals("R6", ignoreCase = true) == true) {
+                    return AvatarRigType.R6
+                }
+            }
+            for (desc in starterPlayer.getDescendants()) {
+                val r = desc.properties["RigType"]
+                if (r == 1 || r?.toString()?.equals("R15", ignoreCase = true) == true) return AvatarRigType.R15
+                if (r == 0 || r?.toString()?.equals("R6", ignoreCase = true) == true) return AvatarRigType.R6
+            }
+        }
+
+        // 3. Fallback heuristic: R15 NPCs/StarterPlayer hints vs classic R6
+        val hasR15Model = root.getDescendants().any {
+            it.className == "Humanoid" &&
+                (it.properties["RigType"] == 1 || it.properties["RigType"]?.toString()?.equals("R15", ignoreCase = true) == true)
+        }
+        return if (hasR15Model) AvatarRigType.R15 else AvatarRigType.R6
+    }
+
+    private fun extractLightingSettings(inst: RbxInstance): LightingSettings {
+        val props = inst.properties
+        val clockTime = (props["ClockTime"] as? Number)?.toFloat()
+            ?: parseTimeOfDay(props["TimeOfDay"] as? String)
+            ?: 14.0f
+        val settings = LightingSettings(
+            clockTime = clockTime,
+            geographicLatitude = (props["GeographicLatitude"] as? Number)?.toFloat() ?: 41.73f,
+            brightness = (props["Brightness"] as? Number)?.toFloat() ?: 2.0f,
+            ambient = (props["Ambient"] as? Color3) ?: Color3.fromRgb(70, 70, 70),
+            outdoorAmbient = (props["OutdoorAmbient"] as? Color3) ?: Color3.fromRgb(128, 128, 128),
+            fogColor = (props["FogColor"] as? Color3) ?: Color3.fromRgb(192, 192, 192),
+            fogStart = (props["FogStart"] as? Number)?.toFloat() ?: 220f,
+            fogEnd = (props["FogEnd"] as? Number)?.toFloat() ?: 1400f,
+            exposureCompensation = (props["ExposureCompensation"] as? Number)?.toFloat() ?: 0f,
+            globalShadows = (props["GlobalShadows"] as? Boolean) ?: true
+        )
+        for (child in inst.children) {
+            when (child.className) {
+                "ColorCorrectionEffect" -> if (child.lightEnabled) {
+                    settings.tintColor = child.ccTintColor
+                    settings.saturation = child.ccSaturation
+                    settings.contrast = child.ccContrast
+                    settings.colorBrightness = child.ccBrightness
+                }
+                "BloomEffect" -> if (child.lightEnabled) {
+                    settings.bloomIntensity = child.lightBrightness
+                }
+                "BlurEffect" -> if (child.lightEnabled) {
+                    settings.blurSize = child.blurSize
+                }
+                "SunRaysEffect" -> if (child.lightEnabled) {
+                    settings.sunRaysIntensity = child.sunRaysIntensity
+                    settings.sunRaysSpread = child.sunRaysSpread
+                }
+                "Atmosphere" -> {
+                    settings.atmoDensity = child.atmoDensity
+                    settings.atmoOffset = child.atmoOffset
+                    settings.atmoColor = child.atmoColor
+                    settings.atmoDecay = child.atmoDecay
+                    settings.atmoGlare = child.atmoGlare
+                    settings.atmoHaze = child.atmoHaze
+                }
+                "Sky" -> {
+                    settings.skyBk = child.skyBk
+                    settings.skyDn = child.skyDn
+                    settings.skyFt = child.skyFt
+                    settings.skyLf = child.skyLf
+                    settings.skyRt = child.skyRt
+                    settings.skyUp = child.skyUp
+                }
+            }
+        }
+        return settings
+    }
+
+    private fun parseTimeOfDay(tod: String?): Float? {
+        if (tod.isNullOrBlank()) return null
+        val parts = tod.trim().split(":")
+        if (parts.size < 2) return null
+        val h = parts[0].toFloatOrNull() ?: return null
+        val m = parts[1].toFloatOrNull() ?: 0f
+        val s = parts.getOrNull(2)?.toFloatOrNull() ?: 0f
+        return (h + m / 60f + s / 3600f).coerceIn(0f, 24f)
+    }
+}

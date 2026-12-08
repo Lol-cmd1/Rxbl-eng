@@ -1,0 +1,344 @@
+package com.example.rbx.engine
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import com.example.rbx.model.RbxInstance
+import com.example.rbx.model.RbxPlace
+import com.example.rbx.parser.DecodedMesh
+import com.example.rbx.parser.RobloxMeshDecoder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+data class AssetFetchProgress(
+    val total: Int = 0,
+    val resolved: Int = 0,
+    val active: Boolean = false
+)
+
+/**
+ * Hybrid Asset Delivery & Cache Manager:
+ * 1. Checks user-imported local assets (filesDir/local_assets/<id>*)
+ * 2. Checks persistent disk cache (filesDir/asset_cache/<id>.bin)
+ * 3. Fetches public Roblox asset IDs via HTTPS when online and caches locally
+ * 4. Decodes FileMesh v1-v5, CSGMDL UnionOperation MeshData, and Bitmaps cleanly
+ */
+class RbxAssetManager(private val context: Context) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val httpClient = OkHttpClient.Builder()
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .build()
+
+    private val localAssetsDir: File
+        get() = File(context.filesDir, "local_assets").apply { if (!exists()) mkdirs() }
+
+    private val cacheDir: File
+        get() = File(context.filesDir, "asset_cache").apply { if (!exists()) mkdirs() }
+
+    val dataStoreDir: File
+        get() = File(context.filesDir, "datastore")
+
+    val decodedMeshes = ConcurrentHashMap<String, DecodedMesh>()
+    val decodedBitmaps = ConcurrentHashMap<String, Bitmap>()
+    val decodedAudioFiles = ConcurrentHashMap<String, File>()
+    val unionFallbackChildren = ConcurrentHashMap<String, List<RbxInstance>>()
+    private val failedKeys = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
+
+    private val _progress = MutableStateFlow(AssetFetchProgress())
+    val progress: StateFlow<AssetFetchProgress> = _progress.asStateFlow()
+
+    var onAssetReady: (() -> Unit)? = null
+
+    fun normalizeAssetId(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        // Extract trailing digits from rbxassetid://12345 or https://...?id=12345
+        val regex = Regex("(?:rbxassetid://|[?&]id=)(\\d+)", RegexOption.IGNORE_CASE)
+        regex.find(trimmed)?.groupValues?.getOrNull(1)?.let { return it }
+        if (trimmed.all { it.isDigit() } && trimmed.length >= 4) return trimmed
+        return null
+    }
+
+    fun resolveAudioFile(rawUrl: String): File? {
+        val id = normalizeAssetId(rawUrl) ?: return null
+        decodedAudioFiles[id]?.let { if (it.exists()) return it }
+        val exts = listOf("", ".ogg", ".mp3", ".wav")
+        for (ext in exts) {
+            val f = File(localAssetsDir, "$id$ext")
+            if (f.exists() && f.length() > 0 && isLikelyAudio(f.readBytes().take(16).toByteArray())) {
+                decodedAudioFiles[id] = f
+                return f
+            }
+        }
+        val cached = File(cacheDir, "$id.bin")
+        if (cached.exists() && cached.length() > 0 && isLikelyAudio(cached.readBytes().take(16).toByteArray())) {
+            decodedAudioFiles[id] = cached
+            return cached
+        }
+        return null
+    }
+
+    fun preparePlaceAssets(place: RbxPlace) {
+        // 1. Decode inline MeshData & UnionOperation ChildData immediately
+        for (part in place.allParts) {
+            val meshBytes = part.meshDataBytes
+            if (meshBytes != null && meshBytes.isNotEmpty()) {
+                val decoded = RobloxMeshDecoder.decodeUnionMeshData(meshBytes)
+                    ?: RobloxMeshDecoder.decodeFileMesh(meshBytes)
+                if (decoded != null) {
+                    val key = if (part.className == "UnionOperation" || part.className == "IntersectOperation") {
+                        "csg:${part.id}"
+                    } else {
+                        "mesh:${part.id}"
+                    }
+                    decodedMeshes[key] = decoded
+                }
+            }
+            if ((part.className == "UnionOperation" || part.className == "IntersectOperation") &&
+                !decodedMeshes.containsKey("csg:${part.id}") &&
+                part.childDataBytes != null
+            ) {
+                val children = RobloxMeshDecoder.extractUnionChildParts(part.childDataBytes!!)
+                if (children.isNotEmpty()) {
+                    unionFallbackChildren[part.id] = children
+                }
+            }
+        }
+
+        // 2. Collect unique external asset URLs/IDs across parts, GUI, characters, and sounds
+        val uniqueIds = LinkedHashMap<String, Boolean>() // id -> isAudioLikely
+        for (url in place.referencedAssetUrls) {
+            normalizeAssetId(url)?.let { uniqueIds.putIfAbsent(it, false) }
+        }
+        for (part in place.allParts) {
+            val mUrl = part.resolveEffectiveMeshKey()?.removePrefix("url:")
+            if (!mUrl.isNullOrBlank()) {
+                normalizeAssetId(mUrl)?.let { uniqueIds.putIfAbsent(it, false) }
+            }
+            val tUrl = part.resolveEffectiveTextureId()
+            if (tUrl.isNotBlank()) {
+                normalizeAssetId(tUrl)?.let { uniqueIds.putIfAbsent(it, false) }
+            }
+            part.resolveSurfaceAppearance()?.let { sa ->
+                listOf(sa.textureId, sa.normalMapId, sa.roughnessMapId, sa.metalnessMapId).forEach { pbr ->
+                    if (pbr.isNotBlank()) normalizeAssetId(pbr)?.let { uniqueIds.putIfAbsent(it, false) }
+                }
+            }
+        }
+        listOf(
+            place.lighting.skyBk, place.lighting.skyDn, place.lighting.skyFt,
+            place.lighting.skyLf, place.lighting.skyRt, place.lighting.skyUp
+        ).forEach { skyUrl ->
+            if (skyUrl.isNotBlank()) normalizeAssetId(skyUrl)?.let { uniqueIds.putIfAbsent(it, false) }
+        }
+        for (bt in place.beamsAndTrails) {
+            if (bt.textureId.isNotBlank()) {
+                normalizeAssetId(bt.textureId)?.let { uniqueIds.putIfAbsent(it, false) }
+            }
+        }
+        for (s in place.sounds) {
+            if (s.soundId.isNotBlank()) {
+                normalizeAssetId(s.soundId)?.let { uniqueIds[it] = true }
+            }
+        }
+
+        if (uniqueIds.isEmpty()) return
+
+        _progress.value = AssetFetchProgress(total = uniqueIds.size, resolved = 0, active = true)
+        scope.launch {
+            var done = 0
+            for ((assetId, isAudioHint) in uniqueIds) {
+                if (inFlightKeys.add(assetId)) {
+                    try {
+                        resolveAssetById(assetId, isAudioHint)
+                    } finally {
+                        inFlightKeys.remove(assetId)
+                    }
+                }
+                done++
+                _progress.value = AssetFetchProgress(total = uniqueIds.size, resolved = done, active = done < uniqueIds.size)
+            }
+            onAssetReady?.invoke()
+        }
+    }
+
+    private fun resolveAssetById(assetId: String, isAudioHint: Boolean = false) {
+        if (decodedMeshes.containsKey(assetId) ||
+            decodedBitmaps.containsKey(assetId) ||
+            decodedAudioFiles.containsKey(assetId) ||
+            failedKeys.contains(assetId)
+        ) {
+            return
+        }
+
+        // 1. Check user-imported local assets first
+        val localCandidates = listOf(
+            File(localAssetsDir, assetId),
+            File(localAssetsDir, "$assetId.mesh"),
+            File(localAssetsDir, "$assetId.png"),
+            File(localAssetsDir, "$assetId.jpg"),
+            File(localAssetsDir, "$assetId.ogg"),
+            File(localAssetsDir, "$assetId.mp3"),
+            File(localAssetsDir, "$assetId.wav")
+        )
+        for (f in localCandidates) {
+            if (f.exists() && f.length() > 0) {
+                if (decodeAndStore(assetId, f.readBytes(), f, isAudioHint)) return
+            }
+        }
+
+        // 2. Check persistent disk cache
+        val cached = File(cacheDir, "$assetId.bin")
+        if (cached.exists() && cached.length() > 0) {
+            if (decodeAndStore(assetId, cached.readBytes(), cached, isAudioHint)) return
+        }
+
+        // 3. Fetch from public Roblox AssetDelivery API when online
+        val bytes = fetchFromPublicCdn(assetId)
+        if (bytes != null && bytes.isNotEmpty()) {
+            runCatching { cached.writeBytes(bytes) }
+            if (decodeAndStore(assetId, bytes, cached, isAudioHint)) {
+                onAssetReady?.invoke()
+                return
+            }
+        }
+        failedKeys.add(assetId)
+    }
+
+    private fun fetchFromPublicCdn(assetId: String): ByteArray? {
+        return runCatching {
+            val url = "https://assetdelivery.roblox.com/v1/asset/?id=$assetId"
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Roblox/WinInet")
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                val bodyBytes = resp.body?.bytes() ?: return@runCatching null
+                // Some endpoints return a JSON descriptor with { "location": "https://..." }
+                if (bodyBytes.isNotEmpty() && bodyBytes[0] == '{'.code.toByte()) {
+                    val json = JSONObject(String(bodyBytes))
+                    val loc = json.optString("location")
+                    if (loc.startsWith("http")) {
+                        val cdnReq = Request.Builder().url(loc).build()
+                        httpClient.newCall(cdnReq).execute().use { cdnResp ->
+                            if (cdnResp.isSuccessful) return@runCatching cdnResp.body?.bytes()
+                        }
+                    }
+                    return@runCatching null
+                }
+                bodyBytes
+            }
+        }.getOrNull()
+    }
+
+    private fun decodeAndStore(assetId: String, bytes: ByteArray, fileRef: File?, isAudioHint: Boolean): Boolean {
+        if (RobloxMeshDecoder.isFileMesh(bytes)) {
+            val mesh = RobloxMeshDecoder.decodeFileMesh(bytes)
+            if (mesh != null) {
+                decodedMeshes[assetId] = mesh
+                return true
+            }
+        }
+        if (fileRef != null && (isAudioHint || isLikelyAudio(bytes))) {
+            decodedAudioFiles[assetId] = fileRef
+            return true
+        }
+        // Try Bitmap decode (PNG, JPEG, WebP) downsampled to max 512px
+        val optsBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, optsBounds)
+        if (optsBounds.outWidth > 0 && optsBounds.outHeight > 0) {
+            var sample = 1
+            while ((optsBounds.outWidth / sample) > 512 || (optsBounds.outHeight / sample) > 512) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            if (bmp != null) {
+                decodedBitmaps[assetId] = bmp
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isLikelyAudio(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        // OggS
+        if (b0 == 0x4F && b1 == 0x67 && b2 == 0x67 && b3 == 0x53) return true
+        // RIFF (WAV)
+        if (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) return true
+        // ID3 or MP3 sync
+        if ((b0 == 0x49 && b1 == 0x44 && b2 == 0x33) || (b0 == 0xFF && (b1 and 0xE0) == 0xE0)) return true
+        // fLaC
+        if (b0 == 0x66 && b1 == 0x4C && b2 == 0x61 && b3 == 0x43) return true
+        return false
+    }
+
+    /**
+     * Allows user to import local .mesh / .png / .jpg assets named with their Roblox asset ID.
+     */
+    fun importLocalAsset(uri: Uri): Result<String> = runCatching {
+        var name = "asset"
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) name = c.getString(idx)
+            }
+        }
+        val safeName = name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val dest = File(localAssetsDir, safeName)
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            dest.outputStream().use { out -> input.copyTo(out) }
+        } ?: throw IllegalStateException("Cannot read selected asset file")
+        val idPart = safeName.substringBeforeLast('.')
+        decodedMeshes.remove(idPart)
+        decodedBitmaps.remove(idPart)
+        failedKeys.remove(idPart)
+        safeName
+    }
+
+    fun getLocalAssetCount(): Int = localAssetsDir.listFiles()?.size ?: 0
+    fun getCachedAssetCount(): Int = cacheDir.listFiles()?.size ?: 0
+
+    fun clearCache() {
+        cacheDir.listFiles()?.forEach { it.delete() }
+        decodedMeshes.clear()
+        decodedBitmaps.clear()
+        failedKeys.clear()
+    }
+
+    fun release() {
+        scope.cancel()
+        decodedBitmaps.values.forEach { if (!it.isRecycled) it.recycle() }
+        decodedBitmaps.clear()
+        decodedMeshes.clear()
+    }
+}

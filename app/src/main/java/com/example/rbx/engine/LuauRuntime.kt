@@ -1,0 +1,4819 @@
+package com.example.rbx.engine
+
+import com.example.rbx.model.AvatarRigType
+import com.example.rbx.model.BrickColors
+import com.example.rbx.model.CFrame
+import com.example.rbx.model.Color3
+import com.example.rbx.model.ColorSequence
+import com.example.rbx.model.ColorSequenceKeypoint
+import com.example.rbx.model.EasingDirection
+import com.example.rbx.model.EasingStyle
+import com.example.rbx.model.NormalId
+import com.example.rbx.model.NumberRange
+import com.example.rbx.model.NumberSequence
+import com.example.rbx.model.NumberSequenceKeypoint
+import com.example.rbx.model.PartShape
+import com.example.rbx.model.RbxInstance
+import com.example.rbx.model.RbxMaterial
+import com.example.rbx.model.RbxPlace
+import com.example.rbx.model.TweenInfo
+import com.example.rbx.model.UDim
+import com.example.rbx.model.UDim2
+import com.example.rbx.model.Vec2
+import com.example.rbx.model.Vec3
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Collections
+import java.util.Date
+import java.util.IdentityHashMap
+import java.util.Locale
+import java.util.PriorityQueue
+import java.util.TimeZone
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.resume
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.asin
+import kotlin.math.atan
+import kotlin.math.atan2
+import kotlin.math.ceil
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.floor
+import kotlin.math.ln
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
+import kotlin.math.round
+import kotlin.math.sign
+import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tan
+import kotlin.random.Random
+
+data class ConsoleEntry(
+    val id: Long,
+    val level: Level,
+    val source: String,
+    val message: String
+) {
+    enum class Level { INFO, WARN, ERROR }
+}
+
+data class BoundContextAction(
+    val name: String,
+    var title: String,
+    val createTouchButton: Boolean,
+    var position: UDim2? = null,
+    val callback: suspend (List<Any?>) -> Any?
+)
+
+/**
+ * Sandboxed pure-Kotlin Luau/Lua-subset coroutine interpreter for executing Roblox place scripts live.
+ */
+class LuauRuntime(
+    private val place: RbxPlace,
+    private val physics: PhysicsWorld,
+    private val onConsoleLog: (ConsoleEntry.Level, String, String) -> Unit,
+    private val onLeaderstatsChanged: (Map<String, String>) -> Unit = {},
+    private val audioEngine: RbxAudioEngine? = null,
+    private val onGuiChanged: () -> Unit = {},
+    private val onToolsChanged: () -> Unit = {},
+    private val onEmitParticles: (RbxInstance, Int) -> Unit = { _, _ -> },
+    dataStoreDir: File? = null,
+    private val onContextActionsChanged: () -> Unit = {}
+) {
+
+    private val immediateDispatcher = object : CoroutineDispatcher() {
+        override fun dispatch(context: CoroutineContext, block: Runnable) = block.run()
+    }
+    private val scope = CoroutineScope(SupervisorJob() + immediateDispatcher)
+
+    private var simTime = 0.0
+    private var opsBudget = 0
+
+    private data class WakeEntry(val wakeTime: Double, val cont: CancellableContinuation<Double>) : Comparable<WakeEntry> {
+        override fun compareTo(other: WakeEntry): Int = wakeTime.compareTo(other.wakeTime)
+    }
+
+    private data class DebrisEntry(val destroyTime: Double, val target: RbxInstance) : Comparable<DebrisEntry> {
+        override fun compareTo(other: DebrisEntry): Int = destroyTime.compareTo(other.destroyTime)
+    }
+
+    private val sleepQueue = PriorityQueue<WakeEntry>()
+    private val debrisQueue = PriorityQueue<DebrisEntry>()
+    private val sharedG = mutableMapOf<Any?, Any?>()
+    private val sharedTable = mutableMapOf<Any?, Any?>()
+    private val frozenTables: MutableSet<Any> = Collections.newSetFromMap(IdentityHashMap())
+
+    private class SignalEntry(
+        val fn: suspend (List<Any?>) -> Any?,
+        val once: Boolean = false,
+        var active: Boolean = true
+    )
+
+    private class ConnectionProxy(
+        private val entry: SignalEntry,
+        private val backing: MutableList<SignalEntry>
+    ) {
+        val connected: Boolean get() = entry.active
+        fun disconnect() {
+            entry.active = false
+            backing.remove(entry)
+        }
+    }
+
+    private data class WaitForChildEntry(
+        val childName: String,
+        val cont: CancellableContinuation<RbxInstance?>
+    )
+
+    private val heartbeatListeners = mutableListOf<SignalEntry>()
+    private val touchedListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val guiClickListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val promptListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val clickDetectorListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val toolEquippedListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val toolUnequippedListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val toolActivatedListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val remoteServerEventListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val remoteClientEventListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val remoteServerInvokeHandlers = HashMap<String, suspend (List<Any?>) -> Any?>()
+    private val bindableEventListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val bindableInvokeHandlers = HashMap<String, suspend (List<Any?>) -> Any?>()
+    private val childAddedListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val childRemovedListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val descendantAddedListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val propChangedListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val attrChangedListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val waitForChildQueue = HashMap<String, MutableList<WaitForChildEntry>>()
+    private val uisJumpRequestListeners = mutableListOf<SignalEntry>()
+    private val uisInputBeganListeners = mutableListOf<SignalEntry>()
+    private val playerAddedListeners = mutableListOf<SignalEntry>()
+    private val playerRemovingListeners = mutableListOf<SignalEntry>()
+    private val characterAddedListeners = mutableListOf<SignalEntry>()
+    private val humanoidDiedListeners = mutableListOf<SignalEntry>()
+
+    private val localPlayerInstance = RbxInstance("PLAYER_1", "Player", "Builder")
+    private val playerGuiFolder = RbxInstance("PLAYER_GUI_1", "PlayerGui", "PlayerGui").also {
+        localPlayerInstance.addChild(it)
+    }
+    private val backpackFolder = RbxInstance("BACKPACK_1", "Backpack", "Backpack").also {
+        localPlayerInstance.addChild(it)
+    }
+    private val playerScriptsFolder = RbxInstance("PLAYER_SCRIPTS_1", "PlayerScripts", "PlayerScripts").also {
+        localPlayerInstance.addChild(it)
+    }
+    val playerGui: RbxInstance get() = playerGuiFolder
+    val backpack: RbxInstance get() = backpackFolder
+    val ownedTools = mutableListOf<RbxInstance>()
+    var equippedTool: RbxInstance? = null
+        private set
+
+    private val moduleCache = HashMap<String, Any?>()
+    private val requiringModules = HashSet<String>()
+    private val metatables = IdentityHashMap<Any, MutableMap<Any?, Any?>>()
+    private val activeTweens = mutableListOf<TweenProxy>()
+    private val dataStoreManager = LuauDataStoreManager(dataStoreDir)
+    private val collectionAddedListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val collectionRemovedListeners = HashMap<String, MutableList<SignalEntry>>()
+    val boundContextActions = LinkedHashMap<String, BoundContextAction>()
+    private val ownedGamePasses = HashSet<Long>()
+    private var processReceiptHandler: (suspend (List<Any?>) -> Any?)? = null
+    private val promptGamePassFinishedListeners = mutableListOf<SignalEntry>()
+    private val promptProductFinishedListeners = mutableListOf<SignalEntry>()
+    private val textBoxFocusedListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val textBoxFocusLostListeners = HashMap<String, MutableList<SignalEntry>>()
+    private val coroutineStack = ArrayDeque<CoroutineProxy>()
+    private var humanoidWasDead = false
+    private val animationEngine = AnimationEngine()
+    private val localAvatarAnimatorInstance = RbxInstance("AVATAR_ANIMATOR_1", "Animator", "Animator")
+    private val trackProxyMap = IdentityHashMap<AnimationTrackState, AnimationTrackProxy>()
+
+    private val avatarHumanoidProxy = HumanoidProxy()
+    private val currentCameraProxy = CameraProxy()
+
+    inner class HumanoidProxy
+    inner class CameraProxy {
+        var fieldOfView: Float = 70f
+        var viewportWidth: Float = 1280f
+        var viewportHeight: Float = 720f
+        var customCFrame: CFrame? = null
+        fun effectiveCFrame(): CFrame = customCFrame ?: CFrame.lookAt(
+            physics.avatarPos + Vec3(0f, 3f, 12f),
+            physics.avatarPos + Vec3(0f, 1.5f, 0f)
+        )
+    }
+
+    private class CoroutineProxy(val fn: Any?, var job: Job? = null) {
+        var status: String = "suspended"
+        var callerCont: CancellableContinuation<List<Any?>>? = null
+        var yieldCont: CancellableContinuation<List<Any?>>? = null
+    }
+
+    private fun syncLeaderstatsIfNeeded() {
+        val ls = localPlayerInstance.findFirstChild("leaderstats") ?: return
+        val map = LinkedHashMap<String, String>()
+        for (c in ls.children) {
+            val v = c.valueData
+            val str = when (v) {
+                is Double -> if (v % 1.0 == 0.0) v.toLong().toString() else v.toString()
+                null -> "0"
+                else -> v.toString()
+            }
+            map[c.name] = str
+        }
+        onLeaderstatsChanged(map)
+    }
+
+    private fun isDescendantOf(inst: RbxInstance?, ancestor: RbxInstance?): Boolean {
+        if (inst == null || ancestor == null) return false
+        var cur = inst.parent
+        while (cur != null) {
+            if (cur === ancestor) return true
+            cur = cur.parent
+        }
+        return false
+    }
+
+    private fun runScriptInstance(script: RbxInstance) {
+        if (script.scriptDisabled) return
+        if (script.scriptSource.isBlank()) {
+            val bc = script.scriptBytecode
+            if (bc != null) {
+                val summary = LuauBytecodeInspector.inspect(bc)
+                val info = if (summary != null) {
+                    "Compiled Luau bytecode v${summary.version} (${summary.stringCount} strings); source stripped by Studio"
+                } else {
+                    "Binary Luau bytecode blob (${bc.size} bytes) without embedded source"
+                }
+                onConsoleLog(ConsoleEntry.Level.WARN, script.name, info)
+            }
+            return
+        }
+        val scriptName = script.name
+        scope.launch {
+            try {
+                opsBudget = 0
+                val stmts = Parser(Lexer(script.scriptSource).tokenize()).parseBlock()
+                val env = createRootEnv(script)
+                evalBlock(stmts, env)
+            } catch (_: BreakException) {
+                // ignore
+            } catch (_: ContinueException) {
+                // ignore
+            } catch (_: ReturnException) {
+                // top-level return
+            } catch (e: Exception) {
+                onConsoleLog(ConsoleEntry.Level.ERROR, scriptName, e.message ?: "Runtime error")
+            }
+        }
+    }
+
+    fun startAllScripts() {
+        playerGuiFolder.children.clear()
+        place.starterGui?.children?.forEach { child ->
+            playerGuiFolder.addChild(child.deepClone("_PG"))
+        }
+        onGuiChanged()
+
+        backpackFolder.children.clear()
+        ownedTools.clear()
+        equippedTool = null
+        place.starterPack?.children?.forEach { child ->
+            val cloned = child.deepClone("_BP")
+            backpackFolder.addChild(cloned)
+            if (cloned.className == "Tool") {
+                ownedTools.add(cloned)
+            }
+        }
+        onToolsChanged()
+
+        playerScriptsFolder.children.clear()
+        place.starterPlayer?.findFirstChild("StarterPlayerScripts")?.children?.forEach { child ->
+            playerScriptsFolder.addChild(child.deepClone("_PS"))
+        }
+
+        physics.onPartTouched = { part ->
+            val parentTool = part.parent?.takeIf { it.className == "Tool" && isDescendantOf(it, place.workspace) }
+            if (parentTool != null && part.name == "Handle") {
+                pickupWorldTool(parentTool)
+            }
+            val listeners = touchedListeners[part.id]
+            if (!listeners.isNullOrEmpty()) {
+                val hitProxy = CharacterHitPartProxy(part, CharacterModelProxy())
+                dispatchSignalList(listeners, listOf(hitProxy), part.name)
+            }
+        }
+
+        for (script in place.scripts) {
+            // StarterGui, StarterPack, StarterPlayerScripts execute from cloned player containers
+            if (isDescendantOf(script, place.starterGui) ||
+                isDescendantOf(script, place.starterPack) ||
+                isDescendantOf(script, place.starterPlayer)
+            ) continue
+            runScriptInstance(script)
+        }
+
+        for (node in playerScriptsFolder.getDescendants()) {
+            if (node.className == "LocalScript" || node.className == "Script") {
+                runScriptInstance(node)
+            }
+        }
+
+        for (node in playerGuiFolder.getDescendants()) {
+            if (node.className == "LocalScript" || node.className == "Script") {
+                runScriptInstance(node)
+            }
+        }
+
+        for (node in backpackFolder.getDescendants()) {
+            if (node.className == "LocalScript" || node.className == "Script") {
+                runScriptInstance(node)
+            }
+        }
+
+        // Fire Players.PlayerAdded and CharacterAdded for LocalPlayer after scripts connect listeners
+        if (playerAddedListeners.isNotEmpty()) {
+            dispatchSignalList(playerAddedListeners, listOf(localPlayerInstance), "Players")
+        }
+        if (characterAddedListeners.isNotEmpty()) {
+            dispatchSignalList(characterAddedListeners, listOf(CharacterModelProxy()), "Player")
+        }
+    }
+
+    fun equipOrToggleTool(toolId: String) {
+        if (equippedTool?.id == toolId) {
+            unequipTools()
+            return
+        }
+        val target = ownedTools.firstOrNull { it.id == toolId } ?: return
+        unequipTools()
+        backpackFolder.children.remove(target)
+        equippedTool = target
+        physics.equippedTool = target
+        onToolsChanged()
+        dispatchSignalList(toolEquippedListeners[target.id], listOf(MouseProxy), target.name)
+    }
+
+    fun unequipTools() {
+        val current = equippedTool ?: return
+        equippedTool = null
+        physics.equippedTool = null
+        if (current !in backpackFolder.children) {
+            backpackFolder.addChild(current)
+        }
+        onToolsChanged()
+        dispatchSignalList(toolUnequippedListeners[current.id], emptyList(), current.name)
+    }
+
+    fun activateEquippedTool() {
+        val current = equippedTool ?: return
+        physics.triggerToolSwing()
+        dispatchSignalList(toolActivatedListeners[current.id], emptyList(), current.name)
+    }
+
+    fun pickupWorldTool(tool: RbxInstance) {
+        if (tool in ownedTools) return
+        tool.parent?.children?.remove(tool)
+        for (d in tool.getDescendants()) {
+            if (d.isBasePart) place.allParts.remove(d)
+        }
+        backpackFolder.addChild(tool)
+        ownedTools.add(tool)
+        onToolsChanged()
+        for (d in tool.getDescendants()) {
+            if (d.className == "LocalScript" || d.className == "Script") {
+                runScriptInstance(d)
+            }
+        }
+    }
+
+    private fun findInstanceById(id: String): RbxInstance? {
+        if (localAvatarAnimatorInstance.id == id) return localAvatarAnimatorInstance
+        playerGuiFolder.getDescendants().firstOrNull { it.id == id }?.let { return it }
+        backpackFolder.getDescendants().firstOrNull { it.id == id }?.let { return it }
+        localPlayerInstance.getDescendants().firstOrNull { it.id == id }?.let { return it }
+        return place.root.getDescendants().firstOrNull { it.id == id }
+    }
+
+    fun fireGuiButtonClick(guiId: String) {
+        dispatchSignalList(guiClickListeners[guiId], emptyList(), "PlayerGui")
+        onGuiChanged()
+    }
+
+    fun fireTextBoxFocused(guiId: String) {
+        val tb = findInstanceById(guiId)
+        if (tb != null && tb.clearTextOnFocus && tb.textEditable && tb.labelText.isNotEmpty()) {
+            tb.labelText = ""
+            dispatchSignalList(propChangedListeners["$guiId:Text"], emptyList(), tb.name)
+            onGuiChanged()
+        }
+        dispatchSignalList(textBoxFocusedListeners[guiId], emptyList(), tb?.name ?: "TextBox")
+    }
+
+    fun updateTextBoxText(guiId: String, newText: String) {
+        val tb = findInstanceById(guiId) ?: return
+        if (!tb.textEditable) return
+        if (tb.labelText != newText) {
+            tb.labelText = newText
+            dispatchSignalList(propChangedListeners["$guiId:Text"], emptyList(), tb.name)
+            onGuiChanged()
+        }
+    }
+
+    fun fireTextBoxFocusLost(guiId: String, enterPressed: Boolean) {
+        val tb = findInstanceById(guiId)
+        dispatchSignalList(
+            textBoxFocusLostListeners[guiId],
+            listOf(enterPressed, null),
+            tb?.name ?: "TextBox"
+        )
+    }
+
+    fun fireProximityPrompt(promptId: String) {
+        dispatchSignalList(promptListeners[promptId], listOf(localPlayerInstance), "ProximityPrompt")
+    }
+
+    fun fireClickDetector(detectorId: String) {
+        dispatchSignalList(clickDetectorListeners[detectorId], listOf(localPlayerInstance), "ClickDetector")
+    }
+
+    fun fireJumpRequest() {
+        dispatchSignalList(uisJumpRequestListeners, emptyList(), "UserInputService")
+    }
+
+    fun fireContextAction(actionName: String, state: String = "Begin") {
+        val action = boundContextActions[actionName] ?: return
+        scope.launch {
+            try {
+                opsBudget = 0
+                action.callback(listOf(actionName, state, mutableMapOf<Any?, Any?>("UserInputType" to "Touch")))
+            } catch (e: Exception) {
+                onConsoleLog(ConsoleEntry.Level.ERROR, "ContextActionService", e.message ?: "Context action error")
+            }
+        }
+    }
+
+    private fun dispatchSignalList(list: MutableList<SignalEntry>?, args: List<Any?>, source: String) {
+        if (list.isNullOrEmpty()) return
+        val copy = list.toList()
+        for (entry in copy) {
+            if (!entry.active) continue
+            if (entry.once) {
+                entry.active = false
+                list.remove(entry)
+            }
+            scope.launch {
+                try {
+                    opsBudget = 0
+                    entry.fn(args)
+                } catch (e: Exception) {
+                    onConsoleLog(ConsoleEntry.Level.ERROR, source, e.message ?: "Callback error")
+                }
+            }
+        }
+    }
+
+    fun step(dt: Float) {
+        simTime += dt
+        opsBudget = 0
+
+        // Detect Humanoid Died / Respawn state transitions
+        val deadNow = physics.health <= 0f
+        if (deadNow && !humanoidWasDead) {
+            humanoidWasDead = true
+            dispatchSignalList(humanoidDiedListeners, emptyList(), "Humanoid")
+        } else if (!deadNow && humanoidWasDead) {
+            humanoidWasDead = false
+            dispatchSignalList(characterAddedListeners, listOf(CharacterModelProxy()), "Player")
+        }
+
+        // Resume sleeping task.wait() / wait() coroutines
+        while (sleepQueue.isNotEmpty() && sleepQueue.peek()!!.wakeTime <= simTime) {
+            val item = sleepQueue.poll()!!
+            if (item.cont.isActive) {
+                item.cont.resume(dt.toDouble())
+            }
+        }
+
+        // Step active TweenService tweens
+        if (activeTweens.isNotEmpty()) {
+            val copy = activeTweens.toList()
+            for (tween in copy) {
+                if (tween.step(dt)) {
+                    activeTweens.remove(tween)
+                    dispatchSignalList(tween.completedListeners, listOf(tween.playbackState), "TweenService")
+                }
+            }
+        }
+
+        // Step AnimationEngine tracks & sync avatar limb pose overrides
+        animationEngine.step(dt, avatarHumanoid = null, avatarAnimator = localAvatarAnimatorInstance)
+        physics.avatarPoseOverrides = animationEngine.activeAvatarPoseOverrides
+
+        // Drain scheduled Debris:AddItem removals
+        while (debrisQueue.isNotEmpty() && debrisQueue.peek()!!.destroyTime <= simTime) {
+            val expired = debrisQueue.poll()!!
+            if (expired.target.parent != null) {
+                destroyRbxInstance(expired.target)
+            }
+        }
+
+        // Fire RunService.Heartbeat listeners
+        if (heartbeatListeners.isNotEmpty()) {
+            dispatchSignalList(heartbeatListeners, listOf(dt.toDouble()), "Heartbeat")
+        }
+    }
+
+    fun stop() {
+        scope.cancel()
+        sleepQueue.clear()
+        debrisQueue.clear()
+        sharedG.clear()
+        sharedTable.clear()
+        frozenTables.clear()
+        heartbeatListeners.clear()
+        touchedListeners.clear()
+        guiClickListeners.clear()
+        promptListeners.clear()
+        clickDetectorListeners.clear()
+        toolEquippedListeners.clear()
+        toolUnequippedListeners.clear()
+        toolActivatedListeners.clear()
+        remoteServerEventListeners.clear()
+        remoteClientEventListeners.clear()
+        remoteServerInvokeHandlers.clear()
+        bindableEventListeners.clear()
+        bindableInvokeHandlers.clear()
+        childAddedListeners.clear()
+        childRemovedListeners.clear()
+        descendantAddedListeners.clear()
+        propChangedListeners.clear()
+        attrChangedListeners.clear()
+        waitForChildQueue.clear()
+        uisJumpRequestListeners.clear()
+        uisInputBeganListeners.clear()
+        playerAddedListeners.clear()
+        playerRemovingListeners.clear()
+        characterAddedListeners.clear()
+        humanoidDiedListeners.clear()
+        activeTweens.clear()
+        moduleCache.clear()
+        requiringModules.clear()
+        collectionAddedListeners.clear()
+        collectionRemovedListeners.clear()
+        boundContextActions.clear()
+        onContextActionsChanged()
+        promptGamePassFinishedListeners.clear()
+        promptProductFinishedListeners.clear()
+        textBoxFocusedListeners.clear()
+        textBoxFocusLostListeners.clear()
+        animationEngine.clear()
+        trackProxyMap.clear()
+        physics.avatarPoseOverrides = emptyMap()
+        coroutineStack.clear()
+    }
+
+    // ---- Environment & Roblox API Bindings ----
+
+    private class Env(val parent: Env? = null) {
+        val vars = HashMap<String, Any?>()
+        var varargs: List<Any?>? = null
+        fun get(name: String): Any? =
+            if (vars.containsKey(name)) vars[name] else parent?.get(name)
+
+        fun lookupVarargs(): List<Any?> = varargs ?: parent?.lookupVarargs() ?: emptyList()
+
+        fun set(name: String, value: Any?) {
+            var cur: Env? = this
+            while (cur != null) {
+                if (cur.vars.containsKey(name)) {
+                    cur.vars[name] = value
+                    return
+                }
+                cur = cur.parent
+            }
+            // Global assignment falls back to root env
+            var root = this
+            while (root.parent != null) root = root.parent
+            root.vars[name] = value
+        }
+
+        fun defineLocal(name: String, value: Any?) {
+            vars[name] = value
+        }
+    }
+
+    private data class CharacterHitPartProxy(
+        val touchedPart: RbxInstance,
+        val parentModel: CharacterModelProxy
+    )
+
+    private inner class CharacterModelProxy {
+        val name = "Player1"
+        fun findFirstChild(n: String): Any? = if (n == "Humanoid") avatarHumanoidProxy else null
+    }
+
+    private data class ScriptFn(
+        val params: List<String>,
+        val hasVarargs: Boolean,
+        val body: List<Stmt>,
+        val closure: Env
+    )
+
+    private class NativeFn(val fn: suspend (List<Any?>) -> Any?)
+    private data class MultiReturn(val values: List<Any?>)
+
+    private object RunServiceProxy
+    private object LightingServiceProxy
+    private object PlayersServiceProxy
+    private object TweenServiceProxy
+    private object UserInputServiceProxy
+    private object CollectionServiceProxy
+    private object DebrisServiceProxy
+    private object ContextActionServiceProxy
+    private object PathfindingServiceProxy
+    private object DataStoreServiceProxy
+    private object MarketplaceServiceProxy
+    private object HttpServiceProxy
+    private object ContentProviderProxy
+    private object MouseProxy
+    private data class DataStoreProxy(val storeName: String)
+    private class PathProxy(
+        val agentRadius: Float = 2.0f,
+        val canJump: Boolean = true
+    ) {
+        var status: String = "Success"
+        var waypoints: List<LuauPathfinder.Waypoint> = emptyList()
+    }
+    private data class RaycastParamsProxy(
+        var filterList: MutableList<RbxInstance> = mutableListOf(),
+        var isInclude: Boolean = false
+    )
+    private data class OverlapParamsProxy(
+        var filterList: MutableList<RbxInstance> = mutableListOf(),
+        var isInclude: Boolean = false,
+        var maxParts: Int = 0
+    )
+    private data class DateTimeProxy(val millis: Long)
+    private class TaskHandle(var job: Job? = null)
+    private inner class AnimationTrackProxy(val state: AnimationTrackState) {
+        val stoppedListeners = mutableListOf<SignalEntry>()
+        val didLoopListeners = mutableListOf<SignalEntry>()
+        val keyframeReachedListeners = mutableListOf<SignalEntry>()
+        val markerReachedListeners = HashMap<String, MutableList<SignalEntry>>()
+
+        init {
+            state.stoppedListeners.add {
+                dispatchSignalList(stoppedListeners, emptyList(), "AnimationTrack")
+            }
+            state.didLoopListeners.add {
+                dispatchSignalList(didLoopListeners, emptyList(), "AnimationTrack")
+            }
+            state.keyframeReachedListeners.add { kfName ->
+                dispatchSignalList(keyframeReachedListeners, listOf(kfName), "AnimationTrack")
+            }
+        }
+
+        fun getMarkerSignal(markerName: String): SignalProxy {
+            val list = markerReachedListeners.getOrPut(markerName) {
+                state.markerReachedListeners.getOrPut(markerName) { mutableListOf() }.add { param ->
+                    dispatchSignalList(markerReachedListeners[markerName], listOf(param), "AnimationTrack")
+                }
+                mutableListOf()
+            }
+            return SignalProxy(list)
+        }
+    }
+
+    private fun getOrCreateTrackProxy(state: AnimationTrackState): AnimationTrackProxy {
+        return trackProxyMap.getOrPut(state) { AnimationTrackProxy(state) }
+    }
+
+    private fun pageLayoutChildren(pageLayout: RbxInstance): List<RbxInstance> {
+        val p = pageLayout.parent ?: return emptyList()
+        return p.children
+            .filter {
+                it.isGuiElement &&
+                    !it.className.startsWith("UI") &&
+                    it.className !in setOf("ScreenGui", "BillboardGui", "SurfaceGui")
+            }
+            .sortedWith(compareBy<RbxInstance> { it.layoutOrder }.thenBy { it.zIndex })
+    }
+
+    private inner class SignalProxy(private val list: MutableList<SignalEntry>) {
+        fun connect(fn: suspend (List<Any?>) -> Any?, once: Boolean = false): ConnectionProxy {
+            val entry = SignalEntry(fn = fn, once = once)
+            list.add(entry)
+            return ConnectionProxy(entry, list)
+        }
+        suspend fun awaitNext(): Any? {
+            val args = suspendCancellableCoroutine<List<Any?>> { cont ->
+                val entry = SignalEntry(
+                    fn = { firedArgs ->
+                        if (cont.isActive) cont.resume(firedArgs)
+                        null
+                    },
+                    once = true
+                )
+                list.add(entry)
+            }
+            return when (args.size) {
+                0 -> null
+                1 -> args[0]
+                else -> MultiReturn(args)
+            }
+        }
+    }
+
+    private inner class TweenProxy(
+        val target: RbxInstance,
+        val info: TweenInfo,
+        val goals: Map<String, Any?>
+    ) {
+        var playbackState: String = "Begin"
+        val completedListeners = mutableListOf<SignalEntry>()
+        private var elapsed = 0f
+        private var delayLeft = info.delayTime
+        private var currentRepeat = 0
+        private var reversing = false
+        private val startValues = HashMap<String, Any?>()
+
+        fun play() {
+            captureStartValues()
+            elapsed = 0f
+            delayLeft = info.delayTime
+            currentRepeat = 0
+            reversing = false
+            playbackState = "Playing"
+            activeTweens.removeAll { it.target === target }
+            activeTweens.add(this)
+        }
+
+        fun cancel() {
+            playbackState = "Cancelled"
+            activeTweens.remove(this)
+            dispatchSignalList(completedListeners, listOf("Cancelled"), "TweenService")
+        }
+
+        fun pause() {
+            playbackState = "Paused"
+            activeTweens.remove(this)
+        }
+
+        private fun captureStartValues() {
+            startValues.clear()
+            for (k in goals.keys) {
+                startValues[k] = when (k) {
+                    "Position" -> if (target.isGuiElement) target.guiPosition else target.cframe.position
+                    "CFrame" -> target.cframe
+                    "Size" -> if (target.isGuiElement) target.guiSize else target.size
+                    "Color" -> target.color
+                    "Transparency" -> target.transparency.toDouble()
+                    "BackgroundColor3" -> target.backgroundColor
+                    "BackgroundTransparency" -> target.backgroundTransparency.toDouble()
+                    "TextColor3" -> target.textColor
+                    else -> null
+                }
+            }
+        }
+
+        fun step(dt: Float): Boolean {
+            if (playbackState != "Playing") return true
+            if (delayLeft > 0f) {
+                delayLeft -= dt
+                return false
+            }
+            val dur = info.time.coerceAtLeast(0.016f)
+            elapsed += dt
+            var rawT = (elapsed / dur).coerceIn(0f, 1f)
+            if (reversing) rawT = 1f - rawT
+            val eased = LuauTweenHelper.applyEasing(rawT, info.easingStyle, info.easingDirection)
+
+            var guiDirty = false
+            for ((k, goal) in goals) {
+                val start = startValues[k] ?: continue
+                when {
+                    k == "Position" && start is Vec3 && goal is Vec3 ->
+                        target.cframe = target.cframe.copy(position = LuauTweenHelper.lerpVec3(start, goal, eased))
+                    k == "Position" && start is UDim2 && goal is UDim2 -> {
+                        target.guiPosition = LuauTweenHelper.lerpUDim2(start, goal, eased)
+                        guiDirty = true
+                    }
+                    k == "CFrame" && start is CFrame && goal is CFrame ->
+                        target.cframe = LuauTweenHelper.lerpCFrame(start, goal, eased)
+                    k == "Size" && start is Vec3 && goal is Vec3 ->
+                        target.size = LuauTweenHelper.lerpVec3(start, goal, eased)
+                    k == "Size" && start is UDim2 && goal is UDim2 -> {
+                        target.guiSize = LuauTweenHelper.lerpUDim2(start, goal, eased)
+                        guiDirty = true
+                    }
+                    k == "Color" && start is Color3 && goal is Color3 ->
+                        target.color = LuauTweenHelper.lerpColor3(start, goal, eased)
+                    k == "Transparency" && start is Number && goal is Number ->
+                        target.transparency = (start.toFloat() + (goal.toFloat() - start.toFloat()) * eased).coerceIn(0f, 1f)
+                    k == "BackgroundColor3" && start is Color3 && goal is Color3 -> {
+                        target.backgroundColor = LuauTweenHelper.lerpColor3(start, goal, eased)
+                        guiDirty = true
+                    }
+                    k == "BackgroundTransparency" && start is Number && goal is Number -> {
+                        target.backgroundTransparency = (start.toFloat() + (goal.toFloat() - start.toFloat()) * eased).coerceIn(0f, 1f)
+                        guiDirty = true
+                    }
+                    k == "TextColor3" && start is Color3 && goal is Color3 -> {
+                        target.textColor = LuauTweenHelper.lerpColor3(start, goal, eased)
+                        guiDirty = true
+                    }
+                }
+            }
+            if (guiDirty) onGuiChanged()
+
+            if (elapsed >= dur) {
+                if (info.reverses && !reversing) {
+                    reversing = true
+                    elapsed = 0f
+                    return false
+                }
+                if (info.repeatCount < 0 || currentRepeat < info.repeatCount) {
+                    currentRepeat++
+                    reversing = false
+                    elapsed = 0f
+                    return false
+                }
+                playbackState = "Completed"
+                return true
+            }
+            return false
+        }
+    }
+
+    private suspend fun requireModule(mod: Any?): Any? {
+        val inst = mod as? RbxInstance ?: throw IllegalArgumentException("require expects a ModuleScript")
+        moduleCache[inst.id]?.let { return it }
+        if (inst.id in requiringModules) {
+            throw IllegalStateException("Cyclic ModuleScript require on '${inst.name}'")
+        }
+        requiringModules.add(inst.id)
+        try {
+            if (inst.scriptSource.isBlank()) {
+                val empty = mutableMapOf<Any?, Any?>()
+                moduleCache[inst.id] = empty
+                return empty
+            }
+            opsBudget = 0
+            val stmts = Parser(Lexer(inst.scriptSource).tokenize()).parseBlock()
+            val env = createRootEnv(inst)
+            var exported: Any? = null
+            try {
+                evalBlock(stmts, env)
+            } catch (ret: ReturnException) {
+                exported = ret.value
+            } catch (_: BreakException) {
+            } catch (_: ContinueException) {
+            }
+            moduleCache[inst.id] = exported
+            return exported
+        } finally {
+            requiringModules.remove(inst.id)
+        }
+    }
+
+    private fun luaArrayLen(tbl: Map<*, *>): Int {
+        var i = 1
+        while (tbl.containsKey(i.toDouble()) && tbl[i.toDouble()] != null) i++
+        return i - 1
+    }
+
+    private fun buildDateTable(millis: Long, utc: Boolean): MutableMap<Any?, Any?> {
+        val cal = java.util.Calendar.getInstance(
+            if (utc) TimeZone.getTimeZone("UTC") else TimeZone.getDefault(),
+            Locale.US
+        )
+        cal.timeInMillis = millis
+        return mutableMapOf<Any?, Any?>(
+            "year" to cal.get(java.util.Calendar.YEAR).toDouble(),
+            "month" to (cal.get(java.util.Calendar.MONTH) + 1).toDouble(),
+            "day" to cal.get(java.util.Calendar.DAY_OF_MONTH).toDouble(),
+            "hour" to cal.get(java.util.Calendar.HOUR_OF_DAY).toDouble(),
+            "min" to cal.get(java.util.Calendar.MINUTE).toDouble(),
+            "sec" to cal.get(java.util.Calendar.SECOND).toDouble(),
+            "wday" to cal.get(java.util.Calendar.DAY_OF_WEEK).toDouble(),
+            "yday" to cal.get(java.util.Calendar.DAY_OF_YEAR).toDouble(),
+            "isdst" to (cal.get(java.util.Calendar.DST_OFFSET) != 0)
+        )
+    }
+
+    private fun createRootEnv(scriptInst: RbxInstance): Env {
+        val env = Env()
+        val sName = scriptInst.name
+
+        env.defineLocal("script", scriptInst)
+        env.defineLocal("game", place.root)
+        env.defineLocal("workspace", place.workspace)
+        env.defineLocal("Workspace", place.workspace)
+        env.defineLocal("_G", sharedG)
+        env.defineLocal("shared", sharedTable)
+
+        env.defineLocal("print", NativeFn { args ->
+            onConsoleLog(ConsoleEntry.Level.INFO, sName, args.map { luaToStringMeta(it) }.joinToString(" "))
+            null
+        })
+        env.defineLocal("warn", NativeFn { args ->
+            onConsoleLog(ConsoleEntry.Level.WARN, sName, args.map { luaToStringMeta(it) }.joinToString(" "))
+            null
+        })
+        env.defineLocal("tostring", NativeFn { args -> luaToStringMeta(args.firstOrNull()) })
+        env.defineLocal("tonumber", NativeFn { args ->
+            val v = args.getOrNull(0)
+            val base = (args.getOrNull(1) as? Number)?.toInt()
+            when {
+                base != null && v is String && base in 2..36 -> v.trim().toLongOrNull(base)?.toDouble()
+                v is Number -> v.toDouble()
+                v is String -> v.trim().toDoubleOrNull()
+                else -> null
+            }
+        })
+        env.defineLocal("type", NativeFn { args ->
+            when (args.firstOrNull()) {
+                null -> "nil"
+                is Number -> "number"
+                is Boolean -> "boolean"
+                is String -> "string"
+                is MutableMap<*, *>, is Map<*, *> -> "table"
+                is ScriptFn, is NativeFn -> "function"
+                is CoroutineProxy, is TaskHandle -> "thread"
+                else -> "userdata"
+            }
+        })
+        env.defineLocal("typeof", NativeFn { args ->
+            when (args.firstOrNull()) {
+                null -> "nil"
+                is Number -> "number"
+                is Boolean -> "boolean"
+                is String -> "string"
+                is Map<*, *> -> "table"
+                is ScriptFn, is NativeFn -> "function"
+                is CoroutineProxy, is TaskHandle -> "thread"
+                is Vec3 -> "Vector3"
+                is Vec2 -> "Vector2"
+                is CFrame -> "CFrame"
+                is Color3 -> "Color3"
+                is UDim -> "UDim"
+                is UDim2 -> "UDim2"
+                is TweenInfo -> "TweenInfo"
+                is ColorSequence -> "ColorSequence"
+                is ColorSequenceKeypoint -> "ColorSequenceKeypoint"
+                is NumberSequence -> "NumberSequence"
+                is NumberSequenceKeypoint -> "NumberSequenceKeypoint"
+                is NumberRange -> "NumberRange"
+                is RaycastParamsProxy -> "RaycastParams"
+                is OverlapParamsProxy -> "OverlapParams"
+                is RaycastResult -> "RaycastResult"
+                is SignalProxy -> "RBXScriptSignal"
+                is ConnectionProxy -> "RBXScriptConnection"
+                is DateTimeProxy -> "DateTime"
+                is AnimationTrackProxy, is RbxInstance, is CharacterModelProxy, is CharacterHitPartProxy, is HumanoidProxy, is CameraProxy -> "Instance"
+                is RbxMaterial, is PartShape, is AvatarRigType, is EasingStyle, is EasingDirection, is NormalId -> "EnumItem"
+                else -> "userdata"
+            }
+        })
+        env.defineLocal("tick", NativeFn { System.currentTimeMillis() / 1000.0 })
+        env.defineLocal("time", NativeFn { simTime })
+        env.defineLocal("elapsedTime", NativeFn { simTime })
+
+        env.defineLocal("require", NativeFn { args -> requireModule(args.firstOrNull()) })
+
+        env.defineLocal("setmetatable", NativeFn { args ->
+            val tbl = args.getOrNull(0)
+            @Suppress("UNCHECKED_CAST")
+            val mt = args.getOrNull(1) as? MutableMap<Any?, Any?>
+            if (tbl != null) {
+                if (mt == null) metatables.remove(tbl) else metatables[tbl] = mt
+            }
+            tbl
+        })
+        env.defineLocal("getmetatable", NativeFn { args ->
+            args.firstOrNull()?.let { metatables[it] }
+        })
+        env.defineLocal("rawget", NativeFn { args ->
+            val tbl = args.getOrNull(0) as? Map<*, *>
+            val key = args.getOrNull(1)
+            tbl?.get(key)
+        })
+        env.defineLocal("rawset", NativeFn { args ->
+            @Suppress("UNCHECKED_CAST")
+            val tbl = args.getOrNull(0) as? MutableMap<Any?, Any?>
+            if (tbl != null) tbl[args.getOrNull(1)] = args.getOrNull(2)
+            tbl
+        })
+        env.defineLocal("rawequal", NativeFn { args -> args.getOrNull(0) == args.getOrNull(1) })
+        env.defineLocal("rawlen", NativeFn { args ->
+            when (val v = args.firstOrNull()) {
+                is String -> v.length.toDouble()
+                is Map<*, *> -> luaArrayLen(v).toDouble()
+                else -> 0.0
+            }
+        })
+        env.defineLocal("next", NativeFn { args ->
+            val tbl = args.getOrNull(0) as? Map<*, *> ?: return@NativeFn null
+            val key = args.getOrNull(1)
+            val entries = tbl.entries.filter { it.value != null }
+            if (entries.isEmpty()) return@NativeFn null
+            if (key == null) {
+                val e = entries.first()
+                MultiReturn(listOf(e.key, e.value))
+            } else {
+                val idx = entries.indexOfFirst { it.key == key }
+                if (idx >= 0 && idx + 1 < entries.size) {
+                    val e = entries[idx + 1]
+                    MultiReturn(listOf(e.key, e.value))
+                } else null
+            }
+        })
+        env.defineLocal("select", NativeFn { args ->
+            val sel = args.getOrNull(0)
+            val rest = if (args.size > 1) args.drop(1) else emptyList()
+            if (sel?.toString() == "#") {
+                rest.size.toDouble()
+            } else {
+                val n = (sel as? Number)?.toInt() ?: 1
+                val startIdx = if (n < 0) (rest.size + n).coerceAtLeast(0) else (n - 1).coerceAtLeast(0)
+                if (startIdx >= rest.size) null
+                else {
+                    val slice = rest.subList(startIdx, rest.size)
+                    if (slice.size == 1) slice[0] else MultiReturn(slice)
+                }
+            }
+        })
+        val unpackFn = NativeFn { args ->
+            val tbl = args.getOrNull(0) as? Map<*, *> ?: return@NativeFn null
+            val i = (args.getOrNull(1) as? Number)?.toInt() ?: 1
+            val j = (args.getOrNull(2) as? Number)?.toInt() ?: luaArrayLen(tbl)
+            if (i > j) return@NativeFn null
+            val list = (i..j).map { tbl[it.toDouble()] }
+            if (list.size == 1) list[0] else MultiReturn(list)
+        }
+        env.defineLocal("unpack", unpackFn)
+
+        env.defineLocal("pcall", NativeFn { args ->
+            val fn = args.firstOrNull()
+            val callArgs = if (args.size > 1) args.drop(1) else emptyList()
+            try {
+                when (val res = callCallable(fn, callArgs)) {
+                    is MultiReturn -> MultiReturn(listOf(true) + res.values)
+                    null -> MultiReturn(listOf(true))
+                    else -> MultiReturn(listOf(true, res))
+                }
+            } catch (e: Exception) {
+                MultiReturn(listOf(false, e.message ?: "error"))
+            }
+        })
+        env.defineLocal("xpcall", NativeFn { args ->
+            val fn = args.getOrNull(0)
+            val errHandler = args.getOrNull(1)
+            val callArgs = if (args.size > 2) args.drop(2) else emptyList()
+            try {
+                when (val res = callCallable(fn, callArgs)) {
+                    is MultiReturn -> MultiReturn(listOf(true) + res.values)
+                    null -> MultiReturn(listOf(true))
+                    else -> MultiReturn(listOf(true, res))
+                }
+            } catch (e: Exception) {
+                val rawMsg = e.message ?: "error"
+                val handled = if (errHandler != null) {
+                    runCatching { callCallable(errHandler, listOf(rawMsg)) }.getOrNull() ?: rawMsg
+                } else rawMsg
+                MultiReturn(listOf(false, handled))
+            }
+        })
+        env.defineLocal("assert", NativeFn { args ->
+            val cond = args.firstOrNull()
+            if (!isTruthy(cond)) {
+                throw IllegalStateException(args.getOrNull(1)?.toString() ?: "assertion failed!")
+            }
+            if (args.size <= 1) cond else MultiReturn(args)
+        })
+        env.defineLocal("error", NativeFn { args ->
+            throw IllegalStateException(args.firstOrNull()?.toString() ?: "Lua error")
+        })
+
+        val waitFn = NativeFn { args ->
+            val sec = ((args.firstOrNull() as? Number)?.toDouble() ?: 0.016).coerceAtLeast(0.016)
+            suspendCancellableCoroutine<Double> { cont ->
+                sleepQueue.add(WakeEntry(simTime + sec, cont))
+            }
+        }
+        env.defineLocal("wait", waitFn)
+        env.defineLocal("delay", NativeFn { args ->
+            val sec = ((args.getOrNull(0) as? Number)?.toDouble() ?: 0.016).coerceAtLeast(0.016)
+            val fn = args.getOrNull(1)
+            val callArgs = if (args.size > 2) args.drop(2) else emptyList()
+            val handle = TaskHandle()
+            handle.job = scope.launch {
+                try {
+                    suspendCancellableCoroutine<Double> { cont ->
+                        sleepQueue.add(WakeEntry(simTime + sec, cont))
+                    }
+                    callCallable(fn, callArgs)
+                } catch (e: Exception) {
+                    if (e !is kotlinx.coroutines.CancellationException) {
+                        onConsoleLog(ConsoleEntry.Level.ERROR, sName, e.message ?: "delay error")
+                    }
+                }
+            }
+            handle
+        })
+        env.defineLocal("task", mutableMapOf<String, Any?>(
+            "wait" to waitFn,
+            "spawn" to NativeFn { args ->
+                val fn = args.firstOrNull()
+                val callArgs = if (args.size > 1) args.drop(1) else emptyList()
+                val handle = TaskHandle()
+                handle.job = scope.launch {
+                    try {
+                        opsBudget = 0
+                        callCallable(fn, callArgs)
+                    } catch (e: Exception) {
+                        if (e !is kotlinx.coroutines.CancellationException) {
+                            onConsoleLog(ConsoleEntry.Level.ERROR, sName, e.message ?: "task.spawn error")
+                        }
+                    }
+                }
+                handle
+            },
+            "defer" to NativeFn { args ->
+                val fn = args.firstOrNull()
+                val callArgs = if (args.size > 1) args.drop(1) else emptyList()
+                val handle = TaskHandle()
+                handle.job = scope.launch {
+                    try {
+                        opsBudget = 0
+                        callCallable(fn, callArgs)
+                    } catch (e: Exception) {
+                        if (e !is kotlinx.coroutines.CancellationException) {
+                            onConsoleLog(ConsoleEntry.Level.ERROR, sName, e.message ?: "task.defer error")
+                        }
+                    }
+                }
+                handle
+            },
+            "delay" to NativeFn { args ->
+                val sec = ((args.getOrNull(0) as? Number)?.toDouble() ?: 0.016).coerceAtLeast(0.016)
+                val fn = args.getOrNull(1)
+                val callArgs = if (args.size > 2) args.drop(2) else emptyList()
+                val handle = TaskHandle()
+                handle.job = scope.launch {
+                    try {
+                        suspendCancellableCoroutine<Double> { cont ->
+                            sleepQueue.add(WakeEntry(simTime + sec, cont))
+                        }
+                        opsBudget = 0
+                        callCallable(fn, callArgs)
+                    } catch (e: Exception) {
+                        if (e !is kotlinx.coroutines.CancellationException) {
+                            onConsoleLog(ConsoleEntry.Level.ERROR, sName, e.message ?: "task.delay error")
+                        }
+                    }
+                }
+                handle
+            },
+            "cancel" to NativeFn { args ->
+                when (val h = args.firstOrNull()) {
+                    is TaskHandle -> h.job?.cancel()
+                    is CoroutineProxy -> {
+                        h.job?.cancel()
+                        h.status = "dead"
+                    }
+                }
+                null
+            }
+        ))
+
+        env.defineLocal("pairs", NativeFn { args ->
+            val t = args.firstOrNull() as? Map<*, *> ?: return@NativeFn NativeFn { emptyList<Any?>() }
+            val entries = t.entries.toList()
+            var idx = 0
+            NativeFn {
+                if (idx < entries.size) {
+                    val e = entries[idx++]
+                    MultiReturn(listOf(e.key, e.value))
+                } else emptyList<Any?>()
+            }
+        })
+        env.defineLocal("ipairs", NativeFn { args ->
+            val t = args.firstOrNull() as? Map<*, *> ?: return@NativeFn NativeFn { emptyList<Any?>() }
+            var idx = 1
+            NativeFn {
+                val k = idx.toDouble()
+                if (t.containsKey(k) && t[k] != null) {
+                    idx++
+                    MultiReturn(listOf(k, t[k]))
+                } else emptyList<Any?>()
+            }
+        })
+
+        env.defineLocal("string", buildStringLib())
+        env.defineLocal("bit32", buildBit32Lib())
+        env.defineLocal("utf8", buildUtf8Lib())
+        env.defineLocal("coroutine", buildCoroutineLib())
+
+        env.defineLocal("os", mutableMapOf<String, Any?>(
+            "clock" to NativeFn { simTime },
+            "time" to NativeFn { (System.currentTimeMillis() / 1000L).toDouble() },
+            "difftime" to NativeFn { args ->
+                val t2 = (args.getOrNull(0) as? Number)?.toDouble() ?: 0.0
+                val t1 = (args.getOrNull(1) as? Number)?.toDouble() ?: 0.0
+                t2 - t1
+            },
+            "date" to NativeFn { args ->
+                var fmt = args.getOrNull(0)?.toString() ?: "%c"
+                val timeSec = (args.getOrNull(1) as? Number)?.toDouble()
+                val millis = if (timeSec != null) (timeSec * 1000.0).toLong() else System.currentTimeMillis()
+                val utc = fmt.startsWith("!")
+                if (utc) fmt = fmt.drop(1)
+                if (fmt == "*t") {
+                    buildDateTable(millis, utc)
+                } else {
+                    val tz = if (utc) TimeZone.getTimeZone("UTC") else TimeZone.getDefault()
+                    val dateObj = Date(millis)
+                    fun f(pat: String) = SimpleDateFormat(pat, Locale.US).apply { timeZone = tz }.format(dateObj)
+                    fmt.replace("%Y", f("yyyy"))
+                        .replace("%m", f("MM"))
+                        .replace("%d", f("dd"))
+                        .replace("%H", f("HH"))
+                        .replace("%M", f("mm"))
+                        .replace("%S", f("ss"))
+                        .replace("%c", f("yyyy-MM-dd HH:mm:ss"))
+                }
+            }
+        ))
+
+        env.defineLocal("DateTime", mutableMapOf<String, Any?>(
+            "now" to NativeFn { DateTimeProxy(System.currentTimeMillis()) },
+            "fromUnixTimestamp" to NativeFn { args ->
+                val sec = (args.firstOrNull() as? Number)?.toDouble() ?: 0.0
+                DateTimeProxy((sec * 1000.0).toLong())
+            },
+            "fromUnixTimestampMillis" to NativeFn { args ->
+                DateTimeProxy((args.firstOrNull() as? Number)?.toLong() ?: 0L)
+            }
+        ))
+
+        env.defineLocal("table", mutableMapOf<String, Any?>(
+            "insert" to NativeFn { args ->
+                @Suppress("UNCHECKED_CAST")
+                val tbl = args.getOrNull(0) as? MutableMap<Any?, Any?> ?: return@NativeFn null
+                val len = luaArrayLen(tbl)
+                if (args.size >= 3) {
+                    val pos = (args[1] as? Number)?.toInt() ?: (len + 1)
+                    for (i in len downTo pos) {
+                        tbl[(i + 1).toDouble()] = tbl[i.toDouble()]
+                    }
+                    tbl[pos.toDouble()] = args[2]
+                } else if (args.size == 2) {
+                    tbl[(len + 1).toDouble()] = args[1]
+                }
+                null
+            },
+            "remove" to NativeFn { args ->
+                @Suppress("UNCHECKED_CAST")
+                val tbl = args.getOrNull(0) as? MutableMap<Any?, Any?> ?: return@NativeFn null
+                val len = luaArrayLen(tbl)
+                if (len == 0) return@NativeFn null
+                val pos = (args.getOrNull(1) as? Number)?.toInt() ?: len
+                val removed = tbl[pos.toDouble()]
+                for (i in pos until len) {
+                    tbl[i.toDouble()] = tbl[(i + 1).toDouble()]
+                }
+                tbl.remove(len.toDouble())
+                removed
+            },
+            "concat" to NativeFn { args ->
+                val tbl = args.getOrNull(0) as? Map<*, *> ?: return@NativeFn ""
+                val sep = args.getOrNull(1)?.toString() ?: ""
+                val i = (args.getOrNull(2) as? Number)?.toInt() ?: 1
+                val j = (args.getOrNull(3) as? Number)?.toInt() ?: luaArrayLen(tbl)
+                if (i > j) "" else (i..j).mapNotNull { tbl[it.toDouble()]?.let { v -> luaToString(v) } }.joinToString(sep)
+            },
+            "find" to NativeFn { args ->
+                val tbl = args.getOrNull(0) as? Map<*, *> ?: return@NativeFn null
+                val needle = args.getOrNull(1)
+                val init = (args.getOrNull(2) as? Number)?.toInt() ?: 1
+                val len = luaArrayLen(tbl)
+                var found: Double? = null
+                for (i in init..len) {
+                    if (tbl[i.toDouble()] == needle) {
+                        found = i.toDouble()
+                        break
+                    }
+                }
+                found
+            },
+            "sort" to NativeFn { args ->
+                @Suppress("UNCHECKED_CAST")
+                val tbl = args.getOrNull(0) as? MutableMap<Any?, Any?> ?: return@NativeFn null
+                val cmp = args.getOrNull(1)
+                val len = luaArrayLen(tbl)
+                if (len > 1) {
+                    val items = (1..len).map { tbl[it.toDouble()] }.toMutableList()
+                    if (cmp == null) {
+                        items.sortWith { a, b ->
+                            when {
+                                a is Number && b is Number -> a.toDouble().compareTo(b.toDouble())
+                                a is String && b is String -> a.compareTo(b)
+                                else -> luaToString(a).compareTo(luaToString(b))
+                            }
+                        }
+                    } else {
+                        // Simple insertion/selection sort supporting suspend comparator
+                        for (i in 1 until items.size) {
+                            val cur = items[i]
+                            var j = i - 1
+                            while (j >= 0) {
+                                val res = callCallable(cmp, listOf(cur, items[j]))
+                                if (isTruthy(res)) {
+                                    items[j + 1] = items[j]
+                                    j--
+                                } else break
+                            }
+                            items[j + 1] = cur
+                        }
+                    }
+                    for (i in items.indices) {
+                        tbl[(i + 1).toDouble()] = items[i]
+                    }
+                }
+                null
+            },
+            "pack" to NativeFn { args ->
+                val out = mutableMapOf<Any?, Any?>()
+                args.forEachIndexed { idx, v -> out[(idx + 1).toDouble()] = v }
+                out["n"] = args.size.toDouble()
+                out
+            },
+            "unpack" to unpackFn,
+            "create" to NativeFn { args ->
+                val count = ((args.getOrNull(0) as? Number)?.toInt() ?: 0).coerceIn(0, 100_000)
+                val fill = args.getOrNull(1)
+                val out = mutableMapOf<Any?, Any?>()
+                if (fill != null) {
+                    for (i in 1..count) out[i.toDouble()] = fill
+                }
+                out
+            },
+            "move" to NativeFn { args ->
+                @Suppress("UNCHECKED_CAST")
+                val src = args.getOrNull(0) as? Map<Any?, Any?> ?: return@NativeFn null
+                val a = (args.getOrNull(1) as? Number)?.toInt() ?: 1
+                val b = (args.getOrNull(2) as? Number)?.toInt() ?: 0
+                val t = (args.getOrNull(3) as? Number)?.toInt() ?: 1
+                @Suppress("UNCHECKED_CAST")
+                val dst = (args.getOrNull(4) as? MutableMap<Any?, Any?>) ?: (src as? MutableMap<Any?, Any?>) ?: return@NativeFn null
+                val slice = (a..b).map { src[it.toDouble()] }
+                slice.forEachIndexed { idx, v -> dst[(t + idx).toDouble()] = v }
+                dst
+            },
+            "freeze" to NativeFn { args ->
+                val tbl = args.firstOrNull()
+                if (tbl != null) frozenTables.add(tbl)
+                tbl
+            },
+            "isfrozen" to NativeFn { args ->
+                val tbl = args.firstOrNull()
+                tbl != null && tbl in frozenTables
+            },
+            "getn" to NativeFn { args ->
+                val tbl = args.firstOrNull() as? Map<*, *> ?: return@NativeFn 0.0
+                luaArrayLen(tbl).toDouble()
+            },
+            "clone" to NativeFn { args ->
+                val tbl = args.getOrNull(0) as? Map<*, *> ?: return@NativeFn mutableMapOf<Any?, Any?>()
+                tbl.toMutableMap()
+            },
+            "clear" to NativeFn { args ->
+                @Suppress("UNCHECKED_CAST")
+                val tbl = args.getOrNull(0) as? MutableMap<Any?, Any?>
+                tbl?.clear()
+                null
+            }
+        ))
+
+        env.defineLocal("TweenInfo", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                TweenInfo(
+                    time = (args.getOrNull(0) as? Number)?.toFloat() ?: 1f,
+                    easingStyle = EasingStyle.fromAny(args.getOrNull(1)),
+                    easingDirection = EasingDirection.fromAny(args.getOrNull(2)),
+                    repeatCount = (args.getOrNull(3) as? Number)?.toInt() ?: 0,
+                    reverses = (args.getOrNull(4) as? Boolean) ?: false,
+                    delayTime = (args.getOrNull(5) as? Number)?.toFloat() ?: 0f
+                )
+            }
+        ))
+
+        env.defineLocal("RaycastParams", mutableMapOf<String, Any?>(
+            "new" to NativeFn { RaycastParamsProxy() }
+        ))
+        env.defineLocal("OverlapParams", mutableMapOf<String, Any?>(
+            "new" to NativeFn { OverlapParamsProxy() }
+        ))
+
+        env.defineLocal("math", mutableMapOf<String, Any?>(
+            "pi" to PI,
+            "huge" to Double.POSITIVE_INFINITY,
+            "abs" to NativeFn { args -> abs((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "sin" to NativeFn { args -> sin((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "cos" to NativeFn { args -> cos((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "tan" to NativeFn { args -> tan((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "asin" to NativeFn { args -> asin((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "acos" to NativeFn { args -> acos((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "atan" to NativeFn { args -> atan((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "atan2" to NativeFn { args ->
+                atan2(
+                    (args.getOrNull(0) as? Number)?.toDouble() ?: 0.0,
+                    (args.getOrNull(1) as? Number)?.toDouble() ?: 1.0
+                )
+            },
+            "log" to NativeFn { args ->
+                val x = (args.getOrNull(0) as? Number)?.toDouble() ?: 1.0
+                val base = (args.getOrNull(1) as? Number)?.toDouble()
+                if (base != null && base > 0.0) ln(x) / ln(base) else ln(x)
+            },
+            "log10" to NativeFn { args -> log10((args.firstOrNull() as? Number)?.toDouble() ?: 1.0) },
+            "exp" to NativeFn { args -> exp((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "fmod" to NativeFn { args ->
+                val a = (args.getOrNull(0) as? Number)?.toDouble() ?: 0.0
+                val b = (args.getOrNull(1) as? Number)?.toDouble() ?: 1.0
+                if (b == 0.0) Double.NaN else a % b
+            },
+            "modf" to NativeFn { args ->
+                val x = (args.firstOrNull() as? Number)?.toDouble() ?: 0.0
+                val intPart = kotlin.math.truncate(x)
+                MultiReturn(listOf(intPart, x - intPart))
+            },
+            "sign" to NativeFn { args -> sign((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "noise" to NativeFn { args ->
+                LuauPerlinNoise.noise(
+                    (args.getOrNull(0) as? Number)?.toDouble() ?: 0.0,
+                    (args.getOrNull(1) as? Number)?.toDouble() ?: 0.0,
+                    (args.getOrNull(2) as? Number)?.toDouble() ?: 0.0
+                )
+            },
+            "floor" to NativeFn { args -> floor((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "ceil" to NativeFn { args -> ceil((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "round" to NativeFn { args -> round((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "sqrt" to NativeFn { args -> sqrt((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "rad" to NativeFn { args -> Math.toRadians((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "deg" to NativeFn { args -> Math.toDegrees((args.firstOrNull() as? Number)?.toDouble() ?: 0.0) },
+            "min" to NativeFn { args -> args.mapNotNull { (it as? Number)?.toDouble() }.minOrNull() ?: 0.0 },
+            "max" to NativeFn { args -> args.mapNotNull { (it as? Number)?.toDouble() }.maxOrNull() ?: 0.0 },
+            "clamp" to NativeFn { args ->
+                val x = (args.getOrNull(0) as? Number)?.toDouble() ?: 0.0
+                val lo = (args.getOrNull(1) as? Number)?.toDouble() ?: 0.0
+                val hi = (args.getOrNull(2) as? Number)?.toDouble() ?: 1.0
+                x.coerceIn(lo, hi)
+            },
+            "random" to NativeFn { args ->
+                when (args.size) {
+                    0 -> Random.nextDouble()
+                    1 -> Random.nextInt(1, ((args[0] as? Number)?.toInt() ?: 1).coerceAtLeast(2)).toDouble()
+                    else -> {
+                        val a = (args[0] as? Number)?.toInt() ?: 0
+                        val b = (args[1] as? Number)?.toInt() ?: 1
+                        Random.nextInt(min(a, b), max(a, b) + 1).toDouble()
+                    }
+                }
+            }
+        ))
+
+        env.defineLocal("Vector2", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                Vec2(
+                    (args.getOrNull(0) as? Number)?.toFloat() ?: 0f,
+                    (args.getOrNull(1) as? Number)?.toFloat() ?: 0f
+                )
+            },
+            "zero" to Vec2.ZERO,
+            "one" to Vec2(1f, 1f)
+        ))
+
+        env.defineLocal("UDim", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                UDim(
+                    (args.getOrNull(0) as? Number)?.toFloat() ?: 0f,
+                    (args.getOrNull(1) as? Number)?.toInt() ?: 0
+                )
+            }
+        ))
+
+        env.defineLocal("UDim2", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                UDim2(
+                    (args.getOrNull(0) as? Number)?.toFloat() ?: 0f,
+                    (args.getOrNull(1) as? Number)?.toInt() ?: 0,
+                    (args.getOrNull(2) as? Number)?.toFloat() ?: 0f,
+                    (args.getOrNull(3) as? Number)?.toInt() ?: 0
+                )
+            },
+            "fromScale" to NativeFn { args ->
+                UDim2(
+                    (args.getOrNull(0) as? Number)?.toFloat() ?: 0f,
+                    0,
+                    (args.getOrNull(1) as? Number)?.toFloat() ?: 0f,
+                    0
+                )
+            },
+            "fromOffset" to NativeFn { args ->
+                UDim2(
+                    0f,
+                    (args.getOrNull(0) as? Number)?.toInt() ?: 0,
+                    0f,
+                    (args.getOrNull(1) as? Number)?.toInt() ?: 0
+                )
+            }
+        ))
+
+        env.defineLocal("Vector3", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                Vec3(
+                    (args.getOrNull(0) as? Number)?.toFloat() ?: 0f,
+                    (args.getOrNull(1) as? Number)?.toFloat() ?: 0f,
+                    (args.getOrNull(2) as? Number)?.toFloat() ?: 0f
+                )
+            },
+            "zero" to Vec3.ZERO,
+            "one" to Vec3.ONE,
+            "xAxis" to Vec3(1f, 0f, 0f),
+            "yAxis" to Vec3(0f, 1f, 0f),
+            "zAxis" to Vec3(0f, 0f, 1f)
+        ))
+
+        val anglesFn = NativeFn { args ->
+            CFrame.fromAnglesXYZ(
+                (args.getOrNull(0) as? Number)?.toFloat() ?: 0f,
+                (args.getOrNull(1) as? Number)?.toFloat() ?: 0f,
+                (args.getOrNull(2) as? Number)?.toFloat() ?: 0f
+            )
+        }
+        val orientFn = NativeFn { args ->
+            CFrame.fromOrientationYXZ(
+                (args.getOrNull(0) as? Number)?.toFloat() ?: 0f,
+                (args.getOrNull(1) as? Number)?.toFloat() ?: 0f,
+                (args.getOrNull(2) as? Number)?.toFloat() ?: 0f
+            )
+        }
+        env.defineLocal("CFrame", mutableMapOf<String, Any?>(
+            "identity" to CFrame.IDENTITY,
+            "new" to NativeFn { args ->
+                when {
+                    args.isEmpty() -> CFrame.IDENTITY
+                    args[0] is Vec3 && args.getOrNull(1) is Vec3 -> CFrame.lookAt(args[0] as Vec3, args[1] as Vec3)
+                    args[0] is Vec3 -> {
+                        val v = args[0] as Vec3
+                        CFrame.fromTranslation(v.x, v.y, v.z)
+                    }
+                    else -> CFrame.fromTranslation(
+                        (args.getOrNull(0) as? Number)?.toFloat() ?: 0f,
+                        (args.getOrNull(1) as? Number)?.toFloat() ?: 0f,
+                        (args.getOrNull(2) as? Number)?.toFloat() ?: 0f
+                    )
+                }
+            },
+            "lookAt" to NativeFn { args ->
+                val eye = args.getOrNull(0) as? Vec3 ?: Vec3.ZERO
+                val target = args.getOrNull(1) as? Vec3 ?: Vec3.ZERO
+                val up = args.getOrNull(2) as? Vec3 ?: Vec3.UP
+                CFrame.lookAt(eye, target, up)
+            },
+            "Angles" to anglesFn,
+            "fromEulerAnglesXYZ" to anglesFn,
+            "fromEulerAnglesYXZ" to orientFn,
+            "fromOrientation" to orientFn,
+            "fromMatrix" to NativeFn { args ->
+                val pos = args.getOrNull(0) as? Vec3 ?: Vec3.ZERO
+                val vX = args.getOrNull(1) as? Vec3 ?: Vec3(1f, 0f, 0f)
+                val vY = args.getOrNull(2) as? Vec3 ?: Vec3(0f, 1f, 0f)
+                val vZ = args.getOrNull(3) as? Vec3
+                CFrame.fromMatrix(pos, vX, vY, vZ)
+            },
+            "fromAxisAngle" to NativeFn { args ->
+                val axis = args.getOrNull(0) as? Vec3 ?: Vec3.UP
+                val angle = (args.getOrNull(1) as? Number)?.toFloat() ?: 0f
+                CFrame.fromAxisAngle(axis, angle)
+            }
+        ))
+
+        env.defineLocal("Color3", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                Color3(
+                    (args.getOrNull(0) as? Number)?.toFloat() ?: 0f,
+                    (args.getOrNull(1) as? Number)?.toFloat() ?: 0f,
+                    (args.getOrNull(2) as? Number)?.toFloat() ?: 0f
+                )
+            },
+            "fromRGB" to NativeFn { args ->
+                Color3.fromRgb(
+                    (args.getOrNull(0) as? Number)?.toInt() ?: 0,
+                    (args.getOrNull(1) as? Number)?.toInt() ?: 0,
+                    (args.getOrNull(2) as? Number)?.toInt() ?: 0
+                )
+            },
+            "fromHSV" to NativeFn { args ->
+                val h = ((args.getOrNull(0) as? Number)?.toFloat() ?: 0f) * 360f
+                val s = (args.getOrNull(1) as? Number)?.toFloat() ?: 1f
+                val v = (args.getOrNull(2) as? Number)?.toFloat() ?: 1f
+                val argb = android.graphics.Color.HSVToColor(floatArrayOf(h, s, v))
+                Color3.fromRgb(
+                    android.graphics.Color.red(argb),
+                    android.graphics.Color.green(argb),
+                    android.graphics.Color.blue(argb)
+                )
+            }
+        ))
+
+        env.defineLocal("BrickColor", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                when (val v = args.firstOrNull()) {
+                    is Number -> BrickColors.colorFromId(v.toInt())
+                    is String -> BrickColors.colorFromName(v)
+                    else -> Color3.MEDIUM_STONE_GREY
+                }
+            },
+            "Random" to NativeFn { BrickColors.colorFromId(Random.nextInt(1, 200)) }
+        ))
+
+        env.defineLocal("ColorSequenceKeypoint", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                ColorSequenceKeypoint(
+                    time = ((args.getOrNull(0) as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f),
+                    value = (args.getOrNull(1) as? Color3) ?: Color3.WHITE
+                )
+            }
+        ))
+
+        env.defineLocal("ColorSequence", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                val a = args.getOrNull(0)
+                val b = args.getOrNull(1)
+                when {
+                    a is Color3 && b is Color3 -> ColorSequence(
+                        listOf(ColorSequenceKeypoint(0f, a), ColorSequenceKeypoint(1f, b))
+                    )
+                    a is Color3 -> ColorSequence.single(a)
+                    a is Map<*, *> -> {
+                        val kps = a.entries.mapNotNull { it.value as? ColorSequenceKeypoint }.sortedBy { it.time }
+                        if (kps.isNotEmpty()) ColorSequence(kps) else ColorSequence.single(Color3.WHITE)
+                    }
+                    else -> ColorSequence.single(Color3.WHITE)
+                }
+            }
+        ))
+
+        env.defineLocal("NumberSequenceKeypoint", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                NumberSequenceKeypoint(
+                    time = ((args.getOrNull(0) as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f),
+                    value = (args.getOrNull(1) as? Number)?.toFloat() ?: 0f,
+                    envelope = (args.getOrNull(2) as? Number)?.toFloat() ?: 0f
+                )
+            }
+        ))
+
+        env.defineLocal("NumberSequence", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                val a = args.getOrNull(0)
+                val b = args.getOrNull(1)
+                when {
+                    a is Number && b is Number -> NumberSequence(
+                        listOf(
+                            NumberSequenceKeypoint(0f, a.toFloat()),
+                            NumberSequenceKeypoint(1f, b.toFloat())
+                        )
+                    )
+                    a is Number -> NumberSequence(
+                        listOf(
+                            NumberSequenceKeypoint(0f, a.toFloat()),
+                            NumberSequenceKeypoint(1f, a.toFloat())
+                        )
+                    )
+                    a is Map<*, *> -> {
+                        val kps = a.entries.mapNotNull { it.value as? NumberSequenceKeypoint }.sortedBy { it.time }
+                        if (kps.isNotEmpty()) NumberSequence(kps) else NumberSequence(listOf(NumberSequenceKeypoint(0f, 0f), NumberSequenceKeypoint(1f, 0f)))
+                    }
+                    else -> NumberSequence(listOf(NumberSequenceKeypoint(0f, 0f), NumberSequenceKeypoint(1f, 0f)))
+                }
+            }
+        ))
+
+        env.defineLocal("NumberRange", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                val minV = (args.getOrNull(0) as? Number)?.toFloat() ?: 0f
+                val maxV = (args.getOrNull(1) as? Number)?.toFloat() ?: minV
+                NumberRange(minV, maxV)
+            }
+        ))
+
+        env.defineLocal("Instance", mutableMapOf<String, Any?>(
+            "new" to NativeFn { args ->
+                val cls = args.getOrNull(0)?.toString() ?: "Part"
+                val parent = args.getOrNull(1) as? RbxInstance
+                val inst = RbxInstance("DYN_${System.nanoTime()}", cls, cls)
+                when (cls) {
+                    "IntValue", "NumberValue" -> inst.valueData = 0.0
+                    "StringValue" -> inst.valueData = ""
+                    "BoolValue" -> inst.valueData = false
+                }
+                inst.finalizeProperties()
+                if (parent != null) {
+                    attachInstanceToParent(inst, parent)
+                }
+                inst
+            }
+        ))
+
+        env.defineLocal("Enum", buildEnumTable())
+        return env
+    }
+
+    private fun attachInstanceToParent(inst: RbxInstance, parent: RbxInstance) {
+        parent.addChild(inst)
+        if (inst.isBasePart && inst !in place.allParts) place.allParts.add(inst)
+        if (inst.className in CONSTRAINT_CLASSES && inst !in place.constraints) {
+            place.constraints.add(inst)
+        }
+        if ((inst.className == "Beam" || inst.className == "Trail") && inst !in place.beamsAndTrails) {
+            place.beamsAndTrails.add(inst)
+        }
+        if (inst.className == "Highlight" && inst !in place.highlights) {
+            place.highlights.add(inst)
+        }
+        if (inst.isGuiElement || isDescendantOf(inst, playerGuiFolder)) onGuiChanged()
+        if (parent === place.lightingInstance || parent.className == "Lighting") {
+            syncLightingFromChild(inst)
+        }
+        syncLeaderstatsIfNeeded()
+
+        waitForChildQueue[parent.id]?.let { queue ->
+            val matched = queue.filter { it.childName == inst.name }
+            if (matched.isNotEmpty()) {
+                queue.removeAll(matched.toSet())
+                for (w in matched) {
+                    if (w.cont.isActive) w.cont.resume(inst)
+                }
+            }
+        }
+        dispatchSignalList(childAddedListeners[parent.id], listOf(inst), parent.name)
+        var anc: RbxInstance? = parent
+        while (anc != null) {
+            dispatchSignalList(descendantAddedListeners[anc.id], listOf(inst), anc.name)
+            anc = anc.parent
+        }
+    }
+
+    private fun syncLightingFromChild(inst: RbxInstance) {
+        when (inst.className) {
+            "Atmosphere" -> {
+                place.lighting.atmoDensity = inst.atmoDensity
+                place.lighting.atmoOffset = inst.atmoOffset
+                place.lighting.atmoColor = inst.atmoColor
+                place.lighting.atmoDecay = inst.atmoDecay
+                place.lighting.atmoGlare = inst.atmoGlare
+                place.lighting.atmoHaze = inst.atmoHaze
+            }
+            "BlurEffect" -> {
+                place.lighting.blurSize = if (inst.lightEnabled) inst.blurSize else 0f
+            }
+            "SunRaysEffect" -> {
+                place.lighting.sunRaysIntensity = if (inst.lightEnabled) inst.sunRaysIntensity else 0f
+                place.lighting.sunRaysSpread = inst.sunRaysSpread
+            }
+            "Sky" -> {
+                place.lighting.skyBk = inst.skyBk
+                place.lighting.skyDn = inst.skyDn
+                place.lighting.skyFt = inst.skyFt
+                place.lighting.skyLf = inst.skyLf
+                place.lighting.skyRt = inst.skyRt
+                place.lighting.skyUp = inst.skyUp
+            }
+        }
+    }
+
+    private fun buildBit32Lib(): Map<String, Any?> = mutableMapOf(
+        "band" to NativeFn { args -> LuauBit32.band(args) },
+        "bor" to NativeFn { args -> LuauBit32.bor(args) },
+        "bxor" to NativeFn { args -> LuauBit32.bxor(args) },
+        "bnot" to NativeFn { args -> LuauBit32.bnot(args.firstOrNull()) },
+        "btest" to NativeFn { args -> LuauBit32.btest(args) },
+        "lshift" to NativeFn { args -> LuauBit32.lshift(args.getOrNull(0), args.getOrNull(1)) },
+        "rshift" to NativeFn { args -> LuauBit32.rshift(args.getOrNull(0), args.getOrNull(1)) },
+        "arshift" to NativeFn { args -> LuauBit32.arshift(args.getOrNull(0), args.getOrNull(1)) },
+        "lrotate" to NativeFn { args -> LuauBit32.lrotate(args.getOrNull(0), args.getOrNull(1)) },
+        "rrotate" to NativeFn { args -> LuauBit32.rrotate(args.getOrNull(0), args.getOrNull(1)) },
+        "extract" to NativeFn { args -> LuauBit32.extract(args.getOrNull(0), args.getOrNull(1), args.getOrNull(2)) },
+        "replace" to NativeFn { args -> LuauBit32.replace(args.getOrNull(0), args.getOrNull(1), args.getOrNull(2), args.getOrNull(3)) }
+    )
+
+    private fun buildUtf8Lib(): Map<String, Any?> = mutableMapOf(
+        "len" to NativeFn { args ->
+            LuauUtf8.len(
+                args.getOrNull(0)?.toString() ?: "",
+                (args.getOrNull(1) as? Number)?.toInt(),
+                (args.getOrNull(2) as? Number)?.toInt()
+            )
+        },
+        "char" to NativeFn { args -> LuauUtf8.charFromCodepoints(args) },
+        "codepoint" to NativeFn { args ->
+            val res = LuauUtf8.codepoint(
+                args.getOrNull(0)?.toString() ?: "",
+                (args.getOrNull(1) as? Number)?.toInt(),
+                (args.getOrNull(2) as? Number)?.toInt()
+            )
+            if (res.size <= 1) res.firstOrNull() else MultiReturn(res)
+        },
+        "offset" to NativeFn { args ->
+            LuauUtf8.offset(
+                args.getOrNull(0)?.toString() ?: "",
+                (args.getOrNull(1) as? Number)?.toInt() ?: 0,
+                (args.getOrNull(2) as? Number)?.toInt()
+            )
+        },
+        "codes" to NativeFn { args ->
+            val s = args.firstOrNull()?.toString() ?: ""
+            var bytePos = 0
+            NativeFn {
+                if (bytePos < s.length) {
+                    val cp = s.codePointAt(bytePos)
+                    val p = (bytePos + 1).toDouble()
+                    bytePos += Character.charCount(cp)
+                    MultiReturn(listOf(p, cp.toDouble()))
+                } else emptyList<Any?>()
+            }
+        }
+    )
+
+    private fun buildCoroutineLib(): Map<String, Any?> = mutableMapOf(
+        "create" to NativeFn { args -> CoroutineProxy(args.firstOrNull()) },
+        "status" to NativeFn { args ->
+            (args.firstOrNull() as? CoroutineProxy)?.status ?: "dead"
+        },
+        "running" to NativeFn { coroutineStack.lastOrNull() },
+        "isyieldable" to NativeFn { coroutineStack.isNotEmpty() },
+        "resume" to NativeFn { args ->
+            val co = args.firstOrNull() as? CoroutineProxy
+                ?: return@NativeFn MultiReturn(listOf(false, "bad argument #1 to 'resume' (thread expected)"))
+            val resumeArgs = if (args.size > 1) args.drop(1) else emptyList()
+            resumeLuaCoroutine(co, resumeArgs)
+        },
+        "yield" to NativeFn { args ->
+            val active = coroutineStack.lastOrNull()
+                ?: throw IllegalStateException("attempt to yield from outside a coroutine")
+            coroutineStack.removeLast()
+            active.status = "suspended"
+            val callerC = active.callerCont
+            active.callerCont = null
+            val resumedArgs = suspendCancellableCoroutine<List<Any?>> { yCont ->
+                active.yieldCont = yCont
+                callerC?.resume(listOf(true) + args)
+            }
+            when (resumedArgs.size) {
+                0 -> null
+                1 -> resumedArgs[0]
+                else -> MultiReturn(resumedArgs)
+            }
+        },
+        "wrap" to NativeFn { args ->
+            val co = CoroutineProxy(args.firstOrNull())
+            NativeFn { callArgs ->
+                val res = resumeLuaCoroutine(co, callArgs) as MultiReturn
+                val ok = res.values.firstOrNull() == true
+                if (!ok) {
+                    throw IllegalStateException(res.values.getOrNull(1)?.toString() ?: "coroutine error")
+                }
+                val rest = res.values.drop(1)
+                when (rest.size) {
+                    0 -> null
+                    1 -> rest[0]
+                    else -> MultiReturn(rest)
+                }
+            }
+        }
+    )
+
+    private suspend fun resumeLuaCoroutine(co: CoroutineProxy, resumeArgs: List<Any?>): Any? {
+        if (co.status == "dead") {
+            return MultiReturn(listOf(false, "cannot resume dead coroutine"))
+        }
+        if (co.status != "suspended") {
+            return MultiReturn(listOf(false, "cannot resume non-suspended coroutine"))
+        }
+        val parentCo = coroutineStack.lastOrNull()
+        if (parentCo != null) parentCo.status = "normal"
+
+        val resultList = suspendCancellableCoroutine<List<Any?>> { callerC ->
+            val pendingYield = co.yieldCont
+            co.callerCont = callerC
+            co.status = "running"
+            coroutineStack.addLast(co)
+            if (pendingYield != null) {
+                co.yieldCont = null
+                pendingYield.resume(resumeArgs)
+            } else {
+                co.job = scope.launch {
+                    try {
+                        opsBudget = 0
+                        val ret = callCallable(co.fn, resumeArgs)
+                        if (coroutineStack.lastOrNull() === co) coroutineStack.removeLast()
+                        co.status = "dead"
+                        val c = co.callerCont
+                        co.callerCont = null
+                        val outVals = when (ret) {
+                            is MultiReturn -> ret.values
+                            null -> emptyList()
+                            else -> listOf(ret)
+                        }
+                        c?.resume(listOf(true) + outVals)
+                    } catch (e: Exception) {
+                        if (coroutineStack.lastOrNull() === co) coroutineStack.removeLast()
+                        co.status = "dead"
+                        val c = co.callerCont
+                        co.callerCont = null
+                        c?.resume(listOf(false, e.message ?: "coroutine error"))
+                    }
+                }
+            }
+        }
+        if (parentCo != null) parentCo.status = "running"
+        return MultiReturn(resultList)
+    }
+
+    private fun buildStringLib(): Map<String, Any?> = mutableMapOf(
+        "len" to NativeFn { args -> (args.firstOrNull()?.toString() ?: "").length.toDouble() },
+        "upper" to NativeFn { args -> (args.firstOrNull()?.toString() ?: "").uppercase() },
+        "lower" to NativeFn { args -> (args.firstOrNull()?.toString() ?: "").lowercase() },
+        "reverse" to NativeFn { args -> (args.firstOrNull()?.toString() ?: "").reversed() },
+        "rep" to NativeFn { args ->
+            val s = args.getOrNull(0)?.toString() ?: ""
+            val n = ((args.getOrNull(1) as? Number)?.toInt() ?: 1).coerceIn(0, 500)
+            s.repeat(n)
+        },
+        "sub" to NativeFn { args ->
+            val s = args.getOrNull(0)?.toString() ?: ""
+            val i = (args.getOrNull(1) as? Number)?.toInt() ?: 1
+            val j = (args.getOrNull(2) as? Number)?.toInt() ?: s.length
+            val start = (if (i < 0) s.length + i else i - 1).coerceIn(0, s.length)
+            val end = (if (j < 0) s.length + j + 1 else j).coerceIn(start, s.length)
+            s.substring(start, end)
+        },
+        "split" to NativeFn { args ->
+            val s = args.getOrNull(0)?.toString() ?: ""
+            val sep = args.getOrNull(1)?.toString() ?: ","
+            val parts = if (sep.isEmpty()) s.map { it.toString() } else s.split(sep)
+            val out = mutableMapOf<Any?, Any?>()
+            parts.forEachIndexed { idx, p -> out[(idx + 1).toDouble()] = p }
+            out
+        },
+        "byte" to NativeFn { args ->
+            val s = args.getOrNull(0)?.toString() ?: ""
+            val i = ((args.getOrNull(1) as? Number)?.toInt() ?: 1).coerceAtLeast(1)
+            val j = ((args.getOrNull(2) as? Number)?.toInt() ?: i).coerceAtMost(s.length)
+            if (s.isEmpty() || i > s.length || i > j) null
+            else {
+                val list = (i..j).map { s[it - 1].code.toDouble() }
+                if (list.size == 1) list[0] else MultiReturn(list)
+            }
+        },
+        "char" to NativeFn { args ->
+            buildString {
+                for (a in args) {
+                    val code = (a as? Number)?.toInt() ?: 0
+                    append(code.toChar())
+                }
+            }
+        },
+        "find" to NativeFn { args ->
+            val s = args.getOrNull(0)?.toString() ?: ""
+            val pat = args.getOrNull(1)?.toString() ?: ""
+            val init = (args.getOrNull(2) as? Number)?.toInt() ?: 1
+            val plain = args.getOrNull(3) as? Boolean ?: false
+            val m = LuaPatternMatcher.find(s, pat, init, plain)
+            if (m == null) null
+            else MultiReturn(listOf(m.start1.toDouble(), m.end1.toDouble()) + m.captures)
+        },
+        "match" to NativeFn { args ->
+            val s = args.getOrNull(0)?.toString() ?: ""
+            val pat = args.getOrNull(1)?.toString() ?: ""
+            val init = (args.getOrNull(2) as? Number)?.toInt() ?: 1
+            val m = LuaPatternMatcher.find(s, pat, init, plain = false)
+            if (m == null) null
+            else if (m.captures.isEmpty()) m.matched
+            else if (m.captures.size == 1) m.captures[0]
+            else MultiReturn(m.captures)
+        },
+        "gmatch" to NativeFn { args ->
+            val s = args.getOrNull(0)?.toString() ?: ""
+            val pat = args.getOrNull(1)?.toString() ?: ""
+            val matches = LuaPatternMatcher.findAll(s, pat)
+            var idx = 0
+            NativeFn {
+                if (idx >= matches.size) emptyList<Any?>()
+                else {
+                    val m = matches[idx++]
+                    val vals = m.captures.ifEmpty { listOf(m.matched) }
+                    MultiReturn(vals)
+                }
+            }
+        },
+        "gsub" to NativeFn { args ->
+            val s = args.getOrNull(0)?.toString() ?: ""
+            val pat = args.getOrNull(1)?.toString() ?: ""
+            val rep = args.getOrNull(2)
+            val maxN = (args.getOrNull(3) as? Number)?.toInt() ?: Int.MAX_VALUE
+            val (out, count) = LuaPatternMatcher.gsub(s, pat, rep, maxN) { fn, cArgs ->
+                callCallable(fn, cArgs)
+            }
+            MultiReturn(listOf(out, count.toDouble()))
+        },
+        "format" to NativeFn { args ->
+            val fmt = args.firstOrNull()?.toString() ?: ""
+            val fArgs: Array<Any?> = args.drop(1).map<Any?, Any?> {
+                when (it) {
+                    is Double -> if (it % 1.0 == 0.0 && abs(it) < 1e12) it.toLong() else it
+                    else -> it?.toString() ?: "nil"
+                }
+            }.toTypedArray()
+            runCatching { String.format(fmt, *fArgs) }.getOrElse { fmt }
+        }
+    )
+
+    private fun buildEnumTable(): Map<String, Any?> {
+        val matMap = RbxMaterial.entries.associate { it.name to it }
+        val shapeMap = PartShape.entries.associate { it.name to it }
+        val rigMap = AvatarRigType.entries.associate { it.name to it }
+        val easeStyle = EasingStyle.entries.associate { it.name to it }
+        val easeDir = EasingDirection.entries.associate { it.name to it }
+        val normalMap = NormalId.entries.associate { it.name to it }
+        return mapOf(
+            "Material" to matMap,
+            "PartType" to shapeMap,
+            "HumanoidRigType" to rigMap,
+            "EasingStyle" to easeStyle,
+            "EasingDirection" to easeDir,
+            "NormalId" to normalMap,
+            "HumanoidStateType" to mapOf(
+                "Idle" to "Idle",
+                "Running" to "Running",
+                "Jumping" to "Jumping",
+                "Freefall" to "Freefall",
+                "Seated" to "Seated",
+                "PlatformStanding" to "PlatformStanding",
+                "Swimming" to "Swimming",
+                "Dead" to "Dead"
+            ),
+            "AnimationPriority" to mapOf(
+                "Core" to 0.0,
+                "Idle" to 1.0,
+                "Movement" to 2.0,
+                "Action" to 3.0,
+                "Action2" to 4.0,
+                "Action3" to 5.0,
+                "Action4" to 6.0
+            ),
+            "FillDirection" to mapOf("Horizontal" to 0.0, "Vertical" to 1.0),
+            "HorizontalAlignment" to mapOf("Center" to 0.0, "Left" to 1.0, "Right" to 2.0),
+            "VerticalAlignment" to mapOf("Center" to 0.0, "Top" to 1.0, "Bottom" to 2.0),
+            "PathStatus" to mapOf("Success" to "Success", "NoPath" to "NoPath"),
+            "PathWaypointAction" to mapOf("Walk" to "Walk", "Jump" to "Jump"),
+            "ContextActionResult" to mapOf("Sink" to "Sink", "Pass" to "Pass"),
+            "UserInputState" to mapOf("Begin" to "Begin", "Change" to "Change", "End" to "End"),
+            "ActuatorType" to mapOf("None" to "None", "Motor" to "Motor", "Servo" to "Servo"),
+            "RaycastFilterType" to mapOf("Exclude" to "Exclude", "Include" to "Include", "Blacklist" to "Exclude", "Whitelist" to "Include"),
+            "KeyCode" to mapOf(
+                "A" to "A", "B" to "B", "C" to "C", "D" to "D", "E" to "E", "F" to "F", "G" to "G",
+                "H" to "H", "I" to "I", "J" to "J", "K" to "K", "L" to "L", "M" to "M", "N" to "N",
+                "O" to "O", "P" to "P", "Q" to "Q", "R" to "R", "S" to "S", "T" to "T", "U" to "U",
+                "V" to "V", "W" to "W", "X" to "X", "Y" to "Y", "Z" to "Z",
+                "Zero" to "Zero", "One" to "One", "Two" to "Two", "Three" to "Three", "Four" to "Four",
+                "Five" to "Five", "Six" to "Six", "Seven" to "Seven", "Eight" to "Eight", "Nine" to "Nine",
+                "Space" to "Space", "LeftShift" to "LeftShift", "RightShift" to "RightShift",
+                "LeftControl" to "LeftControl", "RightControl" to "RightControl", "LeftAlt" to "LeftAlt",
+                "Return" to "Return", "Escape" to "Escape", "Tab" to "Tab", "Backspace" to "Backspace",
+                "Up" to "Up", "Down" to "Down", "Left" to "Left", "Right" to "Right",
+                "F1" to "F1", "F2" to "F2", "F3" to "F3", "F4" to "F4", "F5" to "F5", "F6" to "F6"
+            ),
+            "UserInputType" to mapOf("Touch" to "Touch", "MouseButton1" to "MouseButton1", "MouseButton2" to "MouseButton2", "Keyboard" to "Keyboard"),
+            "PlaybackState" to mapOf("Begin" to "Begin", "Playing" to "Playing", "Paused" to "Paused", "Completed" to "Completed", "Cancelled" to "Cancelled")
+        )
+    }
+
+    private suspend fun callCallable(callable: Any?, args: List<Any?>): Any? {
+        return when (callable) {
+            is NativeFn -> callable.fn(args)
+            is ScriptFn -> {
+                val fnEnv = Env(callable.closure)
+                for (i in callable.params.indices) {
+                    fnEnv.defineLocal(callable.params[i], args.getOrNull(i))
+                }
+                if (callable.hasVarargs) {
+                    fnEnv.varargs = if (args.size > callable.params.size) args.drop(callable.params.size) else emptyList()
+                }
+                try {
+                    evalBlock(callable.body, fnEnv)
+                    null
+                } catch (ret: ReturnException) {
+                    ret.value
+                }
+            }
+            is Map<*, *> -> {
+                val callMeta = metatables[callable]?.get("__call")
+                if (callMeta != null) callCallable(callMeta, listOf(callable) + args) else null
+            }
+            else -> null
+        }
+    }
+
+    private suspend fun getProperty(obj: Any?, key: Any?): Any? {
+        val k = key?.toString() ?: return null
+        return when (obj) {
+            is Map<*, *> -> {
+                val direct = obj[key] ?: obj[k]
+                if (direct != null) return direct
+                val idxMeta = metatables[obj]?.get("__index") ?: return null
+                when (idxMeta) {
+                    is Map<*, *> -> idxMeta[key] ?: idxMeta[k]
+                    else -> callCallable(idxMeta, listOf(obj, key))
+                }
+            }
+            is String -> {
+                val libFn = buildStringLib()[k] as? NativeFn ?: return null
+                NativeFn { args -> libFn.fn(listOf(obj) + args) }
+            }
+            is Vec2 -> when (k) {
+                "X", "x" -> obj.x.toDouble()
+                "Y", "y" -> obj.y.toDouble()
+                else -> null
+            }
+            is UDim -> when (k) {
+                "Scale" -> obj.scale.toDouble()
+                "Offset" -> obj.offset.toDouble()
+                else -> null
+            }
+            is UDim2 -> when (k) {
+                "X" -> UDim(obj.xScale, obj.xOffset)
+                "Y" -> UDim(obj.yScale, obj.yOffset)
+                else -> null
+            }
+            is Vec3 -> when (k) {
+                "X", "x" -> obj.x.toDouble()
+                "Y", "y" -> obj.y.toDouble()
+                "Z", "z" -> obj.z.toDouble()
+                "Magnitude" -> obj.length().toDouble()
+                "Unit" -> obj.normalized()
+                "Dot" -> NativeFn { args ->
+                    val o = args.firstOrNull() as? Vec3 ?: Vec3.ZERO
+                    obj.dot(o).toDouble()
+                }
+                "Cross" -> NativeFn { args ->
+                    val o = args.firstOrNull() as? Vec3 ?: Vec3.ZERO
+                    obj.cross(o)
+                }
+                "Lerp" -> NativeFn { args ->
+                    val goal = args.getOrNull(0) as? Vec3 ?: obj
+                    val alpha = (args.getOrNull(1) as? Number)?.toFloat() ?: 0f
+                    LuauTweenHelper.lerpVec3(obj, goal, alpha)
+                }
+                else -> null
+            }
+            is CFrame -> when (k) {
+                "Position", "p" -> obj.position
+                "Rotation" -> obj.copy(position = Vec3.ZERO)
+                "LookVector" -> obj.lookVector
+                "RightVector" -> obj.rightVector
+                "UpVector" -> obj.upVector
+                "Inverse" -> NativeFn { obj.inverse() }
+                "ToEulerAnglesXYZ" -> NativeFn {
+                    val (rx, ry, rz) = obj.toEulerAnglesXYZ()
+                    MultiReturn(listOf(rx.toDouble(), ry.toDouble(), rz.toDouble()))
+                }
+                "ToOrientation", "ToEulerAnglesYXZ" -> NativeFn {
+                    val (rx, ry, rz) = obj.toOrientation()
+                    MultiReturn(listOf(rx.toDouble(), ry.toDouble(), rz.toDouble()))
+                }
+                "ToWorldSpace" -> NativeFn { args -> obj * (args.firstOrNull() as? CFrame ?: CFrame.IDENTITY) }
+                "ToObjectSpace" -> NativeFn { args -> obj.inverse() * (args.firstOrNull() as? CFrame ?: CFrame.IDENTITY) }
+                "PointToWorldSpace" -> NativeFn { args -> obj.pointToWorldSpace(args.firstOrNull() as? Vec3 ?: Vec3.ZERO) }
+                "PointToObjectSpace" -> NativeFn { args -> obj.pointToObjectSpace(args.firstOrNull() as? Vec3 ?: Vec3.ZERO) }
+                "VectorToWorldSpace" -> NativeFn { args -> obj.vectorToWorldSpace(args.firstOrNull() as? Vec3 ?: Vec3.ZERO) }
+                "VectorToObjectSpace" -> NativeFn { args -> obj.vectorToObjectSpace(args.firstOrNull() as? Vec3 ?: Vec3.ZERO) }
+                "Lerp" -> NativeFn { args ->
+                    val goal = args.getOrNull(0) as? CFrame ?: obj
+                    val alpha = (args.getOrNull(1) as? Number)?.toFloat() ?: 0f
+                    LuauTweenHelper.lerpCFrame(obj, goal, alpha)
+                }
+                else -> null
+            }
+            is Color3 -> when (k) {
+                "R" -> obj.r.toDouble()
+                "G" -> obj.g.toDouble()
+                "B" -> obj.b.toDouble()
+                "Lerp" -> NativeFn { args ->
+                    val goal = args.getOrNull(0) as? Color3 ?: obj
+                    val alpha = (args.getOrNull(1) as? Number)?.toFloat() ?: 0f
+                    LuauTweenHelper.lerpColor3(obj, goal, alpha)
+                }
+                else -> null
+            }
+            is ColorSequenceKeypoint -> when (k) {
+                "Time" -> obj.time.toDouble()
+                "Value" -> obj.value
+                else -> null
+            }
+            is ColorSequence -> when (k) {
+                "Keypoints" -> {
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    obj.keypoints.forEachIndexed { idx, kp -> tbl[(idx + 1).toDouble()] = kp }
+                    tbl
+                }
+                else -> null
+            }
+            is NumberSequenceKeypoint -> when (k) {
+                "Time" -> obj.time.toDouble()
+                "Value" -> obj.value.toDouble()
+                "Envelope" -> obj.envelope.toDouble()
+                else -> null
+            }
+            is NumberSequence -> when (k) {
+                "Keypoints" -> {
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    obj.keypoints.forEachIndexed { idx, kp -> tbl[(idx + 1).toDouble()] = kp }
+                    tbl
+                }
+                else -> null
+            }
+            is NumberRange -> when (k) {
+                "Min" -> obj.min.toDouble()
+                "Max" -> obj.max.toDouble()
+                else -> null
+            }
+            is RaycastParamsProxy -> when (k) {
+                "FilterDescendantsInstances" -> {
+                    val t = mutableMapOf<Any?, Any?>()
+                    obj.filterList.forEachIndexed { idx, inst -> t[(idx + 1).toDouble()] = inst }
+                    t
+                }
+                "FilterType" -> if (obj.isInclude) "Include" else "Exclude"
+                "AddToFilter" -> NativeFn { args ->
+                    when (val item = args.firstOrNull()) {
+                        is RbxInstance -> obj.filterList.add(item)
+                        is Map<*, *> -> item.values.forEach { if (it is RbxInstance) obj.filterList.add(it) }
+                    }
+                    null
+                }
+                else -> null
+            }
+            is OverlapParamsProxy -> when (k) {
+                "FilterDescendantsInstances" -> {
+                    val t = mutableMapOf<Any?, Any?>()
+                    obj.filterList.forEachIndexed { idx, inst -> t[(idx + 1).toDouble()] = inst }
+                    t
+                }
+                "FilterType" -> if (obj.isInclude) "Include" else "Exclude"
+                "MaxParts" -> obj.maxParts.toDouble()
+                "AddToFilter" -> NativeFn { args ->
+                    when (val item = args.firstOrNull()) {
+                        is RbxInstance -> obj.filterList.add(item)
+                        is Map<*, *> -> item.values.forEach { if (it is RbxInstance) obj.filterList.add(it) }
+                    }
+                    null
+                }
+                else -> null
+            }
+            is RaycastResult -> when (k) {
+                "Instance" -> obj.instance
+                "Position" -> obj.position
+                "Normal" -> obj.normal
+                "Distance" -> obj.distance.toDouble()
+                "Material" -> obj.material
+                else -> null
+            }
+            is HttpServiceProxy -> when (k) {
+                "GenerateGUID" -> NativeFn { args -> LuauHttpService.generateGuid(args.firstOrNull() as? Boolean ?: true) }
+                "JSONEncode" -> NativeFn { args -> LuauHttpService.jsonEncode(args.firstOrNull()) }
+                "JSONDecode" -> NativeFn { args -> LuauHttpService.jsonDecode(args.firstOrNull()?.toString() ?: "null") }
+                "UrlEncode" -> NativeFn { args -> LuauHttpService.urlEncode(args.firstOrNull()?.toString() ?: "") }
+                else -> null
+            }
+            is ContentProviderProxy -> when (k) {
+                "PreloadAsync" -> NativeFn { null }
+                "RequestQueueSize" -> 0.0
+                else -> null
+            }
+            is CollectionServiceProxy -> when (k) {
+                "AddTag" -> NativeFn { args ->
+                    val inst = args.getOrNull(0) as? RbxInstance
+                    val tag = args.getOrNull(1)?.toString()
+                    if (inst != null && !tag.isNullOrEmpty() && inst.partTags.add(tag)) {
+                        dispatchSignalList(collectionAddedListeners[tag], listOf(inst), "CollectionService")
+                    }
+                    null
+                }
+                "RemoveTag" -> NativeFn { args ->
+                    val inst = args.getOrNull(0) as? RbxInstance
+                    val tag = args.getOrNull(1)?.toString()
+                    if (inst != null && !tag.isNullOrEmpty() && inst.partTags.remove(tag)) {
+                        dispatchSignalList(collectionRemovedListeners[tag], listOf(inst), "CollectionService")
+                    }
+                    null
+                }
+                "HasTag" -> NativeFn { args ->
+                    val inst = args.getOrNull(0) as? RbxInstance
+                    val tag = args.getOrNull(1)?.toString() ?: ""
+                    inst?.partTags?.contains(tag) == true
+                }
+                "GetTags" -> NativeFn { args ->
+                    val inst = args.getOrNull(0) as? RbxInstance
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    inst?.partTags?.forEachIndexed { idx, t -> tbl[(idx + 1).toDouble()] = t }
+                    tbl
+                }
+                "GetTagged" -> NativeFn { args ->
+                    val tag = args.firstOrNull()?.toString() ?: ""
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    var outIdx = 1
+                    val seen = HashSet<String>()
+                    fun scan(root: RbxInstance) {
+                        for (d in root.getDescendants()) {
+                            if (tag in d.partTags && seen.add(d.id)) {
+                                tbl[outIdx.toDouble()] = d
+                                outIdx++
+                            }
+                        }
+                    }
+                    scan(place.root)
+                    scan(localPlayerInstance)
+                    tbl
+                }
+                "GetInstanceAddedSignal" -> NativeFn { args ->
+                    val tag = args.firstOrNull()?.toString() ?: ""
+                    SignalProxy(collectionAddedListeners.getOrPut(tag) { mutableListOf() })
+                }
+                "GetInstanceRemovedSignal" -> NativeFn { args ->
+                    val tag = args.firstOrNull()?.toString() ?: ""
+                    SignalProxy(collectionRemovedListeners.getOrPut(tag) { mutableListOf() })
+                }
+                else -> null
+            }
+            is DebrisServiceProxy -> when (k) {
+                "AddItem" -> NativeFn { args ->
+                    val item = args.getOrNull(0) as? RbxInstance
+                    val lifetime = (args.getOrNull(1) as? Number)?.toDouble() ?: 10.0
+                    if (item != null) {
+                        if (lifetime <= 0.0) {
+                            destroyRbxInstance(item)
+                        } else {
+                            debrisQueue.add(DebrisEntry(simTime + lifetime, item))
+                        }
+                    }
+                    null
+                }
+                else -> null
+            }
+            is ContextActionServiceProxy -> when (k) {
+                "BindAction", "BindActionAtPriority" -> NativeFn { args ->
+                    val actionName = args.getOrNull(0)?.toString() ?: return@NativeFn null
+                    val fn = args.getOrNull(1) ?: return@NativeFn null
+                    val createTouch = args.getOrNull(2) as? Boolean ?: false
+                    boundContextActions[actionName] = BoundContextAction(
+                        name = actionName,
+                        title = actionName,
+                        createTouchButton = createTouch,
+                        callback = { callArgs -> callCallable(fn, callArgs) }
+                    )
+                    onContextActionsChanged()
+                    null
+                }
+                "UnbindAction" -> NativeFn { args ->
+                    val actionName = args.firstOrNull()?.toString()
+                    if (actionName != null && boundContextActions.remove(actionName) != null) {
+                        onContextActionsChanged()
+                    }
+                    null
+                }
+                "SetTitle" -> NativeFn { args ->
+                    val actionName = args.getOrNull(0)?.toString()
+                    val title = args.getOrNull(1)?.toString()
+                    val existing = actionName?.let { boundContextActions[it] }
+                    if (existing != null && title != null) {
+                        existing.title = title
+                        onContextActionsChanged()
+                    }
+                    null
+                }
+                "SetPosition" -> NativeFn { args ->
+                    val actionName = args.getOrNull(0)?.toString()
+                    val pos = args.getOrNull(1) as? UDim2
+                    val existing = actionName?.let { boundContextActions[it] }
+                    if (existing != null && pos != null) {
+                        existing.position = pos
+                        onContextActionsChanged()
+                    }
+                    null
+                }
+                else -> null
+            }
+            is PathfindingServiceProxy -> when (k) {
+                "CreatePath" -> NativeFn { args ->
+                    val params = args.firstOrNull() as? Map<*, *>
+                    val radius = (params?.get("AgentRadius") as? Number)?.toFloat() ?: 2.0f
+                    val canJump = params?.get("AgentCanJump") as? Boolean ?: true
+                    PathProxy(agentRadius = radius, canJump = canJump)
+                }
+                else -> null
+            }
+            is PathProxy -> when (k) {
+                "Status" -> obj.status
+                "ComputeAsync" -> NativeFn { args ->
+                    val start = args.getOrNull(0) as? Vec3 ?: Vec3.ZERO
+                    val finish = args.getOrNull(1) as? Vec3 ?: Vec3.ZERO
+                    val res = LuauPathfinder.computePath(place, start, finish, obj.agentRadius, obj.canJump)
+                    obj.status = res.status
+                    obj.waypoints = res.waypoints
+                    null
+                }
+                "GetWaypoints" -> NativeFn {
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    obj.waypoints.forEachIndexed { idx, wp ->
+                        tbl[(idx + 1).toDouble()] = mutableMapOf<Any?, Any?>(
+                            "Position" to wp.position,
+                            "Action" to wp.action
+                        )
+                    }
+                    tbl
+                }
+                "Blocked" -> SignalProxy(mutableListOf())
+                else -> null
+            }
+            is DataStoreServiceProxy -> when (k) {
+                "GetDataStore", "GetOrderedDataStore" -> NativeFn { args ->
+                    DataStoreProxy(args.firstOrNull()?.toString() ?: "GlobalStore")
+                }
+                else -> null
+            }
+            is DataStoreProxy -> when (k) {
+                "GetAsync" -> NativeFn { args ->
+                    val key = args.firstOrNull()?.toString() ?: return@NativeFn null
+                    dataStoreManager.getAsync(obj.storeName, key)
+                }
+                "SetAsync" -> NativeFn { args ->
+                    val key = args.getOrNull(0)?.toString() ?: return@NativeFn null
+                    val v = args.getOrNull(1)
+                    dataStoreManager.setAsync(obj.storeName, key, v)
+                    null
+                }
+                "IncrementAsync" -> NativeFn { args ->
+                    val key = args.getOrNull(0)?.toString() ?: return@NativeFn 0.0
+                    val delta = (args.getOrNull(1) as? Number)?.toDouble() ?: 1.0
+                    dataStoreManager.incrementAsync(obj.storeName, key, delta)
+                }
+                "RemoveAsync" -> NativeFn { args ->
+                    val key = args.firstOrNull()?.toString() ?: return@NativeFn null
+                    dataStoreManager.removeAsync(obj.storeName, key)
+                }
+                "UpdateAsync" -> NativeFn { args ->
+                    val key = args.getOrNull(0)?.toString() ?: return@NativeFn null
+                    val fn = args.getOrNull(1)
+                    val cur = dataStoreManager.getAsync(obj.storeName, key)
+                    val updated = if (fn != null) callCallable(fn, listOf(cur)) else cur
+                    dataStoreManager.setAsync(obj.storeName, key, updated)
+                    updated
+                }
+                else -> null
+            }
+            is MarketplaceServiceProxy -> when (k) {
+                "PromptGamePassPurchase" -> NativeFn { args ->
+                    val passId = (args.getOrNull(1) as? Number)?.toLong() ?: 0L
+                    ownedGamePasses.add(passId)
+                    dispatchSignalList(
+                        promptGamePassFinishedListeners,
+                        listOf(localPlayerInstance, passId.toDouble(), true),
+                        "MarketplaceService"
+                    )
+                    null
+                }
+                "UserOwnsGamePassAsync" -> NativeFn { args ->
+                    val passId = (args.getOrNull(1) as? Number)?.toLong() ?: 0L
+                    passId in ownedGamePasses
+                }
+                "PromptProductPurchase" -> NativeFn { args ->
+                    val productId = (args.getOrNull(1) as? Number)?.toLong() ?: 0L
+                    val receipt = mutableMapOf<Any?, Any?>(
+                        "PlayerId" to 1.0,
+                        "ProductId" to productId.toDouble(),
+                        "PurchaseId" to LuauHttpService.generateGuid(false)
+                    )
+                    processReceiptHandler?.invoke(listOf(receipt))
+                    dispatchSignalList(
+                        promptProductFinishedListeners,
+                        listOf(1.0, productId.toDouble(), true),
+                        "MarketplaceService"
+                    )
+                    null
+                }
+                "PromptGamePassPurchaseFinished" -> SignalProxy(promptGamePassFinishedListeners)
+                "PromptProductPurchaseFinished" -> SignalProxy(promptProductFinishedListeners)
+                else -> null
+            }
+            is MouseProxy -> when (k) {
+                "Hit" -> CFrame(physics.avatarPos + Vec3(0f, 1.5f, -10f))
+                "Origin" -> currentCameraProxy.effectiveCFrame()
+                "Button1Down", "Button1Up", "Move" -> SignalProxy(mutableListOf())
+                else -> null
+            }
+            is CameraProxy -> when (k) {
+                "CFrame" -> obj.effectiveCFrame()
+                "FieldOfView" -> obj.fieldOfView.toDouble()
+                "ViewportSize" -> Vec2(obj.viewportWidth, obj.viewportHeight)
+                "WorldToViewportPoint", "WorldToScreenPoint" -> NativeFn { args ->
+                    val pt = args.firstOrNull() as? Vec3 ?: Vec3.ZERO
+                    val cf = obj.effectiveCFrame()
+                    val local = cf.pointToObjectSpace(pt)
+                    val depth = -local.z
+                    val tanHalfFov = kotlin.math.tan(Math.toRadians((obj.fieldOfView * 0.5).toDouble())).toFloat().coerceAtLeast(0.01f)
+                    val aspect = (obj.viewportWidth / obj.viewportHeight.coerceAtLeast(1f)).coerceAtLeast(0.1f)
+                    val ndcX = if (depth > 0.01f) local.x / (depth * tanHalfFov * aspect) else 0f
+                    val ndcY = if (depth > 0.01f) local.y / (depth * tanHalfFov) else 0f
+                    val sx = (ndcX * 0.5f + 0.5f) * obj.viewportWidth
+                    val sy = (0.5f - ndcY * 0.5f) * obj.viewportHeight
+                    val onScreen = depth > 0.1f && sx in 0f..obj.viewportWidth && sy in 0f..obj.viewportHeight
+                    MultiReturn(listOf(Vec3(sx, sy, depth), onScreen))
+                }
+                else -> null
+            }
+            is DateTimeProxy -> when (k) {
+                "UnixTimestamp" -> (obj.millis / 1000L).toDouble()
+                "UnixTimestampMillis" -> obj.millis.toDouble()
+                "ToIsoDate" -> NativeFn {
+                    val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+                    fmt.timeZone = TimeZone.getTimeZone("UTC")
+                    fmt.format(Date(obj.millis))
+                }
+                "ToUniversalTime", "ToLocalTime" -> NativeFn {
+                    buildDateTable(obj.millis, utc = k == "ToUniversalTime")
+                }
+                else -> null
+            }
+            is TweenServiceProxy -> when (k) {
+                "Create" -> NativeFn { args ->
+                    val target = args.getOrNull(0) as? RbxInstance
+                    val info = args.getOrNull(1) as? TweenInfo ?: TweenInfo()
+                    val goalTbl = args.getOrNull(2) as? Map<*, *> ?: emptyMap<Any?, Any?>()
+                    val goals = HashMap<String, Any?>()
+                    for ((gk, gv) in goalTbl) {
+                        if (gk != null) goals[gk.toString()] = gv
+                    }
+                    if (target != null) TweenProxy(target, info, goals) else null
+                }
+                else -> null
+            }
+            is TweenProxy -> when (k) {
+                "Play" -> NativeFn { obj.play(); null }
+                "Cancel" -> NativeFn { obj.cancel(); null }
+                "Pause" -> NativeFn { obj.pause(); null }
+                "PlaybackState" -> obj.playbackState
+                "Completed" -> SignalProxy(obj.completedListeners)
+                else -> null
+            }
+            is UserInputServiceProxy -> when (k) {
+                "TouchEnabled" -> true
+                "KeyboardEnabled" -> true
+                "JumpRequest" -> SignalProxy(uisJumpRequestListeners)
+                "InputBegan" -> SignalProxy(uisInputBeganListeners)
+                else -> null
+            }
+            is RunServiceProxy -> when (k) {
+                "Heartbeat", "RenderStepped", "Stepped" -> SignalProxy(heartbeatListeners)
+                "IsClient" -> NativeFn { true }
+                "IsServer" -> NativeFn { true }
+                "IsStudio" -> NativeFn { false }
+                "IsRunning" -> NativeFn { true }
+                "BindToRenderStep" -> NativeFn { args ->
+                    val fn = args.getOrNull(2)
+                    if (fn != null) {
+                        heartbeatListeners.add(SignalEntry(fn = { callArgs -> callCallable(fn, callArgs) }))
+                    }
+                    null
+                }
+                "UnbindFromRenderStep" -> NativeFn { null }
+                else -> null
+            }
+            is LightingServiceProxy -> when (k) {
+                "ClockTime" -> place.lighting.clockTime.toDouble()
+                "Brightness" -> place.lighting.brightness.toDouble()
+                "FogStart" -> place.lighting.fogStart.toDouble()
+                "FogEnd" -> place.lighting.fogEnd.toDouble()
+                "FogColor" -> place.lighting.fogColor
+                else -> place.lightingInstance.findFirstChild(k)
+            }
+            is PlayersServiceProxy -> when (k) {
+                "LocalPlayer" -> localPlayerInstance
+                "PlayerAdded" -> SignalProxy(playerAddedListeners)
+                "PlayerRemoving" -> SignalProxy(playerRemovingListeners)
+                "GetPlayers" -> NativeFn {
+                    mutableMapOf<Any?, Any?>(1.0 to localPlayerInstance)
+                }
+                "GetPlayerFromCharacter" -> NativeFn { args ->
+                    if (args.firstOrNull() is CharacterModelProxy) localPlayerInstance else null
+                }
+                else -> null
+            }
+            is CharacterHitPartProxy -> when (k) {
+                "Parent" -> obj.parentModel
+                "Name" -> "HumanoidRootPart"
+                else -> null
+            }
+            is CharacterModelProxy -> when (k) {
+                "Name" -> obj.name
+                "Humanoid" -> avatarHumanoidProxy
+                "FindFirstChild", "WaitForChild" -> NativeFn { args -> obj.findFirstChild(args.firstOrNull()?.toString() ?: "") }
+                else -> null
+            }
+            is HumanoidProxy -> when (k) {
+                "Health" -> physics.health.toDouble()
+                "MaxHealth" -> physics.maxHealth.toDouble()
+                "WalkSpeed" -> physics.walkSpeed.toDouble()
+                "JumpPower" -> physics.jumpPower.toDouble()
+                "RigType" -> physics.rigType
+                "Sit" -> physics.isSeated
+                "PlatformStand" -> physics.platformStand
+                "SeatPart" -> physics.seatedPart
+                "Animator" -> localAvatarAnimatorInstance
+                "Died" -> SignalProxy(humanoidDiedListeners)
+                "GetState" -> NativeFn { physics.getHumanoidState() }
+                "MoveTo" -> NativeFn { args ->
+                    val dest = args.getOrNull(0) as? Vec3
+                    if (dest != null) physics.moveTo(dest)
+                    null
+                }
+                "LoadAnimation" -> NativeFn { args ->
+                    val anim = args.firstOrNull() as? RbxInstance
+                    val track = animationEngine.loadAnimation(place, localAvatarAnimatorInstance, anim, isAvatarAnimator = true)
+                    getOrCreateTrackProxy(track)
+                }
+                "GetPlayingAnimationTracks" -> NativeFn {
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    animationEngine.getPlayingTracks(localAvatarAnimatorInstance).forEachIndexed { idx, t ->
+                        tbl[(idx + 1).toDouble()] = getOrCreateTrackProxy(t)
+                    }
+                    tbl
+                }
+                "FindFirstChild", "FindFirstChildOfClass" -> NativeFn { args ->
+                    val n = args.firstOrNull()?.toString() ?: ""
+                    if (n == "Animator") localAvatarAnimatorInstance else null
+                }
+                "TakeDamage" -> NativeFn { args ->
+                    val dmg = (args.firstOrNull() as? Number)?.toFloat() ?: 0f
+                    physics.health -= dmg
+                    null
+                }
+                "EquipTool" -> NativeFn { args ->
+                    val t = args.firstOrNull() as? RbxInstance
+                    if (t != null && equippedTool?.id != t.id) equipOrToggleTool(t.id)
+                    null
+                }
+                "UnequipTools" -> NativeFn {
+                    unequipTools()
+                    null
+                }
+                else -> null
+            }
+            is AnimationTrackProxy -> when (k) {
+                "IsPlaying" -> obj.state.isPlaying
+                "Looped" -> obj.state.looped
+                "Priority" -> obj.state.priority.toDouble()
+                "Speed" -> obj.state.speed.toDouble()
+                "WeightCurrent", "Weight" -> obj.state.weight.toDouble()
+                "WeightTarget" -> obj.state.targetWeight.toDouble()
+                "TimePosition" -> obj.state.timePosition.toDouble()
+                "Length" -> obj.state.length.toDouble()
+                "Animation" -> obj.state.animationInstance
+                "Stopped" -> SignalProxy(obj.stoppedListeners)
+                "DidLoop" -> SignalProxy(obj.didLoopListeners)
+                "KeyframeReached" -> SignalProxy(obj.keyframeReachedListeners)
+                "Play" -> NativeFn { args ->
+                    val fade = (args.getOrNull(0) as? Number)?.toFloat() ?: 0.1f
+                    val w = (args.getOrNull(1) as? Number)?.toFloat() ?: 1f
+                    val sp = (args.getOrNull(2) as? Number)?.toFloat() ?: 1f
+                    obj.state.play(fade, w, sp)
+                    null
+                }
+                "Stop" -> NativeFn { args ->
+                    val fade = (args.getOrNull(0) as? Number)?.toFloat() ?: 0.1f
+                    obj.state.stop(fade)
+                    null
+                }
+                "AdjustSpeed" -> NativeFn { args ->
+                    val sp = (args.getOrNull(0) as? Number)?.toFloat() ?: 1f
+                    obj.state.adjustSpeed(sp)
+                    null
+                }
+                "AdjustWeight" -> NativeFn { args ->
+                    val w = (args.getOrNull(0) as? Number)?.toFloat() ?: 1f
+                    val fade = (args.getOrNull(1) as? Number)?.toFloat() ?: 0.1f
+                    obj.state.adjustWeight(w, fade)
+                    null
+                }
+                "GetMarkerReachedSignal" -> NativeFn { args ->
+                    val mName = args.firstOrNull()?.toString() ?: ""
+                    obj.getMarkerSignal(mName)
+                }
+                "IsA" -> NativeFn { args ->
+                    val cls = args.firstOrNull()?.toString() ?: ""
+                    cls == "AnimationTrack" || cls == "Instance"
+                }
+                else -> null
+            }
+            is ConnectionProxy -> when (k) {
+                "Connected", "connected" -> obj.connected
+                "Disconnect", "disconnect" -> NativeFn {
+                    obj.disconnect()
+                    null
+                }
+                else -> null
+            }
+            is SignalProxy -> when (k) {
+                "Connect", "connect" -> NativeFn { args ->
+                    val fn = args.firstOrNull() ?: return@NativeFn null
+                    obj.connect({ callArgs -> callCallable(fn, callArgs) }, once = false)
+                }
+                "Once", "once" -> NativeFn { args ->
+                    val fn = args.firstOrNull() ?: return@NativeFn null
+                    obj.connect({ callArgs -> callCallable(fn, callArgs) }, once = true)
+                }
+                "Wait", "wait" -> NativeFn { obj.awaitNext() }
+                else -> null
+            }
+            is RbxInstance -> when (k) {
+                "Name" -> obj.name
+                "Parent" -> obj.parent
+                "ClassName" -> obj.className
+                "CurrentCamera" -> if (obj === place.workspace) currentCameraProxy else obj.findFirstChild("CurrentCamera")
+                "Character" -> if (obj === localPlayerInstance) CharacterModelProxy() else obj.findFirstChild("Character")
+                "CharacterAdded" -> if (obj === localPlayerInstance) SignalProxy(characterAddedListeners) else null
+                "Backpack" -> if (obj === localPlayerInstance) backpackFolder else obj.findFirstChild("Backpack")
+                "PlayerGui" -> if (obj === localPlayerInstance) playerGuiFolder else obj.findFirstChild("PlayerGui")
+                "PlayerScripts" -> if (obj === localPlayerInstance) playerScriptsFolder else obj.findFirstChild("PlayerScripts")
+                "Value" -> obj.valueData ?: when (obj.className) {
+                    "IntValue", "NumberValue", "NumberPose" -> 0.0
+                    "BoolValue" -> false
+                    "StringValue" -> ""
+                    "KeyframeMarker" -> obj.markerValue
+                    else -> null
+                }
+                "Position" -> if (obj.isGuiElement) obj.guiPosition else obj.cframe.position
+                "CFrame" -> obj.cframe
+                "Transform" -> obj.motorTransform
+                "AnimationId" -> obj.animationId
+                "Time" -> obj.keyframeTime.toDouble()
+                "Loop" -> obj.animLoop
+                "Priority" -> obj.animPriority.toDouble()
+                "Weight" -> obj.poseWeight.toDouble()
+                "Throttle", "ThrottleFloat" -> obj.throttleFloat.toDouble()
+                "Steer", "SteerFloat" -> obj.steerFloat.toDouble()
+                "MaxSpeed" -> obj.maxSpeed.toDouble()
+                "Torque" -> obj.torque.toDouble()
+                "TurnSpeed" -> obj.turnSpeed.toDouble()
+                "MaxForce" -> obj.maxForce
+                "LoadAnimation" -> NativeFn { args ->
+                    val anim = args.firstOrNull() as? RbxInstance
+                    val isAvatar = obj === localAvatarAnimatorInstance
+                    val track = animationEngine.loadAnimation(place, obj, anim, isAvatarAnimator = isAvatar)
+                    getOrCreateTrackProxy(track)
+                }
+                "GetPlayingAnimationTracks" -> NativeFn {
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    animationEngine.getPlayingTracks(obj).forEachIndexed { idx, t ->
+                        tbl[(idx + 1).toDouble()] = getOrCreateTrackProxy(t)
+                    }
+                    tbl
+                }
+                "Size" -> when {
+                    obj.isGuiElement -> obj.guiSize
+                    obj.className == "BlurEffect" -> obj.blurSize.toDouble()
+                    else -> obj.size
+                }
+                "Velocity", "AssemblyLinearVelocity" -> obj.velocity
+                "RotVelocity", "AssemblyAngularVelocity" -> obj.rotVelocity
+                "Part0" -> obj.part0
+                "Part1" -> obj.part1
+                "Attachment0" -> obj.attachment0
+                "Attachment1" -> obj.attachment1
+                "C0" -> obj.c0
+                "C1" -> obj.c1
+                "Length" -> obj.ropeLength.toDouble()
+                "Stiffness" -> obj.springStiffness.toDouble()
+                "Damping" -> obj.springDamping.toDouble()
+                "FreeLength" -> obj.springFreeLength.toDouble()
+                "AngularVelocity" -> obj.angularVelocityScalar.toDouble()
+                "VectorVelocity" -> obj.moverVelocity
+                "Force" -> obj.moverForce
+                "Angle" -> obj.lightAngle.toDouble()
+                "Face" -> if (obj.className == "SurfaceGui") obj.surfaceFace else obj.lightFace
+                "Density" -> if (obj.className == "Atmosphere") obj.atmoDensity.toDouble() else obj.density.toDouble()
+                "Haze" -> obj.atmoHaze.toDouble()
+                "Glare" -> obj.atmoGlare.toDouble()
+                "Offset" -> obj.atmoOffset.toDouble()
+                "Spread" -> obj.sunRaysSpread.toDouble()
+                "FillColor" -> obj.highlightFillColor
+                "OutlineColor" -> obj.highlightOutlineColor
+                "FillTransparency" -> obj.highlightFillTransparency.toDouble()
+                "OutlineTransparency" -> obj.highlightOutlineTransparency.toDouble()
+                "Width0" -> obj.beamWidth0.toDouble()
+                "Width1" -> obj.beamWidth1.toDouble()
+                "Color" -> when (obj.className) {
+                    "UIGradient" -> if (obj.gradientColors.isNotEmpty()) ColorSequence(obj.gradientColors) else ColorSequence.single(Color3.WHITE)
+                    "ParticleEmitter", "Beam", "Trail" -> obj.particleColor
+                    "Atmosphere" -> obj.atmoColor
+                    else -> obj.color
+                }
+                "BrickColor" -> obj.color
+                "Material" -> obj.material
+                "Transparency" -> obj.transparency.toDouble()
+                "Reflectance" -> obj.reflectance.toDouble()
+                "Anchored" -> obj.anchored
+                "CanCollide" -> obj.canCollide
+                "Enabled" -> when {
+                    obj.isGuiElement -> obj.guiEnabled
+                    obj.className in setOf("ParticleEmitter", "Beam", "Trail") -> obj.emitterEnabled
+                    obj.className == "ProximityPrompt" -> obj.promptEnabled
+                    obj.className in CONSTRAINT_CLASSES -> obj.constraintEnabled
+                    else -> obj.lightEnabled
+                }
+                "Brightness" -> if (obj.className == "ColorCorrectionEffect") obj.ccBrightness.toDouble() else obj.lightBrightness.toDouble()
+                "Range" -> obj.lightRange.toDouble()
+                "Intensity" -> if (obj.className == "SunRaysEffect") obj.sunRaysIntensity.toDouble() else obj.lightBrightness.toDouble()
+                "TintColor" -> obj.ccTintColor
+                "Saturation" -> obj.ccSaturation.toDouble()
+                "Contrast" -> obj.ccContrast.toDouble()
+                "Visible" -> obj.guiVisible
+                "Text" -> obj.labelText
+                "PlaceholderText" -> obj.placeholderText
+                "TextEditable" -> obj.textEditable
+                "ClearTextOnFocus" -> obj.clearTextOnFocus
+                "Focused" -> SignalProxy(textBoxFocusedListeners.getOrPut(obj.id) { mutableListOf() })
+                "FocusLost" -> SignalProxy(textBoxFocusLostListeners.getOrPut(obj.id) { mutableListOf() })
+                "LayoutOrder" -> obj.layoutOrder.toDouble()
+                "CanvasSize" -> if (obj.className == "SurfaceGui") obj.surfaceCanvasSize else obj.canvasSize
+                "CanvasPosition" -> obj.canvasPosition
+                "ScrollingEnabled" -> obj.scrollingEnabled
+                "CellSize" -> obj.cellSize
+                "CellPadding" -> obj.cellPadding
+                "AspectRatio" -> obj.aspectRatio.toDouble()
+                "Scale" -> obj.uiScale.toDouble()
+                "Rotation" -> obj.gradientRotation.toDouble()
+                "PaddingTop" -> obj.paddingTop
+                "PaddingBottom" -> obj.paddingBottom
+                "PaddingLeft" -> obj.paddingLeft
+                "PaddingRight" -> obj.paddingRight
+                "CurrentPage" -> if (obj.className == "UIPageLayout") pageLayoutChildren(obj).getOrNull(obj.currentPageIndex) else obj.findFirstChild("CurrentPage")
+                "Next" -> if (obj.className == "UIPageLayout") {
+                    NativeFn {
+                        val pages = pageLayoutChildren(obj)
+                        if (pages.isNotEmpty()) {
+                            obj.currentPageIndex = (obj.currentPageIndex + 1).coerceAtMost(pages.lastIndex)
+                            onGuiChanged()
+                        }
+                        null
+                    }
+                } else obj.findFirstChild("Next")
+                "Previous" -> if (obj.className == "UIPageLayout") {
+                    NativeFn {
+                        if (obj.currentPageIndex > 0) {
+                            obj.currentPageIndex -= 1
+                            onGuiChanged()
+                        }
+                        null
+                    }
+                } else obj.findFirstChild("Previous")
+                "JumpTo" -> NativeFn { args ->
+                    val target = args.firstOrNull() as? RbxInstance
+                    val pages = pageLayoutChildren(obj)
+                    val idx = pages.indexOfFirst { it === target }
+                    if (idx >= 0) {
+                        obj.currentPageIndex = idx
+                        onGuiChanged()
+                    }
+                    null
+                }
+                "JumpToIndex" -> NativeFn { args ->
+                    val pages = pageLayoutChildren(obj)
+                    val idx = ((args.firstOrNull() as? Number)?.toInt() ?: 0).coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                    obj.currentPageIndex = idx
+                    onGuiChanged()
+                    null
+                }
+                "BackgroundColor3" -> obj.backgroundColor
+                "BackgroundTransparency" -> obj.backgroundTransparency.toDouble()
+                "TextColor3" -> obj.textColor
+                "TextSize" -> obj.textSize.toDouble()
+                "Image" -> obj.imageUrl
+                "ImageColor3" -> obj.imageColor
+                "ImageTransparency" -> obj.imageTransparency.toDouble()
+                "AnchorPoint" -> obj.anchorPoint
+                "ZIndex" -> obj.zIndex.toDouble()
+                "Adornee" -> obj.adornee
+                "StudsOffset" -> obj.studsOffset
+                "MaxDistance" -> obj.maxDistance.toDouble()
+                "ActionText" -> obj.actionText
+                "ObjectText" -> obj.objectText
+                "HoldDuration" -> obj.holdDuration.toDouble()
+                "MaxActivationDistance" -> if (obj.className == "ClickDetector") obj.clickMaxDistance.toDouble() else obj.maxActivationDistance.toDouble()
+                "Triggered" -> SignalProxy(promptListeners.getOrPut(obj.id) { mutableListOf() })
+                "MouseClick" -> SignalProxy(clickDetectorListeners.getOrPut(obj.id) { mutableListOf() })
+                "ToolTip" -> obj.toolTip
+                "CanBeDropped" -> obj.canBeDropped
+                "RequiresHandle" -> obj.requiresHandle
+                "GripPos" -> obj.gripPos
+                "Equipped" -> SignalProxy(toolEquippedListeners.getOrPut(obj.id) { mutableListOf() })
+                "Unequipped" -> SignalProxy(toolUnequippedListeners.getOrPut(obj.id) { mutableListOf() })
+                "Rate" -> obj.particleRate.toDouble()
+                "Emit" -> NativeFn { args ->
+                    val count = (args.firstOrNull() as? Number)?.toInt() ?: 10
+                    onEmitParticles(obj, count.coerceIn(1, 80))
+                    null
+                }
+                "FireServer" -> NativeFn { args ->
+                    dispatchSignalList(remoteServerEventListeners[obj.id], listOf(localPlayerInstance) + args, obj.name)
+                    null
+                }
+                "FireClient" -> NativeFn { args ->
+                    val payload = if (args.size > 1) args.drop(1) else emptyList()
+                    dispatchSignalList(remoteClientEventListeners[obj.id], payload, obj.name)
+                    null
+                }
+                "FireAllClients" -> NativeFn { args ->
+                    dispatchSignalList(remoteClientEventListeners[obj.id], args, obj.name)
+                    null
+                }
+                "OnServerEvent" -> SignalProxy(remoteServerEventListeners.getOrPut(obj.id) { mutableListOf() })
+                "OnClientEvent" -> SignalProxy(remoteClientEventListeners.getOrPut(obj.id) { mutableListOf() })
+                "InvokeServer" -> NativeFn { args ->
+                    val handler = remoteServerInvokeHandlers[obj.id]
+                    handler?.invoke(listOf(localPlayerInstance) + args)
+                }
+                "Fire" -> NativeFn { args ->
+                    dispatchSignalList(bindableEventListeners[obj.id], args, obj.name)
+                    null
+                }
+                "Event" -> SignalProxy(bindableEventListeners.getOrPut(obj.id) { mutableListOf() })
+                "Invoke" -> NativeFn { args ->
+                    val handler = bindableInvokeHandlers[obj.id]
+                    handler?.invoke(args)
+                }
+                "MouseButton1Click", "MouseButton1Down", "Activated" -> if (obj.className == "Tool") {
+                    SignalProxy(toolActivatedListeners.getOrPut(obj.id) { mutableListOf() })
+                } else {
+                    SignalProxy(guiClickListeners.getOrPut(obj.id) { mutableListOf() })
+                }
+                "ChildAdded" -> SignalProxy(childAddedListeners.getOrPut(obj.id) { mutableListOf() })
+                "ChildRemoved" -> SignalProxy(childRemovedListeners.getOrPut(obj.id) { mutableListOf() })
+                "DescendantAdded" -> SignalProxy(descendantAddedListeners.getOrPut(obj.id) { mutableListOf() })
+                "GetPropertyChangedSignal" -> NativeFn { args ->
+                    val prop = args.firstOrNull()?.toString() ?: ""
+                    SignalProxy(propChangedListeners.getOrPut("${obj.id}:$prop") { mutableListOf() })
+                }
+                "GetAttribute" -> NativeFn { args ->
+                    val attr = args.firstOrNull()?.toString() ?: ""
+                    obj.attributes[attr]
+                }
+                "SetAttribute" -> NativeFn { args ->
+                    val attr = args.getOrNull(0)?.toString() ?: return@NativeFn null
+                    val v = args.getOrNull(1)
+                    if (v == null) obj.attributes.remove(attr) else obj.attributes[attr] = v
+                    dispatchSignalList(attrChangedListeners["${obj.id}:$attr"], emptyList(), obj.name)
+                    null
+                }
+                "GetAttributes" -> NativeFn {
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    obj.attributes.forEach { (ak, av) -> tbl[ak] = av }
+                    tbl
+                }
+                "GetAttributeChangedSignal" -> NativeFn { args ->
+                    val attr = args.firstOrNull()?.toString() ?: ""
+                    SignalProxy(attrChangedListeners.getOrPut("${obj.id}:$attr") { mutableListOf() })
+                }
+                "SoundId" -> obj.soundId
+                "Volume" -> obj.soundVolume.toDouble()
+                "Looped" -> obj.soundLooped
+                "Playing", "IsPlaying" -> obj.soundPlaying
+                "PlaybackSpeed" -> obj.soundPlaybackSpeed.toDouble()
+                "RollOffMaxDistance" -> obj.rollOffMaxDistance.toDouble()
+                "Play" -> NativeFn {
+                    if (audioEngine != null) {
+                        audioEngine.playSoundNow(obj)
+                    } else {
+                        obj.soundPlaying = true
+                    }
+                    null
+                }
+                "Stop" -> NativeFn {
+                    if (audioEngine != null) {
+                        audioEngine.stopSound(obj)
+                    } else {
+                        obj.soundPlaying = false
+                    }
+                    null
+                }
+                "Pause" -> NativeFn {
+                    if (audioEngine != null) {
+                        audioEngine.pauseSound(obj)
+                    } else {
+                        obj.soundPlaying = false
+                    }
+                    null
+                }
+                "Clone" -> NativeFn {
+                    obj.deepClone("_CLONE_${System.nanoTime()}")
+                }
+                "Touched" -> SignalProxy(touchedListeners.getOrPut(obj.id) { mutableListOf() })
+                "Raycast" -> NativeFn { args ->
+                    val origin = args.getOrNull(0) as? Vec3 ?: return@NativeFn null
+                    val dir = args.getOrNull(1) as? Vec3 ?: return@NativeFn null
+                    val params = args.getOrNull(2) as? RaycastParamsProxy
+                    LuauTweenHelper.raycast(
+                        place = place,
+                        origin = origin,
+                        direction = dir,
+                        filterList = params?.filterList ?: emptyList(),
+                        isInclude = params?.isInclude ?: false
+                    )
+                }
+                "GetPartBoundsInBox" -> NativeFn { args ->
+                    val cf = args.getOrNull(0) as? CFrame ?: CFrame.IDENTITY
+                    val sz = args.getOrNull(1) as? Vec3 ?: Vec3(4f, 4f, 4f)
+                    val op = args.getOrNull(2) as? OverlapParamsProxy
+                    val found = LuauSpatialQuery.getPartBoundsInBox(
+                        place = place,
+                        boxCFrame = cf,
+                        boxSize = sz,
+                        filterList = op?.filterList ?: emptyList(),
+                        isInclude = op?.isInclude ?: false,
+                        maxParts = op?.maxParts ?: 0
+                    )
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    found.forEachIndexed { idx, p -> tbl[(idx + 1).toDouble()] = p }
+                    tbl
+                }
+                "GetPartsInPart" -> NativeFn { args ->
+                    val part = args.getOrNull(0) as? RbxInstance ?: return@NativeFn mutableMapOf<Any?, Any?>()
+                    val op = args.getOrNull(1) as? OverlapParamsProxy
+                    val found = LuauSpatialQuery.getPartsInPart(
+                        place = place,
+                        sourcePart = part,
+                        filterList = op?.filterList ?: emptyList(),
+                        isInclude = op?.isInclude ?: false,
+                        maxParts = op?.maxParts ?: 0
+                    )
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    found.forEachIndexed { idx, p -> tbl[(idx + 1).toDouble()] = p }
+                    tbl
+                }
+                "GetService" -> NativeFn { args ->
+                    when (val svc = args.firstOrNull()?.toString()) {
+                        "Workspace" -> place.workspace
+                        "Lighting" -> LightingServiceProxy
+                        "RunService" -> RunServiceProxy
+                        "Players" -> PlayersServiceProxy
+                        "TweenService" -> TweenServiceProxy
+                        "UserInputService" -> UserInputServiceProxy
+                        "CollectionService" -> CollectionServiceProxy
+                        "Debris" -> DebrisServiceProxy
+                        "ContextActionService" -> ContextActionServiceProxy
+                        "PathfindingService" -> PathfindingServiceProxy
+                        "DataStoreService" -> DataStoreServiceProxy
+                        "MarketplaceService" -> MarketplaceServiceProxy
+                        "HttpService" -> HttpServiceProxy
+                        "ContentProvider" -> ContentProviderProxy
+                        "StarterPack" -> place.starterPack ?: RbxInstance("STARTER_PACK_EMPTY", "StarterPack", "StarterPack")
+                        "StarterGui" -> place.starterGui ?: RbxInstance("STARTER_GUI_EMPTY", "StarterGui", "StarterGui")
+                        "StarterPlayer" -> place.starterPlayer ?: RbxInstance("STARTER_PLAYER_EMPTY", "StarterPlayer", "StarterPlayer")
+                        "SoundService" -> place.root.findFirstChild("SoundService") ?: RbxInstance("SOUND_SVC_EMPTY", "SoundService", "SoundService")
+                        "ReplicatedStorage" -> place.root.findFirstChild("ReplicatedStorage") ?: RbxInstance("REP_STORAGE_EMPTY", "ReplicatedStorage", "ReplicatedStorage")
+                        "ReplicatedFirst" -> place.root.findFirstChild("ReplicatedFirst") ?: RbxInstance("REP_FIRST_EMPTY", "ReplicatedFirst", "ReplicatedFirst")
+                        "ServerScriptService" -> place.root.findFirstChild("ServerScriptService") ?: RbxInstance("SSS_EMPTY", "ServerScriptService", "ServerScriptService")
+                        "ServerStorage" -> place.root.findFirstChild("ServerStorage") ?: RbxInstance("SS_EMPTY", "ServerStorage", "ServerStorage")
+                        else -> place.root.findFirstChild(svc ?: "")
+                    }
+                }
+                "Players" -> PlayersServiceProxy
+                "Workspace" -> place.workspace
+                "Lighting" -> LightingServiceProxy
+                "FindFirstChild" -> NativeFn { args ->
+                    val target = args.firstOrNull()?.toString() ?: ""
+                    val rec = args.getOrNull(1) as? Boolean ?: false
+                    obj.findFirstChild(target, rec)
+                }
+                "WaitForChild" -> NativeFn { args ->
+                    val target = args.firstOrNull()?.toString() ?: ""
+                    obj.findFirstChild(target)?.let { return@NativeFn it }
+                    val timeoutSec = (args.getOrNull(1) as? Number)?.toDouble()
+                    suspendCancellableCoroutine<RbxInstance?> { cont ->
+                        val entry = WaitForChildEntry(target, cont)
+                        val queue = waitForChildQueue.getOrPut(obj.id) { mutableListOf() }
+                        queue.add(entry)
+                        if (timeoutSec != null) {
+                            scope.launch {
+                                suspendCancellableCoroutine<Double> { tCont ->
+                                    sleepQueue.add(WakeEntry(simTime + timeoutSec.coerceAtLeast(0.016), tCont))
+                                }
+                                if (cont.isActive) {
+                                    queue.remove(entry)
+                                    cont.resume(obj.findFirstChild(target))
+                                }
+                            }
+                        }
+                    }
+                }
+                "FindFirstChildOfClass", "FindFirstChildWhichIsA" -> NativeFn { args ->
+                    val targetCls = args.firstOrNull()?.toString() ?: ""
+                    val rec = args.getOrNull(1) as? Boolean ?: false
+                    val pool = if (rec) obj.getDescendants() else obj.children
+                    pool.firstOrNull {
+                        it.className.equals(targetCls, ignoreCase = true) ||
+                            (targetCls == "BasePart" && it.isBasePart) ||
+                            (targetCls == "GuiObject" && it.isGuiElement)
+                    }
+                }
+                "FindFirstAncestor" -> NativeFn { args ->
+                    obj.findFirstAncestor(args.firstOrNull()?.toString() ?: "")
+                }
+                "FindFirstAncestorOfClass", "FindFirstAncestorWhichIsA" -> NativeFn { args ->
+                    obj.findFirstAncestorOfClass(args.firstOrNull()?.toString() ?: "")
+                }
+                "IsDescendantOf" -> NativeFn { args ->
+                    obj.isDescendantOf(args.firstOrNull() as? RbxInstance)
+                }
+                "IsAncestorOf" -> NativeFn { args ->
+                    (args.firstOrNull() as? RbxInstance)?.isDescendantOf(obj) == true
+                }
+                "IsA" -> NativeFn { args ->
+                    val targetCls = args.firstOrNull()?.toString() ?: ""
+                    obj.className.equals(targetCls, ignoreCase = true) ||
+                        (targetCls == "BasePart" && obj.isBasePart) ||
+                        (targetCls == "GuiObject" && obj.isGuiElement) ||
+                        (targetCls == "Instance")
+                }
+                "GetChildren" -> NativeFn {
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    obj.children.forEachIndexed { idx, c -> tbl[(idx + 1).toDouble()] = c }
+                    tbl
+                }
+                "GetDescendants" -> NativeFn {
+                    val tbl = mutableMapOf<Any?, Any?>()
+                    obj.getDescendants().forEachIndexed { idx, c -> tbl[(idx + 1).toDouble()] = c }
+                    tbl
+                }
+                "ClearAllChildren" -> NativeFn {
+                    obj.children.toList().forEach { destroyRbxInstance(it) }
+                    null
+                }
+                "Destroy" -> NativeFn {
+                    destroyRbxInstance(obj)
+                    null
+                }
+                else -> obj.findFirstChild(k)
+            }
+            else -> null
+        }
+    }
+
+    private fun destroyRbxInstance(obj: RbxInstance) {
+        val wasGui = obj.isGuiElement || isDescendantOf(obj, playerGuiFolder)
+        val oldParent = obj.parent
+        oldParent?.children?.remove(obj)
+        obj.parent = null
+        place.allParts.remove(obj)
+        place.constraints.remove(obj)
+        place.beamsAndTrails.remove(obj)
+        place.highlights.remove(obj)
+        for (d in obj.getDescendants()) {
+            place.allParts.remove(d)
+            place.constraints.remove(d)
+            place.beamsAndTrails.remove(d)
+            place.highlights.remove(d)
+        }
+        if (oldParent != null) {
+            dispatchSignalList(childRemovedListeners[oldParent.id], listOf(obj), oldParent.name)
+        }
+        if (wasGui) onGuiChanged()
+    }
+
+    private suspend fun setProperty(obj: Any?, key: Any?, value: Any?) {
+        val k = key?.toString() ?: return
+        when (obj) {
+            is MutableMap<*, *> -> {
+                if (obj in frozenTables) {
+                    throw IllegalStateException("attempt to modify a readonly table")
+                }
+                val niMeta = metatables[obj]?.get("__newindex")
+                if (niMeta != null && !obj.containsKey(key)) {
+                    when (niMeta) {
+                        is MutableMap<*, *> -> {
+                            @Suppress("UNCHECKED_CAST")
+                            (niMeta as MutableMap<Any?, Any?>)[key] = value
+                        }
+                        else -> callCallable(niMeta, listOf(obj, key, value))
+                    }
+                    return
+                }
+                @Suppress("UNCHECKED_CAST")
+                (obj as MutableMap<Any?, Any?>)[key] = value
+            }
+            is RaycastParamsProxy -> when (k) {
+                "FilterDescendantsInstances" -> {
+                    obj.filterList.clear()
+                    val tbl = value as? Map<*, *>
+                    tbl?.values?.forEach { v -> if (v is RbxInstance) obj.filterList.add(v) }
+                }
+                "FilterType" -> {
+                    val s = value?.toString() ?: "Exclude"
+                    obj.isInclude = s.contains("Include", ignoreCase = true) || s.contains("White", ignoreCase = true)
+                }
+            }
+            is OverlapParamsProxy -> when (k) {
+                "FilterDescendantsInstances" -> {
+                    obj.filterList.clear()
+                    val tbl = value as? Map<*, *>
+                    tbl?.values?.forEach { v -> if (v is RbxInstance) obj.filterList.add(v) }
+                }
+                "FilterType" -> {
+                    val s = value?.toString() ?: "Exclude"
+                    obj.isInclude = s.contains("Include", ignoreCase = true) || s.contains("White", ignoreCase = true)
+                }
+                "MaxParts" -> obj.maxParts = ((value as? Number)?.toInt() ?: 0).coerceAtLeast(0)
+            }
+            is CameraProxy -> when (k) {
+                "CFrame" -> if (value is CFrame) obj.customCFrame = value
+                "FieldOfView" -> obj.fieldOfView = ((value as? Number)?.toFloat() ?: 70f).coerceIn(10f, 120f)
+            }
+            is LightingServiceProxy -> when (k) {
+                "ClockTime" -> place.lighting.clockTime = ((value as? Number)?.toFloat() ?: 14f) % 24f
+                "Brightness" -> place.lighting.brightness = (value as? Number)?.toFloat() ?: 2f
+                "FogStart" -> place.lighting.fogStart = (value as? Number)?.toFloat() ?: 200f
+                "FogEnd" -> place.lighting.fogEnd = (value as? Number)?.toFloat() ?: 1200f
+                "FogColor" -> if (value is Color3) place.lighting.fogColor = value
+            }
+            is MarketplaceServiceProxy -> when (k) {
+                "ProcessReceipt" -> {
+                    processReceiptHandler = { callArgs -> callCallable(value, callArgs) }
+                }
+            }
+            is HumanoidProxy -> when (k) {
+                "Health" -> physics.health = (value as? Number)?.toFloat() ?: 100f
+                "WalkSpeed" -> physics.walkSpeed = (value as? Number)?.toFloat() ?: 18f
+                "JumpPower" -> physics.jumpPower = (value as? Number)?.toFloat() ?: 52f
+                "Sit" -> if (value == false) physics.standUp()
+                "PlatformStand" -> physics.platformStand = (value as? Boolean) ?: false
+                "RigType" -> when (value) {
+                    is AvatarRigType -> physics.rigType = value
+                    is String -> physics.rigType = if (value.contains("15")) AvatarRigType.R15 else AvatarRigType.R6
+                }
+            }
+            is AnimationTrackProxy -> when (k) {
+                "Looped" -> obj.state.looped = (value as? Boolean) ?: true
+                "Priority" -> obj.state.priority = (value as? Number)?.toInt() ?: obj.state.priority
+                "TimePosition" -> obj.state.timePosition = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, obj.state.length)
+            }
+            is RbxInstance -> {
+                when (k) {
+                    "Name" -> {
+                        obj.name = value?.toString() ?: obj.name
+                        syncLeaderstatsIfNeeded()
+                    }
+                    "Value" -> {
+                        if (obj.className == "KeyframeMarker") {
+                            obj.markerValue = luaToString(value)
+                        } else {
+                            obj.valueData = value
+                            syncLeaderstatsIfNeeded()
+                        }
+                    }
+                    "OnServerInvoke" -> {
+                        remoteServerInvokeHandlers[obj.id] = { callArgs -> callCallable(value, callArgs) }
+                    }
+                    "OnInvoke" -> {
+                        bindableInvokeHandlers[obj.id] = { callArgs -> callCallable(value, callArgs) }
+                    }
+                    "Parent" -> {
+                        val p = value as? RbxInstance
+                        if (p != null) {
+                            attachInstanceToParent(obj, p)
+                        } else {
+                            val wasGui = obj.isGuiElement || isDescendantOf(obj, playerGuiFolder)
+                            val oldParent = obj.parent
+                            oldParent?.children?.remove(obj)
+                            obj.parent = null
+                            place.allParts.remove(obj)
+                            place.constraints.remove(obj)
+                            place.beamsAndTrails.remove(obj)
+                            place.highlights.remove(obj)
+                            if (oldParent != null) {
+                                dispatchSignalList(childRemovedListeners[oldParent.id], listOf(obj), oldParent.name)
+                            }
+                            if (wasGui) onGuiChanged()
+                            syncLeaderstatsIfNeeded()
+                        }
+                    }
+                    "Position" -> if (obj.isGuiElement && value is UDim2) {
+                        obj.guiPosition = value
+                        onGuiChanged()
+                    } else if (value is Vec3) {
+                        obj.cframe = obj.cframe.copy(position = value)
+                    }
+                    "CFrame" -> if (value is CFrame) obj.cframe = value
+                    "Transform" -> if (value is CFrame) obj.motorTransform = value
+                    "AnimationId" -> obj.animationId = value?.toString() ?: ""
+                    "Time" -> obj.keyframeTime = ((value as? Number)?.toFloat() ?: 0f).coerceAtLeast(0f)
+                    "Loop" -> obj.animLoop = (value as? Boolean) ?: true
+                    "Priority" -> obj.animPriority = (value as? Number)?.toInt() ?: 2
+                    "Weight" -> obj.poseWeight = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0f, 10f)
+                    "Throttle", "ThrottleFloat" -> obj.throttleFloat = ((value as? Number)?.toFloat() ?: 0f).coerceIn(-1f, 1f)
+                    "Steer", "SteerFloat" -> obj.steerFloat = ((value as? Number)?.toFloat() ?: 0f).coerceIn(-1f, 1f)
+                    "MaxSpeed" -> obj.maxSpeed = ((value as? Number)?.toFloat() ?: 25f).coerceIn(1f, 300f)
+                    "Torque" -> obj.torque = ((value as? Number)?.toFloat() ?: 10f).coerceIn(0.1f, 500f)
+                    "TurnSpeed" -> obj.turnSpeed = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.1f, 20f)
+                    "MaxForce" -> when (value) {
+                        is Vec3 -> obj.maxForce = value
+                        is Number -> {
+                            val f = value.toFloat()
+                            obj.maxForce = Vec3(f, f, f)
+                        }
+                    }
+                    "Size" -> when {
+                        obj.isGuiElement && value is UDim2 -> {
+                            obj.guiSize = value
+                            onGuiChanged()
+                        }
+                        obj.className == "BlurEffect" -> {
+                            obj.blurSize = ((value as? Number)?.toFloat() ?: 8f).coerceIn(0f, 32f)
+                            if (obj.lightEnabled) place.lighting.blurSize = obj.blurSize
+                        }
+                        value is Vec3 -> obj.size = value
+                    }
+                    "Velocity", "AssemblyLinearVelocity" -> if (value is Vec3) {
+                        if (obj.className in setOf("LinearVelocity", "BodyVelocity")) {
+                            obj.moverVelocity = value
+                        } else {
+                            obj.velocity = value
+                        }
+                    }
+                    "RotVelocity", "AssemblyAngularVelocity" -> if (value is Vec3) obj.rotVelocity = value
+                    "Part0" -> {
+                        obj.part0 = value as? RbxInstance
+                        obj.weldRelCFrame = null
+                    }
+                    "Part1" -> {
+                        obj.part1 = value as? RbxInstance
+                        obj.weldRelCFrame = null
+                    }
+                    "Attachment0" -> obj.attachment0 = value as? RbxInstance
+                    "Attachment1" -> obj.attachment1 = value as? RbxInstance
+                    "C0" -> if (value is CFrame) obj.c0 = value
+                    "C1" -> if (value is CFrame) obj.c1 = value
+                    "ActuatorType" -> obj.actuatorType = value?.toString() ?: "None"
+                    "AngularVelocity" -> obj.angularVelocityScalar = (value as? Number)?.toFloat() ?: 0f
+                    "Length" -> obj.ropeLength = ((value as? Number)?.toFloat() ?: 10f).coerceAtLeast(0.1f)
+                    "Stiffness" -> obj.springStiffness = (value as? Number)?.toFloat() ?: 180f
+                    "Damping" -> obj.springDamping = (value as? Number)?.toFloat() ?: 14f
+                    "FreeLength" -> obj.springFreeLength = ((value as? Number)?.toFloat() ?: 6f).coerceAtLeast(0.1f)
+                    "VectorVelocity" -> if (value is Vec3) obj.moverVelocity = value
+                    "Force" -> if (value is Vec3) obj.moverForce = value
+                    "Angle" -> obj.lightAngle = ((value as? Number)?.toFloat() ?: 90f).coerceIn(1f, 180f)
+                    "Face" -> if (obj.className == "SurfaceGui") {
+                        obj.surfaceFace = NormalId.fromAny(value)
+                        onGuiChanged()
+                    } else {
+                        obj.lightFace = NormalId.fromAny(value)
+                    }
+                    "Density" -> {
+                        val d = (value as? Number)?.toFloat() ?: 0.3f
+                        if (obj.className == "Atmosphere") {
+                            obj.atmoDensity = d.coerceIn(0f, 1f)
+                            place.lighting.atmoDensity = obj.atmoDensity
+                        } else {
+                            obj.density = d.coerceIn(0.05f, 100f)
+                        }
+                    }
+                    "Offset" -> if (obj.className == "Atmosphere") {
+                        obj.atmoOffset = ((value as? Number)?.toFloat() ?: 0.25f).coerceIn(0f, 1f)
+                        place.lighting.atmoOffset = obj.atmoOffset
+                    }
+                    "Haze" -> {
+                        obj.atmoHaze = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 10f)
+                        place.lighting.atmoHaze = obj.atmoHaze
+                    }
+                    "Glare" -> {
+                        obj.atmoGlare = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 10f)
+                        place.lighting.atmoGlare = obj.atmoGlare
+                    }
+                    "Spread" -> {
+                        obj.sunRaysSpread = ((value as? Number)?.toFloat() ?: 0.4f).coerceIn(0.05f, 1f)
+                        place.lighting.sunRaysSpread = obj.sunRaysSpread
+                    }
+                    "FillColor" -> if (value is Color3) obj.highlightFillColor = value
+                    "OutlineColor" -> if (value is Color3) obj.highlightOutlineColor = value
+                    "FillTransparency" -> obj.highlightFillTransparency = ((value as? Number)?.toFloat() ?: 0.5f).coerceIn(0f, 1f)
+                    "OutlineTransparency" -> obj.highlightOutlineTransparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                    "Width0" -> obj.beamWidth0 = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 32f)
+                    "Width1" -> obj.beamWidth1 = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 32f)
+                    "Color", "BrickColor" -> when {
+                        value is ColorSequence -> {
+                            when (obj.className) {
+                                "UIGradient" -> {
+                                    obj.gradientColors = value.keypoints
+                                    onGuiChanged()
+                                }
+                                "ParticleEmitter", "Beam", "Trail" -> obj.particleColor = value.firstColor()
+                            }
+                        }
+                        value is Color3 -> when (obj.className) {
+                            "UIGradient" -> {
+                                obj.gradientColors = ColorSequence.single(value).keypoints
+                                onGuiChanged()
+                            }
+                            "ParticleEmitter", "Beam", "Trail" -> obj.particleColor = value
+                            "Atmosphere" -> {
+                                obj.atmoColor = value
+                                place.lighting.atmoColor = value
+                            }
+                            else -> obj.color = value
+                        }
+                    }
+                    "Material" -> when (value) {
+                        is RbxMaterial -> obj.material = value
+                        is String -> obj.material = RbxMaterial.fromName(value)
+                    }
+                    "Transparency" -> obj.transparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                    "Reflectance" -> obj.reflectance = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                    "Anchored" -> obj.anchored = (value as? Boolean) ?: true
+                    "CanCollide" -> obj.canCollide = (value as? Boolean) ?: true
+                    "Enabled" -> when {
+                        obj.isGuiElement -> {
+                            obj.guiEnabled = (value as? Boolean) ?: true
+                            onGuiChanged()
+                        }
+                        obj.className in setOf("ParticleEmitter", "Beam", "Trail") -> obj.emitterEnabled = (value as? Boolean) ?: true
+                        obj.className == "ProximityPrompt" -> obj.promptEnabled = (value as? Boolean) ?: true
+                        obj.className in CONSTRAINT_CLASSES -> obj.constraintEnabled = (value as? Boolean) ?: true
+                        obj.className == "ColorCorrectionEffect" -> {
+                            val en = (value as? Boolean) ?: true
+                            obj.lightEnabled = en
+                            if (!en) {
+                                place.lighting.tintColor = Color3.WHITE
+                                place.lighting.saturation = 0f
+                                place.lighting.contrast = 0f
+                                place.lighting.colorBrightness = 0f
+                            } else {
+                                place.lighting.tintColor = obj.ccTintColor
+                                place.lighting.saturation = obj.ccSaturation
+                                place.lighting.contrast = obj.ccContrast
+                                place.lighting.colorBrightness = obj.ccBrightness
+                            }
+                        }
+                        obj.className == "BloomEffect" -> {
+                            val en = (value as? Boolean) ?: true
+                            obj.lightEnabled = en
+                            place.lighting.bloomIntensity = if (en) obj.lightBrightness else 0f
+                        }
+                        obj.className == "BlurEffect" -> {
+                            val en = (value as? Boolean) ?: true
+                            obj.lightEnabled = en
+                            place.lighting.blurSize = if (en) obj.blurSize else 0f
+                        }
+                        obj.className == "SunRaysEffect" -> {
+                            val en = (value as? Boolean) ?: true
+                            obj.lightEnabled = en
+                            place.lighting.sunRaysIntensity = if (en) obj.sunRaysIntensity else 0f
+                        }
+                        else -> obj.lightEnabled = (value as? Boolean) ?: true
+                    }
+                    "Brightness" -> if (obj.className == "ColorCorrectionEffect") {
+                        obj.ccBrightness = (value as? Number)?.toFloat() ?: 0f
+                        if (obj.lightEnabled) place.lighting.colorBrightness = obj.ccBrightness
+                    } else {
+                        obj.lightBrightness = (value as? Number)?.toFloat() ?: 1f
+                    }
+                    "Intensity" -> when (obj.className) {
+                        "BloomEffect" -> {
+                            obj.lightBrightness = ((value as? Number)?.toFloat() ?: 0.4f).coerceIn(0f, 2f)
+                            if (obj.lightEnabled) place.lighting.bloomIntensity = obj.lightBrightness
+                        }
+                        "SunRaysEffect" -> {
+                            obj.sunRaysIntensity = ((value as? Number)?.toFloat() ?: 0.25f).coerceIn(0f, 2f)
+                            if (obj.lightEnabled) place.lighting.sunRaysIntensity = obj.sunRaysIntensity
+                        }
+                    }
+                    "TintColor" -> if (value is Color3) {
+                        obj.ccTintColor = value
+                        if (obj.className == "ColorCorrectionEffect" && obj.lightEnabled) {
+                            place.lighting.tintColor = value
+                        }
+                    }
+                    "Saturation" -> {
+                        obj.ccSaturation = (value as? Number)?.toFloat() ?: 0f
+                        if (obj.className == "ColorCorrectionEffect" && obj.lightEnabled) {
+                            place.lighting.saturation = obj.ccSaturation
+                        }
+                    }
+                    "Contrast" -> {
+                        obj.ccContrast = (value as? Number)?.toFloat() ?: 0f
+                        if (obj.className == "ColorCorrectionEffect" && obj.lightEnabled) {
+                            place.lighting.contrast = obj.ccContrast
+                        }
+                    }
+                    "Range" -> obj.lightRange = (value as? Number)?.toFloat() ?: 16f
+                    "ActionText" -> obj.actionText = luaToString(value)
+                    "ObjectText" -> obj.objectText = luaToString(value)
+                    "HoldDuration" -> obj.holdDuration = ((value as? Number)?.toFloat() ?: 0f).coerceAtLeast(0f)
+                    "MaxActivationDistance" -> {
+                        val d = ((value as? Number)?.toFloat() ?: 10f).coerceAtLeast(1f)
+                        if (obj.className == "ClickDetector") obj.clickMaxDistance = d else obj.maxActivationDistance = d
+                    }
+                    "Rate" -> obj.particleRate = ((value as? Number)?.toFloat() ?: 20f).coerceAtLeast(0f)
+                    "Visible" -> {
+                        obj.guiVisible = (value as? Boolean) ?: true
+                        onGuiChanged()
+                    }
+                    "Text" -> {
+                        obj.labelText = luaToString(value)
+                        onGuiChanged()
+                    }
+                    "PlaceholderText" -> {
+                        obj.placeholderText = luaToString(value)
+                        onGuiChanged()
+                    }
+                    "TextEditable" -> obj.textEditable = (value as? Boolean) ?: true
+                    "ClearTextOnFocus" -> obj.clearTextOnFocus = (value as? Boolean) ?: true
+                    "LayoutOrder" -> {
+                        obj.layoutOrder = (value as? Number)?.toInt() ?: 0
+                        onGuiChanged()
+                    }
+                    "CanvasSize" -> if (obj.className == "SurfaceGui" && value is Vec2) {
+                        obj.surfaceCanvasSize = value
+                        onGuiChanged()
+                    } else if (value is UDim2) {
+                        obj.canvasSize = value
+                        onGuiChanged()
+                    }
+                    "CanvasPosition" -> if (value is Vec2) {
+                        obj.canvasPosition = value
+                        onGuiChanged()
+                    }
+                    "ScrollingEnabled" -> {
+                        obj.scrollingEnabled = (value as? Boolean) ?: true
+                        onGuiChanged()
+                    }
+                    "CellSize" -> if (value is UDim2) {
+                        obj.cellSize = value
+                        onGuiChanged()
+                    }
+                    "CellPadding" -> if (value is UDim2) {
+                        obj.cellPadding = value
+                        onGuiChanged()
+                    }
+                    "AspectRatio" -> {
+                        obj.aspectRatio = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 20f)
+                        onGuiChanged()
+                    }
+                    "Scale" -> {
+                        obj.uiScale = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 10f)
+                        onGuiChanged()
+                    }
+                    "Rotation" -> {
+                        obj.gradientRotation = (value as? Number)?.toFloat() ?: 0f
+                        onGuiChanged()
+                    }
+                    "FillDirection" -> {
+                        obj.fillDirectionVertical = when (value) {
+                            is Number -> value.toInt() != 0
+                            is String -> !value.equals("Horizontal", ignoreCase = true)
+                            else -> true
+                        }
+                        onGuiChanged()
+                    }
+                    "PaddingTop" -> if (value is UDim) { obj.paddingTop = value; onGuiChanged() }
+                    "PaddingBottom" -> if (value is UDim) { obj.paddingBottom = value; onGuiChanged() }
+                    "PaddingLeft" -> if (value is UDim) { obj.paddingLeft = value; onGuiChanged() }
+                    "PaddingRight" -> if (value is UDim) { obj.paddingRight = value; onGuiChanged() }
+                    "BackgroundColor3" -> if (value is Color3) {
+                        obj.backgroundColor = value
+                        onGuiChanged()
+                    }
+                    "BackgroundTransparency" -> {
+                        obj.backgroundTransparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                        onGuiChanged()
+                    }
+                    "TextColor3" -> if (value is Color3) {
+                        obj.textColor = value
+                        onGuiChanged()
+                    }
+                    "TextSize" -> {
+                        obj.textSize = ((value as? Number)?.toFloat() ?: 14f).coerceIn(6f, 96f)
+                        onGuiChanged()
+                    }
+                    "Image" -> {
+                        obj.imageUrl = value?.toString() ?: ""
+                        onGuiChanged()
+                    }
+                    "ImageColor3" -> if (value is Color3) {
+                        obj.imageColor = value
+                        onGuiChanged()
+                    }
+                    "ImageTransparency" -> {
+                        obj.imageTransparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                        onGuiChanged()
+                    }
+                    "AnchorPoint" -> if (value is Vec2) {
+                        obj.anchorPoint = value
+                        onGuiChanged()
+                    }
+                    "ZIndex" -> {
+                        obj.zIndex = (value as? Number)?.toInt() ?: 1
+                        onGuiChanged()
+                    }
+                    "Adornee" -> {
+                        obj.adornee = value as? RbxInstance
+                        onGuiChanged()
+                    }
+                    "StudsOffset" -> if (value is Vec3) {
+                        obj.studsOffset = value
+                        onGuiChanged()
+                    }
+                    "SoundId" -> obj.soundId = value?.toString() ?: ""
+                    "Volume" -> obj.soundVolume = ((value as? Number)?.toFloat() ?: 0.5f).coerceIn(0f, 4f)
+                    "Looped" -> obj.soundLooped = (value as? Boolean) ?: false
+                    "Playing" -> {
+                        val play = (value as? Boolean) ?: false
+                        if (play) {
+                            if (audioEngine != null) audioEngine.playSoundNow(obj) else obj.soundPlaying = true
+                        } else {
+                            if (audioEngine != null) audioEngine.stopSound(obj) else obj.soundPlaying = false
+                        }
+                    }
+                    "PlaybackSpeed" -> obj.soundPlaybackSpeed = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.25f, 4f)
+                    "RollOffMaxDistance" -> obj.rollOffMaxDistance = ((value as? Number)?.toFloat() ?: 120f).coerceAtLeast(5f)
+                }
+                val propKey = "${obj.id}:$k"
+                if (propChangedListeners.containsKey(propKey)) {
+                    dispatchSignalList(propChangedListeners[propKey], emptyList(), obj.name)
+                }
+            }
+        }
+    }
+
+    private fun luaToString(v: Any?): String = when (v) {
+        null -> "nil"
+        is MultiReturn -> luaToString(v.values.firstOrNull())
+        is Double -> if (v % 1.0 == 0.0 && abs(v) < 1e12) v.toLong().toString() else v.toString()
+        is Vec3 -> "${v.x}, ${v.y}, ${v.z}"
+        is Color3 -> "${(v.r * 255).toInt()}, ${(v.g * 255).toInt()}, ${(v.b * 255).toInt()}"
+        is RbxInstance -> v.name
+        else -> v.toString()
+    }
+
+    private suspend fun luaToStringMeta(v: Any?): String {
+        if (v != null) {
+            val fn = metatables[v]?.get("__tostring")
+            if (fn != null) return callCallable(fn, listOf(v))?.toString() ?: ""
+        }
+        return luaToString(v)
+    }
+
+    // ---- AST & Evaluator ----
+
+    private class BreakException : RuntimeException()
+    private class ContinueException : RuntimeException()
+    private class ReturnException(val value: Any?) : RuntimeException()
+
+    private sealed interface Stmt {
+        data object NoOp : Stmt
+        data class DoBlock(val body: List<Stmt>) : Stmt
+        data class LocalAssign(val names: List<String>, val values: List<Expr>) : Stmt
+        data class Assign(val targets: List<Expr>, val values: List<Expr>) : Stmt
+        data class CompoundAssign(val target: Expr, val op: String, val value: Expr) : Stmt
+        data class ExprStmt(val expr: Expr) : Stmt
+        data class If(val branches: List<Pair<Expr, List<Stmt>>>, val elseBody: List<Stmt>?) : Stmt
+        data class While(val cond: Expr, val body: List<Stmt>) : Stmt
+        data class RepeatUntil(val body: List<Stmt>, val cond: Expr) : Stmt
+        data class ForNum(val varName: String, val start: Expr, val stop: Expr, val step: Expr?, val body: List<Stmt>) : Stmt
+        data class ForIn(val vars: List<String>, val iterExprs: List<Expr>, val body: List<Stmt>) : Stmt
+        data class FuncDef(val target: Expr, val params: List<String>, val hasVarargs: Boolean, val body: List<Stmt>, val isLocal: Boolean) : Stmt
+        data class Return(val exprs: List<Expr>) : Stmt
+        data object Break : Stmt
+        data object Continue : Stmt
+    }
+
+    private sealed interface Expr {
+        data class Lit(val value: Any?) : Expr
+        data class Ident(val name: String) : Expr
+        data object Varargs : Expr
+        data class TableLit(val entries: List<Pair<Expr?, Expr>>) : Expr
+        data class Field(val obj: Expr, val name: String) : Expr
+        data class Index(val obj: Expr, val index: Expr) : Expr
+        data class Call(val fn: Expr, val args: List<Expr>) : Expr
+        data class MethodCall(val obj: Expr, val name: String, val args: List<Expr>) : Expr
+        data class Binary(val op: String, val left: Expr, val right: Expr) : Expr
+        data class Unary(val op: String, val expr: Expr) : Expr
+        data class Lambda(val params: List<String>, val hasVarargs: Boolean, val body: List<Stmt>) : Expr
+        data class IfExpr(val branches: List<Pair<Expr, Expr>>, val elseExpr: Expr) : Expr
+        data class InterpString(val parts: List<Expr>) : Expr
+    }
+
+    private fun tickBudget() {
+        if (++opsBudget > 250_000) {
+            throw IllegalStateException("Script execution budget exceeded (missing wait() in loop?)")
+        }
+    }
+
+    private fun unpackValues(exprs: List<Any?>): List<Any?> {
+        if (exprs.isEmpty()) return emptyList()
+        val out = mutableListOf<Any?>()
+        for (i in exprs.indices) {
+            val v = exprs[i]
+            if (i == exprs.lastIndex && v is MultiReturn) {
+                out.addAll(v.values)
+            } else if (v is MultiReturn) {
+                out.add(v.values.firstOrNull())
+            } else {
+                out.add(v)
+            }
+        }
+        return out
+    }
+
+    private suspend fun evalBlock(stmts: List<Stmt>, env: Env) {
+        for (s in stmts) {
+            tickBudget()
+            when (s) {
+                is Stmt.NoOp -> {}
+                is Stmt.DoBlock -> evalBlock(s.body, Env(env))
+                is Stmt.LocalAssign -> {
+                    val vals = unpackValues(s.values.map { evalExpr(it, env) })
+                    for (i in s.names.indices) {
+                        env.defineLocal(s.names[i], vals.getOrNull(i))
+                    }
+                }
+                is Stmt.Assign -> {
+                    val vals = unpackValues(s.values.map { evalExpr(it, env) })
+                    for (i in s.targets.indices) {
+                        assignTarget(s.targets[i], vals.getOrNull(i), env)
+                    }
+                }
+                is Stmt.CompoundAssign -> {
+                    val cur = evalExpr(s.target, env)
+                    val rhs = evalExpr(s.value, env)
+                    val res = evalBinary(s.op, cur, rhs)
+                    assignTarget(s.target, res, env)
+                }
+                is Stmt.ExprStmt -> evalExpr(s.expr, env)
+                is Stmt.If -> {
+                    var matched = false
+                    for ((cond, body) in s.branches) {
+                        if (isTruthy(evalExpr(cond, env))) {
+                            evalBlock(body, Env(env))
+                            matched = true
+                            break
+                        }
+                    }
+                    if (!matched && s.elseBody != null) {
+                        evalBlock(s.elseBody, Env(env))
+                    }
+                }
+                is Stmt.While -> {
+                    while (isTruthy(evalExpr(s.cond, env))) {
+                        tickBudget()
+                        try {
+                            evalBlock(s.body, Env(env))
+                        } catch (_: ContinueException) {
+                            continue
+                        } catch (_: BreakException) {
+                            break
+                        }
+                    }
+                }
+                is Stmt.RepeatUntil -> {
+                    do {
+                        tickBudget()
+                        val loopEnv = Env(env)
+                        try {
+                            evalBlock(s.body, loopEnv)
+                        } catch (_: ContinueException) {
+                            // still evaluate until condition in loopEnv
+                        } catch (_: BreakException) {
+                            break
+                        }
+                    } while (!isTruthy(evalExpr(s.cond, loopEnv)))
+                }
+                is Stmt.ForNum -> {
+                    val start = (evalExpr(s.start, env) as? Number)?.toDouble() ?: 0.0
+                    val stop = (evalExpr(s.stop, env) as? Number)?.toDouble() ?: 0.0
+                    val step = (s.step?.let { evalExpr(it, env) } as? Number)?.toDouble() ?: 1.0
+                    var i = start
+                    while ((step > 0 && i <= stop) || (step < 0 && i >= stop)) {
+                        tickBudget()
+                        val loopEnv = Env(env)
+                        loopEnv.defineLocal(s.varName, i)
+                        try {
+                            evalBlock(s.body, loopEnv)
+                        } catch (_: ContinueException) {
+                            // proceed to increment
+                        } catch (_: BreakException) {
+                            break
+                        }
+                        i += step
+                    }
+                }
+                is Stmt.ForIn -> {
+                    val evaled = unpackValues(s.iterExprs.map { evalExpr(it, env) })
+                    val iter = evaled.getOrNull(0)
+                    if (iter is Map<*, *>) {
+                        // Luau generalized table iteration
+                        for ((k, v) in iter.entries.toList()) {
+                            tickBudget()
+                            val loopEnv = Env(env)
+                            if (s.vars.isNotEmpty()) loopEnv.defineLocal(s.vars[0], k)
+                            if (s.vars.size > 1) loopEnv.defineLocal(s.vars[1], v)
+                            try {
+                                evalBlock(s.body, loopEnv)
+                            } catch (_: ContinueException) {
+                                continue
+                            } catch (_: BreakException) {
+                                break
+                            }
+                        }
+                    } else {
+                        val state = evaled.getOrNull(1)
+                        var controlVar = evaled.getOrNull(2)
+                        while (true) {
+                            tickBudget()
+                            val res = callCallable(iter, listOf(state, controlVar))
+                            val pair = when (res) {
+                                is MultiReturn -> res.values
+                                is List<*> -> res
+                                null -> break
+                                else -> listOf(res)
+                            }
+                            if (pair.isEmpty() || pair[0] == null) break
+                            controlVar = pair[0]
+                            val loopEnv = Env(env)
+                            for (idx in s.vars.indices) {
+                                loopEnv.defineLocal(s.vars[idx], pair.getOrNull(idx))
+                            }
+                            try {
+                                evalBlock(s.body, loopEnv)
+                            } catch (_: ContinueException) {
+                                continue
+                            } catch (_: BreakException) {
+                                break
+                            }
+                        }
+                    }
+                }
+                is Stmt.FuncDef -> {
+                    val fn = ScriptFn(s.params, s.hasVarargs, s.body, env)
+                    if (s.isLocal && s.target is Expr.Ident) {
+                        env.defineLocal(s.target.name, fn)
+                    } else {
+                        assignTarget(s.target, fn, env)
+                    }
+                }
+                is Stmt.Return -> {
+                    if (s.exprs.isEmpty()) throw ReturnException(null)
+                    val evaled = unpackValues(s.exprs.map { evalExpr(it, env) })
+                    val finalRet = when (evaled.size) {
+                        0 -> null
+                        1 -> evaled[0]
+                        else -> MultiReturn(evaled)
+                    }
+                    throw ReturnException(finalRet)
+                }
+                is Stmt.Break -> throw BreakException()
+                is Stmt.Continue -> throw ContinueException()
+            }
+        }
+    }
+
+    private suspend fun assignTarget(target: Expr, value: Any?, env: Env) {
+        when (target) {
+            is Expr.Ident -> env.set(target.name, value)
+            is Expr.Field -> setProperty(evalExpr(target.obj, env), target.name, value)
+            is Expr.Index -> setProperty(evalExpr(target.obj, env), evalExpr(target.index, env), value)
+            else -> {}
+        }
+    }
+
+    private suspend fun evalExpr(expr: Expr, env: Env): Any? {
+        tickBudget()
+        return when (expr) {
+            is Expr.Lit -> expr.value
+            is Expr.Ident -> env.get(expr.name)
+            is Expr.Varargs -> {
+                val va = env.lookupVarargs()
+                when (va.size) {
+                    0 -> null
+                    1 -> va[0]
+                    else -> MultiReturn(va)
+                }
+            }
+            is Expr.Lambda -> ScriptFn(expr.params, expr.hasVarargs, expr.body, env)
+            is Expr.TableLit -> {
+                val map = mutableMapOf<Any?, Any?>()
+                var arrIdx = 1
+                for (i in expr.entries.indices) {
+                    val (kExpr, vExpr) = expr.entries[i]
+                    val v = evalExpr(vExpr, env)
+                    if (kExpr == null) {
+                        if (i == expr.entries.lastIndex && v is MultiReturn) {
+                            for (item in v.values) {
+                                map[(arrIdx++).toDouble()] = item
+                            }
+                        } else {
+                            map[(arrIdx++).toDouble()] = if (v is MultiReturn) v.values.firstOrNull() else v
+                        }
+                    } else {
+                        map[evalExpr(kExpr, env)] = if (v is MultiReturn) v.values.firstOrNull() else v
+                    }
+                }
+                map
+            }
+            is Expr.Field -> getProperty(evalExpr(expr.obj, env), expr.name)
+            is Expr.Index -> getProperty(evalExpr(expr.obj, env), evalExpr(expr.index, env))
+            is Expr.Call -> {
+                val fn = evalExpr(expr.fn, env)
+                val args = unpackValues(expr.args.map { evalExpr(it, env) })
+                callCallable(fn, args)
+            }
+            is Expr.MethodCall -> {
+                val obj = evalExpr(expr.obj, env)
+                val fn = getProperty(obj, expr.name)
+                val args = unpackValues(expr.args.map { evalExpr(it, env) })
+                if (fn is ScriptFn) {
+                    callCallable(fn, listOf(obj) + args)
+                } else {
+                    callCallable(fn, args)
+                }
+            }
+            is Expr.IfExpr -> {
+                for ((cond, valExpr) in expr.branches) {
+                    if (isTruthy(evalExpr(cond, env))) return evalExpr(valExpr, env)
+                }
+                evalExpr(expr.elseExpr, env)
+            }
+            is Expr.InterpString -> buildString {
+                for (part in expr.parts) {
+                    append(luaToStringMeta(evalExpr(part, env)))
+                }
+            }
+            is Expr.Unary -> {
+                val v = evalExpr(expr.expr, env)
+                when (expr.op) {
+                    "-" -> {
+                        val unm = metatables[v]?.get("__unm")
+                        if (unm != null) callCallable(unm, listOf(v))
+                        else when (v) {
+                            is Number -> -v.toDouble()
+                            is Vec3 -> -v
+                            else -> 0.0
+                        }
+                    }
+                    "not" -> !isTruthy(v)
+                    "#" -> {
+                        val lenFn = metatables[v]?.get("__len")
+                        if (lenFn != null) callCallable(lenFn, listOf(v))
+                        else when (v) {
+                            is String -> v.length.toDouble()
+                            is Map<*, *> -> luaArrayLen(v).toDouble()
+                            else -> 0.0
+                        }
+                    }
+                    else -> v
+                }
+            }
+            is Expr.Binary -> {
+                if (expr.op == "and") {
+                    val l = evalExpr(expr.left, env)
+                    return if (!isTruthy(l)) l else evalExpr(expr.right, env)
+                }
+                if (expr.op == "or") {
+                    val l = evalExpr(expr.left, env)
+                    return if (isTruthy(l)) l else evalExpr(expr.right, env)
+                }
+                val l = evalExpr(expr.left, env)
+                val r = evalExpr(expr.right, env)
+                evalBinary(expr.op, l, r)
+            }
+        }
+    }
+
+    private suspend fun evalBinary(op: String, l: Any?, r: Any?): Any? {
+        val metaOp = when (op) {
+            "+" -> "__add"
+            "-" -> "__sub"
+            "*" -> "__mul"
+            "/" -> "__div"
+            "//" -> "__idiv"
+            "%" -> "__mod"
+            "^" -> "__pow"
+            ".." -> "__concat"
+            else -> null
+        }
+        if (metaOp != null && (l != null || r != null)) {
+            val metaFn = (l?.let { metatables[it]?.get(metaOp) }) ?: (r?.let { metatables[it]?.get(metaOp) })
+            if (metaFn != null) return callCallable(metaFn, listOf(l, r))
+        }
+        if (op == "==" || op == "~=") {
+            val eqFn = if (l is Map<*, *> && r is Map<*, *>) {
+                metatables[l]?.get("__eq") ?: metatables[r]?.get("__eq")
+            } else null
+            val eqRes = if (eqFn != null) isTruthy(callCallable(eqFn, listOf(l, r))) else (l == r)
+            return if (op == "==") eqRes else !eqRes
+        }
+        if (op in setOf("<", "<=", ">", ">=")) {
+            val swap = op == ">" || op == ">="
+            val lhs = if (swap) r else l
+            val rhs = if (swap) l else r
+            val metaKey = if (op == "<" || op == ">") "__lt" else "__le"
+            val mFn = (lhs?.let { metatables[it]?.get(metaKey) }) ?: (rhs?.let { metatables[it]?.get(metaKey) })
+            if (mFn != null) return isTruthy(callCallable(mFn, listOf(lhs, rhs)))
+            if (lhs is String && rhs is String) {
+                val cmp = lhs.compareTo(rhs)
+                return if (op == "<" || op == ">") cmp < 0 else cmp <= 0
+            }
+            val a = (lhs as? Number)?.toDouble() ?: 0.0
+            val b = (rhs as? Number)?.toDouble() ?: 0.0
+            return if (op == "<" || op == ">") a < b else a <= b
+        }
+        return when (op) {
+            "+" -> when {
+                l is Number && r is Number -> l.toDouble() + r.toDouble()
+                l is Vec3 && r is Vec3 -> l + r
+                l is Vec2 && r is Vec2 -> l + r
+                l is CFrame && r is Vec3 -> l.copy(position = l.position + r)
+                else -> 0.0
+            }
+            "-" -> when {
+                l is Number && r is Number -> l.toDouble() - r.toDouble()
+                l is Vec3 && r is Vec3 -> l - r
+                l is Vec2 && r is Vec2 -> l - r
+                l is CFrame && r is Vec3 -> l.copy(position = l.position - r)
+                else -> 0.0
+            }
+            "*" -> when {
+                l is Number && r is Number -> l.toDouble() * r.toDouble()
+                l is Vec3 && r is Number -> l * r.toFloat()
+                l is Number && r is Vec3 -> r * l.toFloat()
+                l is Vec2 && r is Number -> l * r.toFloat()
+                l is Number && r is Vec2 -> r * l.toFloat()
+                l is CFrame && r is CFrame -> l * r
+                l is CFrame && r is Vec3 -> l.pointToWorldSpace(r)
+                else -> 0.0
+            }
+            "/" -> when {
+                l is Number && r is Number -> {
+                    val d = r.toDouble()
+                    if (d == 0.0) 0.0 else l.toDouble() / d
+                }
+                l is Vec3 && r is Number -> l / r.toFloat()
+                else -> 0.0
+            }
+            "//" -> {
+                val a = (l as? Number)?.toDouble() ?: 0.0
+                val b = (r as? Number)?.toDouble() ?: 1.0
+                if (b == 0.0) 0.0 else floor(a / b)
+            }
+            "%" -> {
+                val a = (l as? Number)?.toDouble() ?: 0.0
+                val b = (r as? Number)?.toDouble() ?: 1.0
+                if (b == 0.0) 0.0 else a % b
+            }
+            "^" -> ((l as? Number)?.toDouble() ?: 0.0).pow((r as? Number)?.toDouble() ?: 1.0)
+            ".." -> luaToStringMeta(l) + luaToStringMeta(r)
+            else -> null
+        }
+    }
+
+    private fun isTruthy(v: Any?): Boolean = v != null && v != false
+
+    // ---- Lexer & Recursive Descent Parser ----
+
+    private enum class TokType {
+        IDENT, NUMBER, STRING, INTERP, OP, PUNCT, EOF
+    }
+
+    private data class Token(
+        val type: TokType,
+        val text: String,
+        val interpSegs: List<Pair<Boolean, String>> = emptyList()
+    )
+
+    private class Lexer(private val src: String) {
+        private var pos = 0
+
+        private fun matchLongBracketOpen(at: Int): Int? {
+            if (at >= src.length || src[at] != '[') return null
+            var p = at + 1
+            var eqCount = 0
+            while (p < src.length && src[p] == '=') {
+                eqCount++
+                p++
+            }
+            return if (p < src.length && src[p] == '[') eqCount else null
+        }
+
+        private fun readLongBracket(startBracket: Int, eqCount: Int): String {
+            var p = startBracket + 2 + eqCount
+            if (p < src.length && src[p] == '\r') p++
+            if (p < src.length && src[p] == '\n') p++
+            val closeMarker = "]" + "=".repeat(eqCount) + "]"
+            val endIdx = src.indexOf(closeMarker, p)
+            return if (endIdx >= 0) {
+                pos = endIdx + closeMarker.length
+                src.substring(p, endIdx)
+            } else {
+                pos = src.length
+                src.substring(p)
+            }
+        }
+
+        fun tokenize(): List<Token> {
+            val out = ArrayList<Token>()
+            while (pos < src.length) {
+                val c = src[pos]
+                if (c.isWhitespace()) {
+                    pos++; continue
+                }
+                // Comments (single-line & multiline --[=[ ... ]=])
+                if (c == '-' && pos + 1 < src.length && src[pos + 1] == '-') {
+                    pos += 2
+                    val eqCount = matchLongBracketOpen(pos)
+                    if (eqCount != null) {
+                        readLongBracket(pos, eqCount)
+                    } else {
+                        while (pos < src.length && src[pos] != '\n') pos++
+                    }
+                    continue
+                }
+                // Long bracket strings [[...]] / [=[...]=]
+                if (c == '[') {
+                    val eqCount = matchLongBracketOpen(pos)
+                    if (eqCount != null) {
+                        out.add(Token(TokType.STRING, readLongBracket(pos, eqCount)))
+                        continue
+                    }
+                }
+                // Backtick interpolated strings `Hello {name}`
+                if (c == '`') {
+                    pos++
+                    val segs = mutableListOf<Pair<Boolean, String>>()
+                    val sb = StringBuilder()
+                    while (pos < src.length && src[pos] != '`') {
+                        if (src[pos] == '\\' && pos + 1 < src.length) {
+                            pos++
+                            sb.append(
+                                when (src[pos]) {
+                                    'n' -> '\n'
+                                    't' -> '\t'
+                                    'r' -> '\r'
+                                    else -> src[pos]
+                                }
+                            )
+                            pos++
+                        } else if (src[pos] == '{') {
+                            if (sb.isNotEmpty()) {
+                                segs.add(false to sb.toString())
+                                sb.clear()
+                            }
+                            pos++ // '{'
+                            val codeStart = pos
+                            var depth = 1
+                            var inQ: Char? = null
+                            while (pos < src.length && depth > 0) {
+                                val ch = src[pos]
+                                if (inQ != null) {
+                                    if (ch == '\\' && pos + 1 < src.length) pos++
+                                    else if (ch == inQ) inQ = null
+                                } else {
+                                    when (ch) {
+                                        '"', '\'' -> inQ = ch
+                                        '{' -> depth++
+                                        '}' -> depth--
+                                    }
+                                }
+                                if (depth > 0) pos++
+                            }
+                            val exprCode = src.substring(codeStart, pos)
+                            if (pos < src.length && src[pos] == '}') pos++
+                            segs.add(true to exprCode)
+                        } else {
+                            sb.append(src[pos])
+                            pos++
+                        }
+                    }
+                    if (pos < src.length && src[pos] == '`') pos++
+                    if (sb.isNotEmpty()) segs.add(false to sb.toString())
+                    out.add(Token(TokType.INTERP, "", segs))
+                    continue
+                }
+                // Quoted Strings
+                if (c == '"' || c == '\'') {
+                    val quote = c
+                    pos++
+                    val sb = StringBuilder()
+                    while (pos < src.length && src[pos] != quote) {
+                        if (src[pos] == '\\' && pos + 1 < src.length) {
+                            pos++
+                            when (src[pos]) {
+                                'n' -> sb.append('\n')
+                                't' -> sb.append('\t')
+                                'r' -> sb.append('\r')
+                                'a' -> sb.append('\u0007')
+                                'b' -> sb.append('\b')
+                                'f' -> sb.append('\u000C')
+                                '\n' -> sb.append('\n')
+                                'x' -> if (pos + 2 < src.length) {
+                                    val hex = src.substring(pos + 1, pos + 3).toIntOrNull(16)
+                                    if (hex != null) {
+                                        sb.append(hex.toChar())
+                                        pos += 2
+                                    } else sb.append('x')
+                                } else sb.append('x')
+                                in '0'..'9' -> {
+                                    var digits = src[pos].toString()
+                                    if (pos + 1 < src.length && src[pos + 1] in '0'..'9') {
+                                        digits += src[++pos]
+                                        if (pos + 1 < src.length && src[pos + 1] in '0'..'9') {
+                                            digits += src[++pos]
+                                        }
+                                    }
+                                    sb.append((digits.toIntOrNull() ?: 0).toChar())
+                                }
+                                else -> sb.append(src[pos])
+                            }
+                        } else {
+                            sb.append(src[pos])
+                        }
+                        pos++
+                    }
+                    if (pos < src.length) pos++
+                    out.add(Token(TokType.STRING, sb.toString()))
+                    continue
+                }
+                // Numbers (decimal, underscore, scientific, 0x hex, 0b binary)
+                if (c.isDigit() || (c == '.' && pos + 1 < src.length && src[pos + 1].isDigit())) {
+                    val start = pos
+                    if (c == '0' && pos + 1 < src.length && (src[pos + 1] == 'x' || src[pos + 1] == 'X')) {
+                        pos += 2
+                        while (pos < src.length && (src[pos].isDigit() || src[pos] in 'a'..'f' || src[pos] in 'A'..'F' || src[pos] == '_')) {
+                            pos++
+                        }
+                    } else if (c == '0' && pos + 1 < src.length && (src[pos + 1] == 'b' || src[pos + 1] == 'B')) {
+                        pos += 2
+                        while (pos < src.length && (src[pos] == '0' || src[pos] == '1' || src[pos] == '_')) {
+                            pos++
+                        }
+                    } else {
+                        while (pos < src.length && (src[pos].isDigit() || src[pos] == '.' || src[pos] == '_')) {
+                            pos++
+                        }
+                        if (pos < src.length && (src[pos] == 'e' || src[pos] == 'E')) {
+                            pos++
+                            if (pos < src.length && (src[pos] == '+' || src[pos] == '-')) pos++
+                            while (pos < src.length && (src[pos].isDigit() || src[pos] == '_')) pos++
+                        }
+                    }
+                    out.add(Token(TokType.NUMBER, src.substring(start, pos).replace("_", "")))
+                    continue
+                }
+                // Identifiers & Keywords
+                if (c.isLetter() || c == '_') {
+                    val start = pos
+                    while (pos < src.length && (src[pos].isLetterOrDigit() || src[pos] == '_')) pos++
+                    out.add(Token(TokType.IDENT, src.substring(start, pos)))
+                    continue
+                }
+                // Three-char operators
+                val three = if (pos + 2 < src.length) src.substring(pos, pos + 3) else ""
+                if (three in THREE_CHAR_OPS) {
+                    out.add(Token(TokType.OP, three))
+                    pos += 3
+                    continue
+                }
+                // Two-char operators
+                val two = if (pos + 1 < src.length) src.substring(pos, pos + 2) else ""
+                if (two in TWO_CHAR_OPS) {
+                    out.add(Token(TokType.OP, two))
+                    pos += 2
+                    continue
+                }
+                if (c in SINGLE_CHAR_OPS) {
+                    out.add(Token(TokType.OP, c.toString()))
+                    pos++
+                    continue
+                }
+                out.add(Token(TokType.PUNCT, c.toString()))
+                pos++
+            }
+            out.add(Token(TokType.EOF, ""))
+            return out
+        }
+    }
+
+    private data class FuncBody(val params: List<String>, val hasVarargs: Boolean, val body: List<Stmt>)
+
+    private class Parser(private val tokens: List<Token>) {
+        private var idx = 0
+
+        private fun peek(offset: Int = 0): Token = tokens.getOrElse(idx + offset) { tokens.last() }
+        private fun next(): Token = tokens[idx++].also { if (idx > tokens.size) idx = tokens.size }
+        private fun Token.isSym(s: String): Boolean =
+            type != TokType.STRING && type != TokType.INTERP && text == s
+
+        private fun Token.isSymIn(set: Set<String>): Boolean =
+            type != TokType.STRING && type != TokType.INTERP && text in set
+
+        private fun match(text: String): Boolean {
+            if (peek().isSym(text)) {
+                next(); return true
+            }
+            return false
+        }
+
+        private fun skipBalanced(open: String, close: String) {
+            if (!match(open)) return
+            var depth = 1
+            while (depth > 0 && peek().type != TokType.EOF) {
+                val tk = next()
+                if (tk.isSym(open)) depth++ else if (tk.isSym(close)) depth--
+            }
+        }
+
+        private fun skipGenericParams() {
+            if (!peek().isSym("<")) return
+            next()
+            var depth = 1
+            while (depth > 0 && peek().type != TokType.EOF) {
+                val tk = next()
+                if (tk.isSym("<")) depth++ else if (tk.isSym(">")) depth--
+            }
+        }
+
+        private fun skipTypeAtom() {
+            val t = peek()
+            when {
+                t.isSym("typeof") && peek(1).isSym("(") -> {
+                    next()
+                    skipBalanced("(", ")")
+                }
+                t.isSym("(") -> {
+                    skipBalanced("(", ")")
+                    if (match("->")) skipTypeExpr()
+                }
+                t.isSym("{") -> skipBalanced("{", "}")
+                t.isSym("...") -> next()
+                t.type == TokType.IDENT || t.type == TokType.STRING -> {
+                    next()
+                    while (match(".")) {
+                        if (peek().type == TokType.IDENT) next()
+                    }
+                    if (peek().isSym("<")) skipGenericParams()
+                }
+                else -> {}
+            }
+            while (match("?")) {}
+        }
+
+        private fun skipTypeExpr() {
+            while (peek().isSym("|") || peek().isSym("&")) next()
+            skipTypeAtom()
+            while (peek().isSym("|") || peek().isSym("&") || peek().isSym("->")) {
+                next()
+                skipTypeAtom()
+            }
+        }
+
+        private fun parseTypedVarName(): String {
+            val name = next().text
+            if (match(":")) skipTypeExpr()
+            return name
+        }
+
+        fun parseBlock(stopWords: Set<String> = emptySet()): List<Stmt> {
+            val stmts = mutableListOf<Stmt>()
+            while (peek().type != TokType.EOF && !peek().isSymIn(stopWords)) {
+                if (match(";")) continue
+                stmts.add(parseStatement())
+            }
+            return stmts
+        }
+
+        private fun parseStatement(): Stmt {
+            val t = peek()
+            return when {
+                t.isSym("export") && peek(1).isSym("type") -> {
+                    next(); next()
+                    if (peek().type == TokType.IDENT) next()
+                    skipGenericParams()
+                    if (match("=")) skipTypeExpr()
+                    Stmt.NoOp
+                }
+                t.isSym("type") && peek(1).type == TokType.IDENT && !peek(1).isSymIn(setOf("and", "or", "then", "do", "end")) -> {
+                    next()
+                    next()
+                    skipGenericParams()
+                    if (match("=")) skipTypeExpr()
+                    Stmt.NoOp
+                }
+                t.isSym("local") -> {
+                    next()
+                    if (match("function")) {
+                        val name = next().text
+                        skipGenericParams()
+                        val fb = parseFuncBody()
+                        Stmt.FuncDef(Expr.Ident(name), fb.params, fb.hasVarargs, fb.body, isLocal = true)
+                    } else {
+                        val names = mutableListOf(parseTypedVarName())
+                        while (match(",")) names.add(parseTypedVarName())
+                        val vals = if (match("=")) parseExprList() else emptyList()
+                        Stmt.LocalAssign(names, vals)
+                    }
+                }
+                t.isSym("function") -> {
+                    next()
+                    var target: Expr = Expr.Ident(next().text)
+                    var hasColon = false
+                    while (true) {
+                        if (match(".")) {
+                            target = Expr.Field(target, next().text)
+                        } else if (match(":")) {
+                            hasColon = true
+                            target = Expr.Field(target, next().text)
+                        } else break
+                    }
+                    skipGenericParams()
+                    val fb = parseFuncBody()
+                    val params = if (hasColon) listOf("self") + fb.params else fb.params
+                    Stmt.FuncDef(target, params, fb.hasVarargs, fb.body, isLocal = false)
+                }
+                t.isSym("do") -> {
+                    next()
+                    val body = parseBlock(setOf("end"))
+                    match("end")
+                    Stmt.DoBlock(body)
+                }
+                t.isSym("if") -> {
+                    next()
+                    val branches = mutableListOf<Pair<Expr, List<Stmt>>>()
+                    val cond = parseExpr()
+                    match("then")
+                    branches.add(cond to parseBlock(setOf("elseif", "else", "end")))
+                    while (match("elseif")) {
+                        val ec = parseExpr()
+                        match("then")
+                        branches.add(ec to parseBlock(setOf("elseif", "else", "end")))
+                    }
+                    val elseBody = if (match("else")) parseBlock(setOf("end")) else null
+                    match("end")
+                    Stmt.If(branches, elseBody)
+                }
+                t.isSym("while") -> {
+                    next()
+                    val cond = parseExpr()
+                    match("do")
+                    val body = parseBlock(setOf("end"))
+                    match("end")
+                    Stmt.While(cond, body)
+                }
+                t.isSym("repeat") -> {
+                    next()
+                    val body = parseBlock(setOf("until"))
+                    match("until")
+                    val cond = parseExpr()
+                    Stmt.RepeatUntil(body, cond)
+                }
+                t.isSym("for") -> {
+                    next()
+                    val firstVar = parseTypedVarName()
+                    if (match("=")) {
+                        val start = parseExpr()
+                        match(",")
+                        val stop = parseExpr()
+                        val step = if (match(",")) parseExpr() else null
+                        match("do")
+                        val body = parseBlock(setOf("end"))
+                        match("end")
+                        Stmt.ForNum(firstVar, start, stop, step, body)
+                    } else {
+                        val vars = mutableListOf(firstVar)
+                        while (match(",")) vars.add(parseTypedVarName())
+                        match("in")
+                        val iterExprs = parseExprList()
+                        match("do")
+                        val body = parseBlock(setOf("end"))
+                        match("end")
+                        Stmt.ForIn(vars, iterExprs, body)
+                    }
+                }
+                t.isSym("return") -> {
+                    next()
+                    val exprs = if (peek().isSymIn(setOf("end", "else", "elseif", "until", ";")) || peek().type == TokType.EOF) {
+                        emptyList()
+                    } else {
+                        parseExprList()
+                    }
+                    Stmt.Return(exprs)
+                }
+                t.isSym("break") -> {
+                    next()
+                    Stmt.Break
+                }
+                t.isSym("continue") -> {
+                    next()
+                    Stmt.Continue
+                }
+                else -> {
+                    val expr = parseSuffixedExpr()
+                    val opTok = peek()
+                    when {
+                        opTok.isSym("=") -> {
+                            next()
+                            Stmt.Assign(listOf(expr), parseExprList())
+                        }
+                        opTok.isSym(",") -> {
+                            val targets = mutableListOf(expr)
+                            while (match(",")) targets.add(parseSuffixedExpr())
+                            match("=")
+                            Stmt.Assign(targets, parseExprList())
+                        }
+                        opTok.isSymIn(setOf("+=", "-=", "*=", "/=", "//=", "..=", "%=", "^=")) -> {
+                            val tok = next().text
+                            val op = tok.dropLast(1)
+                            Stmt.CompoundAssign(expr, op, parseExpr())
+                        }
+                        else -> Stmt.ExprStmt(expr)
+                    }
+                }
+            }
+        }
+
+        private fun parseFuncBody(): FuncBody {
+            match("(")
+            val params = mutableListOf<String>()
+            var hasVarargs = false
+            while (!peek().isSym(")") && peek().type != TokType.EOF) {
+                if (match("...")) {
+                    hasVarargs = true
+                    if (match(":")) skipTypeExpr()
+                    match(",")
+                    break
+                }
+                val p = parseTypedVarName()
+                if (p != ",") params.add(p)
+                if (!match(",")) break
+            }
+            match(")")
+            if (match(":")) skipTypeExpr()
+            val body = parseBlock(setOf("end"))
+            match("end")
+            return FuncBody(params, hasVarargs, body)
+        }
+
+        private fun parseExprList(): List<Expr> {
+            val list = mutableListOf(parseExpr())
+            while (match(",")) list.add(parseExpr())
+            return list
+        }
+
+        private fun parseExpr(): Expr {
+            if (peek().isSym("if")) {
+                next()
+                val branches = mutableListOf<Pair<Expr, Expr>>()
+                val c0 = parseExpr()
+                match("then")
+                val v0 = parseExpr()
+                branches.add(c0 to v0)
+                while (match("elseif")) {
+                    val ce = parseExpr()
+                    match("then")
+                    val ve = parseExpr()
+                    branches.add(ce to ve)
+                }
+                match("else")
+                val ve = parseExpr()
+                return Expr.IfExpr(branches, ve)
+            }
+            return parseOr()
+        }
+
+        private fun parseOr(): Expr {
+            var left = parseAnd()
+            while (match("or")) left = Expr.Binary("or", left, parseAnd())
+            return left
+        }
+
+        private fun parseAnd(): Expr {
+            var left = parseCompare()
+            while (match("and")) left = Expr.Binary("and", left, parseCompare())
+            return left
+        }
+
+        private fun parseCompare(): Expr {
+            var left = parseConcat()
+            while (peek().isSymIn(COMPARE_OPS)) {
+                val op = next().text
+                left = Expr.Binary(op, left, parseConcat())
+            }
+            return left
+        }
+
+        private fun parseConcat(): Expr {
+            var left = parseAddSub()
+            while (match("..")) left = Expr.Binary("..", left, parseAddSub())
+            return left
+        }
+
+        private fun parseAddSub(): Expr {
+            var left = parseMulDiv()
+            while (peek().isSym("+") || peek().isSym("-")) {
+                val op = next().text
+                left = Expr.Binary(op, left, parseMulDiv())
+            }
+            return left
+        }
+
+        private fun parseMulDiv(): Expr {
+            var left = parseUnary()
+            while (peek().isSymIn(MUL_DIV_OPS)) {
+                val op = next().text
+                left = Expr.Binary(op, left, parseUnary())
+            }
+            return left
+        }
+
+        private fun parseUnary(): Expr {
+            if (peek().isSymIn(UNARY_OPS)) {
+                val op = next().text
+                return Expr.Unary(op, parseUnary())
+            }
+            return parsePower()
+        }
+
+        private fun parsePower(): Expr {
+            var left = parseSuffixedExpr()
+            if (match("^")) {
+                left = Expr.Binary("^", left, parseUnary())
+            }
+            return left
+        }
+
+        private fun parseSuffixedExpr(): Expr {
+            var expr = parsePrimary()
+            while (true) {
+                when {
+                    match(".") -> {
+                        val name = next().text
+                        expr = Expr.Field(expr, name)
+                    }
+                    match(":") -> {
+                        val name = next().text
+                        val args = parseCallArgs()
+                        expr = Expr.MethodCall(expr, name, args)
+                    }
+                    match("[") -> {
+                        val idxExpr = parseExpr()
+                        match("]")
+                        expr = Expr.Index(expr, idxExpr)
+                    }
+                    peek().isSym("(") || peek().type == TokType.STRING || peek().isSym("{") -> {
+                        expr = Expr.Call(expr, parseCallArgs())
+                    }
+                    match("::") -> skipTypeExpr()
+                    else -> break
+                }
+            }
+            return expr
+        }
+
+        private fun parseCallArgs(): List<Expr> {
+            if (peek().type == TokType.STRING) {
+                return listOf(Expr.Lit(next().text))
+            }
+            if (peek().isSym("{")) {
+                return listOf(parseTableLiteral())
+            }
+            match("(")
+            val args = mutableListOf<Expr>()
+            while (!peek().isSym(")") && peek().type != TokType.EOF) {
+                args.add(parseExpr())
+                if (!match(",")) break
+            }
+            match(")")
+            return args
+        }
+
+        private fun parsePrimary(): Expr {
+            val t = peek()
+            return when {
+                t.type == TokType.NUMBER -> {
+                    next()
+                    val num = when {
+                        t.text.startsWith("0x", ignoreCase = true) ->
+                            t.text.drop(2).toLongOrNull(16)?.toDouble() ?: 0.0
+                        t.text.startsWith("0b", ignoreCase = true) ->
+                            t.text.drop(2).toLongOrNull(2)?.toDouble() ?: 0.0
+                        else -> t.text.toDoubleOrNull() ?: 0.0
+                    }
+                    Expr.Lit(num)
+                }
+                t.type == TokType.STRING -> {
+                    next()
+                    Expr.Lit(t.text)
+                }
+                t.type == TokType.INTERP -> {
+                    next()
+                    val parts = t.interpSegs.map { (isCode, text) ->
+                        if (!isCode) Expr.Lit(text) else Parser(Lexer(text).tokenize()).parseExpr()
+                    }
+                    Expr.InterpString(parts)
+                }
+                t.text == "..." -> { next(); Expr.Varargs }
+                t.text == "true" -> { next(); Expr.Lit(true) }
+                t.text == "false" -> { next(); Expr.Lit(false) }
+                t.text == "nil" -> { next(); Expr.Lit(null) }
+                t.text == "function" -> {
+                    next()
+                    skipGenericParams()
+                    val fb = parseFuncBody()
+                    Expr.Lambda(fb.params, fb.hasVarargs, fb.body)
+                }
+                t.text == "(" -> {
+                    next()
+                    val inner = parseExpr()
+                    match(")")
+                    inner
+                }
+                t.text == "{" -> parseTableLiteral()
+                else -> {
+                    next()
+                    Expr.Ident(t.text)
+                }
+            }
+        }
+
+        private fun parseTableLiteral(): Expr {
+            match("{")
+            val entries = mutableListOf<Pair<Expr?, Expr>>()
+            while (!peek().isSym("}") && peek().type != TokType.EOF) {
+                if (peek().isSym("[")) {
+                    next()
+                    val key = parseExpr()
+                    match("]")
+                    match("=")
+                    entries.add(key to parseExpr())
+                } else if (peek().type == TokType.IDENT && peek(1).isSym("=")) {
+                    val key = Expr.Lit(next().text)
+                    next() // =
+                    entries.add(key to parseExpr())
+                } else {
+                    entries.add(null to parseExpr())
+                }
+                if (!match(",") && !match(";")) break
+            }
+            match("}")
+            return Expr.TableLit(entries)
+        }
+    }
+
+    companion object {
+        private val THREE_CHAR_OPS = setOf("...", "//=", "..=")
+        private val TWO_CHAR_OPS = setOf("==", "~=", "<=", ">=", "..", "+=", "-=", "*=", "/=", "//", "%=", "^=", "::", "->")
+        private val SINGLE_CHAR_OPS = charArrayOf('+', '-', '*', '/', '%', '^', '#', '<', '>', '=')
+        private val COMPARE_OPS = setOf("==", "~=", "<", "<=", ">", ">=")
+        private val MUL_DIV_OPS = setOf("*", "/", "//", "%")
+        private val UNARY_OPS = setOf("-", "not", "#")
+
+        private val CONSTRAINT_CLASSES = setOf(
+            "WeldConstraint", "Weld", "Motor6D", "HingeConstraint", "RopeConstraint", "SpringConstraint",
+            "AlignPosition", "AlignOrientation", "LinearVelocity", "BodyVelocity", "BodyForce"
+        )
+    }
+}

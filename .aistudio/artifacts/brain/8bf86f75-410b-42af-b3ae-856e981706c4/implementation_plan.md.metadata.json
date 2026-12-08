@@ -1,0 +1,6 @@
+{
+  "summary":  "Architectural plan to close the remaining 1:1 Roblox gaps: live StarterGui/ScreenGui/BillboardGui rendering with clickable buttons, automatic R6/R15 avatar rig switching and customization, and a hybrid SoundId audio + SFX engine.",
+  "updatedAt":  "2026-12-08T02:05:09.224608789Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

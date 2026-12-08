@@ -1,0 +1,215 @@
+<roblox version="4">
+  <Item class="Workspace">
+    <Properties>
+      <string name="Name">Workspace</string>
+      <float name="Gravity">196.2</float>
+    </Properties>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">PlazaGround</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">26</int>
+        <token name="Material">816</token>
+        <Vector3 name="size"><X>180</X><Y>2</Y><Z>180</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>0</X><Y>-1</Y><Z>0</Z></CoordinateFrame>
+      </Properties>
+    </Item>
+    <Item class="SpawnLocation">
+      <Properties>
+        <string name="Name">PlazaSpawn</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">1011</int>
+        <token name="Material">272</token>
+        <Vector3 name="size"><X>10</X><Y>1</Y><Z>10</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>0</X><Y>0.5</Y><Z>28</Z></CoordinateFrame>
+      </Properties>
+    </Item>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">FountainWater</string>
+        <bool name="Anchored">true</bool>
+        <bool name="CanCollide">false</bool>
+        <int name="BrickColor">1013</int>
+        <token name="Material">2048</token>
+        <float name="Transparency">0.2</float>
+        <Vector3 name="size"><X>24</X><Y>1.8</Y><Z>24</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>0</X><Y>0.9</Y><Z>0</Z></CoordinateFrame>
+      </Properties>
+    </Item>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">EnergyCore</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">1019</int>
+        <token name="Material">1584</token>
+        <token name="shape">0</token>
+        <Vector3 name="size"><X>10</X><Y>10</Y><Z>10</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>0</X><Y>8</Y><Z>0</Z></CoordinateFrame>
+        <Item class="PointLight">
+          <Properties>
+            <string name="Name">CoreLight</string>
+            <bool name="Enabled">true</bool>
+            <Color3 name="Color"><R>0.2</R><G>0.85</G><B>1</B></Color3>
+            <float name="Brightness">2.5</float>
+            <float name="Range">45</float>
+          </Properties>
+        </Item>
+      </Properties>
+    </Item>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">CoreRing</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">1032</int>
+        <token name="Material">288</token>
+        <Vector3 name="size"><X>16</X><Y>1.2</Y><Z>1.2</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>0</X><Y>8</Y><Z>0</Z></CoordinateFrame>
+        <Item class="Script">
+          <Properties>
+            <string name="Name">RotateCoreRing</string>
+            <ProtectedString name="Source">
+local ring = script.Parent
+print("Midnight Skyline Core online.")
+while true do
+  ring.CFrame = ring.CFrame * CFrame.Angles(0.02, 0.035, 0)
+  task.wait(0.02)
+end
+            </ProtectedString>
+          </Properties>
+        </Item>
+      </Properties>
+    </Item>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">GlassSkyscraperA</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">43</int>
+        <token name="Material">1568</token>
+        <float name="Transparency">0.35</float>
+        <Vector3 name="size"><X>22</X><Y>64</Y><Z>22</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>-40</X><Y>32</Y><Z>-34</Z></CoordinateFrame>
+      </Properties>
+    </Item>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">NeonSignA</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">1013</int>
+        <token name="Material">288</token>
+        <Vector3 name="size"><X>18</X><Y>3</Y><Z>1.5</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>-40</X><Y>52</Y><Z>-22.5</Z></CoordinateFrame>
+        <Item class="PointLight">
+          <Properties>
+            <string name="Name">SignLightA</string>
+            <bool name="Enabled">true</bool>
+            <Color3 name="Color"><R>0.15</R><G>0.65</G><B>1</B></Color3>
+            <float name="Brightness">2.0</float>
+            <float name="Range">36</float>
+          </Properties>
+        </Item>
+      </Properties>
+    </Item>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">SteelTowerB</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">149</int>
+        <token name="Material">1088</token>
+        <Vector3 name="size"><X>24</X><Y>80</Y><Z>24</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>42</X><Y>40</Y><Z>-38</Z></CoordinateFrame>
+      </Properties>
+    </Item>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">NeonCrownB</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">1032</int>
+        <token name="Material">288</token>
+        <Vector3 name="size"><X>25</X><Y>2.5</Y><Z>25</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>42</X><Y>78</Y><Z>-38</Z></CoordinateFrame>
+        <Item class="PointLight">
+          <Properties>
+            <string name="Name">CrownGlow</string>
+            <bool name="Enabled">true</bool>
+            <Color3 name="Color"><R>1</R><G>0.2</G><B>0.75</B></Color3>
+            <float name="Brightness">2.2</float>
+            <float name="Range">45</float>
+          </Properties>
+        </Item>
+      </Properties>
+    </Item>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">StreetLampPost1</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">199</int>
+        <token name="Material">1088</token>
+        <Vector3 name="size"><X>1.2</X><Y>14</Y><Z>1.2</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>-20</X><Y>7</Y><Z>18</Z></CoordinateFrame>
+      </Properties>
+    </Item>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">StreetLampBulb1</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">1005</int>
+        <token name="Material">288</token>
+        <token name="shape">0</token>
+        <Vector3 name="size"><X>2.4</X><Y>2.4</Y><Z>2.4</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>-20</X><Y>14.5</Y><Z>18</Z></CoordinateFrame>
+        <Item class="PointLight">
+          <Properties>
+            <string name="Name">LampLight1</string>
+            <bool name="Enabled">true</bool>
+            <Color3 name="Color"><R>1</R><G>0.72</G><B>0.32</B></Color3>
+            <float name="Brightness">2.0</float>
+            <float name="Range">34</float>
+          </Properties>
+        </Item>
+      </Properties>
+    </Item>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">StreetLampPost2</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">199</int>
+        <token name="Material">1088</token>
+        <Vector3 name="size"><X>1.2</X><Y>14</Y><Z>1.2</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>20</X><Y>7</Y><Z>18</Z></CoordinateFrame>
+      </Properties>
+    </Item>
+    <Item class="Part">
+      <Properties>
+        <string name="Name">StreetLampBulb2</string>
+        <bool name="Anchored">true</bool>
+        <int name="BrickColor">1005</int>
+        <token name="Material">288</token>
+        <token name="shape">0</token>
+        <Vector3 name="size"><X>2.4</X><Y>2.4</Y><Z>2.4</Z></Vector3>
+        <CoordinateFrame name="CFrame"><X>20</X><Y>14.5</Y><Z>18</Z></CoordinateFrame>
+        <Item class="PointLight">
+          <Properties>
+            <string name="Name">LampLight2</string>
+            <bool name="Enabled">true</bool>
+            <Color3 name="Color"><R>1</R><G>0.72</G><B>0.32</B></Color3>
+            <float name="Brightness">2.0</float>
+            <float name="Range">34</float>
+          </Properties>
+        </Item>
+      </Properties>
+    </Item>
+  </Item>
+  <Item class="Lighting">
+    <Properties>
+      <string name="Name">Lighting</string>
+      <float name="ClockTime">0.5</float>
+      <float name="Brightness">1.2</float>
+      <Color3 name="Ambient"><R>0.12</R><G>0.15</G><B>0.24</B></Color3>
+      <Color3 name="OutdoorAmbient"><R>0.18</R><G>0.24</G><B>0.38</B></Color3>
+      <Color3 name="FogColor"><R>0.04</R><G>0.06</G><B>0.12</B></Color3>
+      <float name="FogStart">90</float>
+      <float name="FogEnd">480</float>
+      <bool name="GlobalShadows">true</bool>
+    </Properties>
+  </Item>
+</roblox>
