@@ -26,6 +26,7 @@ interface LuauVmHost {
     suspend fun makeNativeIterForMap(map: Map<*, *>): Any?
     fun isNativeFn(v: Any?): Boolean
     suspend fun tickStep(isBackwardJump: Boolean)
+    suspend fun onUnimplementedOpcode(op: Int, pc: Int) {}
 }
 
 class LuauUpval(
@@ -89,6 +90,26 @@ class LuauBytecodeModule(
  * Executes compiled Roblox Studio scripts & ModuleScripts cleanly without requiring Source text.
  */
 object LuauBytecodeVm {
+
+    val SUPPORTED_OPCODES: Set<Int> = (0..83).toSet()
+
+    private val TWO_WORD_OPCODES = setOf(7, 8, 12, 15, 16, 20, 27, 28, 29, 30, 31, 32, 53, 55, 58, 60, 66, 74, 75, 77, 78, 79, 80)
+
+    fun collectUsedOpcodes(module: LuauBytecodeModule): Set<Int> {
+        val used = LinkedHashSet<Int>()
+        for (proto in module.protos) {
+            var pc = 0
+            val code = proto.code
+            while (pc < code.size) {
+                val op = code[pc++] and 0xFF
+                used.add(op)
+                if (op in TWO_WORD_OPCODES && pc < code.size) {
+                    pc++
+                }
+            }
+        }
+        return used
+    }
 
     private class MethodSkipSelfNative(val fn: Any?, val obj: Any?)
 
@@ -614,7 +635,10 @@ object LuauBytecodeVm {
                     83 -> { // VECTOR / SUB_VEC fallback
                         regs[a] = host.binaryOp("vector_op", regs[b], regs[c])
                     }
-                    else -> host.tickStep(false)
+                    else -> {
+                        host.onUnimplementedOpcode(op, pc - 1)
+                        host.tickStep(false)
+                    }
                 }
             }
         } finally {

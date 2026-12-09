@@ -48,8 +48,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -381,13 +383,18 @@ fun DeveloperConsoleDrawer(
     onClear: () -> Unit,
     onClose: () -> Unit
 ) {
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val t = hudState.telemetry
+    val assets = hudState.assetMissSummary
+    val missingApis = hudState.unimplementedApis
+
     Surface(
         color = StudioSurface.copy(alpha = 0.96f),
         shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
         border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder),
         modifier = Modifier
             .fillMaxWidth()
-            .height(280.dp)
+            .height(310.dp)
             .navigationBarsPadding()
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
@@ -396,14 +403,20 @@ fun DeveloperConsoleDrawer(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .padding(horizontal = 14.dp, vertical = 4.dp)
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Text("Developer Console", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        text = "${hudState.telemetry.fps} FPS • ${hudState.telemetry.drawCalls} Draws • ${hudState.telemetry.visibleParts}/${hudState.telemetry.partCount} Parts",
+                        text = "${t.fps} FPS • ${t.drawCalls} Draws • ${t.visibleParts}/${t.partCount} Parts",
                         style = MaterialTheme.typography.labelSmall,
-                        color = CyanAccent
+                        color = CyanAccent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 Row {
@@ -415,25 +428,157 @@ fun DeveloperConsoleDrawer(
                     }
                 }
             }
-            HorizontalDivider(color = StudioBorder)
-            LazyColumn(
+
+            // Phase timing + Hitch strip (Phase 0.4)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 2.dp)
             ) {
-                items(hudState.consoleLogs, key = { it.id }) { entry ->
-                    val col = when (entry.level) {
-                        ConsoleEntry.Level.INFO -> Color(0xFFE2E8F0)
-                        ConsoleEntry.Level.WARN -> AmberWarn
-                        ConsoleEntry.Level.ERROR -> CoralDanger
+                val frameColor = if (t.frameMs > 33.3f) CoralDanger else Color(0xFF94A3B8)
+                Text(
+                    text = String.format(
+                        "Frame %.1fms (Phys %.1f • Luau %.1f • Audio %.1f • Snap %.1f • GL %.1f)",
+                        t.frameMs, t.physicsMs, t.luauMs, t.audioMs, t.snapshotMs, t.glMs
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = frameColor
+                )
+                val hitchText = if (t.hitchCount > 0) {
+                    String.format("Hitches: %d (last %.1fms)", t.hitchCount, t.lastHitchMs)
+                } else {
+                    "Hitches: 0"
+                }
+                Text(
+                    text = hitchText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (t.hitchCount > 0) AmberWarn else EmeraldPlay
+                )
+            }
+
+            // Diagnostic view selector tabs
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 14.dp, vertical = 4.dp)
+            ) {
+                FilterChip(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    label = { Text("Logs (${hudState.consoleLogs.size})", style = MaterialTheme.typography.labelSmall) }
+                )
+                FilterChip(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    label = { Text("Missing APIs (${missingApis.size})", style = MaterialTheme.typography.labelSmall) }
+                )
+                val assetLabel = if (assets.requested > 0) {
+                    "Assets (${assets.succeeded}/${assets.requested})"
+                } else {
+                    "Assets"
+                }
+                FilterChip(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    label = { Text(assetLabel, style = MaterialTheme.typography.labelSmall) }
+                )
+            }
+
+            HorizontalDivider(color = StudioBorder)
+
+            when (selectedTab) {
+                0 -> {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        items(hudState.consoleLogs, key = { it.id }) { entry ->
+                            val col = when (entry.level) {
+                                ConsoleEntry.Level.INFO -> Color(0xFFE2E8F0)
+                                ConsoleEntry.Level.WARN -> AmberWarn
+                                ConsoleEntry.Level.ERROR -> CoralDanger
+                            }
+                            Text(
+                                text = "[${entry.source}] ${entry.message}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = col
+                            )
+                        }
                     }
-                    Text(
-                        text = "[${entry.source}] ${entry.message}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = col
-                    )
+                }
+                1 -> {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (missingApis.isEmpty()) {
+                            item {
+                                Text(
+                                    text = "No unimplemented Luau API calls recorded yet.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = EmeraldPlay
+                                )
+                            }
+                        } else {
+                            items(missingApis, key = { it.apiKey }) { stat ->
+                                val site = if (stat.sampleLine > 0) {
+                                    "${stat.sampleScript}:${stat.sampleLine}"
+                                } else {
+                                    stat.sampleScript
+                                }
+                                Text(
+                                    text = "${stat.count}x  ${stat.apiKey}" + if (site.isNotBlank()) "  ($site)" else "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = AmberWarn
+                                )
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        item {
+                            Text(
+                                text = assets.formatSummaryLine(),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (assets.failed > 0) AmberWarn else EmeraldPlay,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        items(assets.byReason.entries.sortedByDescending { it.value }.toList(), key = { it.key }) { (reason, count) ->
+                            Text(
+                                text = "  $count  $reason",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CoralDanger
+                            )
+                        }
+                        if (assets.sampleFailures.isNotEmpty()) {
+                            item {
+                                Text(
+                                    text = "Sample misses: ${assets.sampleFailures.joinToString(", ")}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFCBD5E1)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

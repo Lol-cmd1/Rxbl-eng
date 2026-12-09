@@ -166,8 +166,37 @@ data class EngineHudState(
     val equippedToolId: String? = null,
     val activePrompt: ActivePromptUi? = null,
     val contextActions: List<ContextActionUi> = emptyList(),
-    val guiRevision: Int = 0
+    val guiRevision: Int = 0,
+    val assetMissSummary: AssetMissSummary = AssetMissSummary(),
+    val unimplementedApis: List<UnimplementedApiStat> = emptyList()
 )
+
+data class SimPhaseTimings(
+    val physicsMs: Float = 0f,
+    val luauMs: Float = 0f,
+    val audioMs: Float = 0f,
+    val snapshotMs: Float = 0f
+)
+
+class FrameTimingAccumulator {
+    var hitchCount: Int = 0
+        private set
+    var lastHitchMs: Float = 0f
+        private set
+    var smoothFrameMs: Float = 0f
+        private set
+    var smoothGlMs: Float = 0f
+        private set
+
+    fun recordFrame(frameMs: Float, glMs: Float) {
+        smoothFrameMs = if (smoothFrameMs == 0f) frameMs else smoothFrameMs * 0.85f + frameMs * 0.15f
+        smoothGlMs = if (smoothGlMs == 0f) glMs else smoothGlMs * 0.85f + glMs * 0.15f
+        if (frameMs > 33.3f) {
+            hitchCount++
+            lastHitchMs = frameMs
+        }
+    }
+}
 
 /**
  * Coordinates PhysicsWorld, LuauRuntime, RbxAssetManager, ParticleSystem, Camera, Picking, and RenderSnapshots.
@@ -238,6 +267,9 @@ class EngineController(
     private var scriptsPaused: Boolean = false
     val multiplayerManager = MultiplayerSessionManager()
     private var localStats: Map<String, String> = emptyMap()
+    @Volatile var phaseTimings: SimPhaseTimings = SimPhaseTimings()
+        private set
+    val frameTimings = FrameTimingAccumulator()
 
     private val luauRuntime: LuauRuntime = LuauRuntime(
         place = place,
@@ -286,6 +318,11 @@ class EngineController(
         physics.onAvatarLand = { audioEngine.playLand() }
         physics.onAvatarDied = { audioEngine.playDeath() }
 
+        assetManager.onAssetSummary = { summary, line ->
+            val lvl = if (summary.failed > 0) ConsoleEntry.Level.WARN else ConsoleEntry.Level.INFO
+            appendConsole(lvl, "Assets", line)
+            _hudState.update { it.copy(assetMissSummary = summary) }
+        }
         appendConsole(
             ConsoleEntry.Level.INFO,
             "Engine",
@@ -299,6 +336,18 @@ class EngineController(
         refreshPlayerGui()
         refreshTools()
         refreshContextActions()
+        refreshDiagnostics()
+    }
+
+    fun getUnimplementedApis(): List<UnimplementedApiStat> = luauRuntime.getUnimplementedApiReport()
+
+    fun refreshDiagnostics() {
+        _hudState.update {
+            it.copy(
+                assetMissSummary = assetManager.missSummary.value,
+                unimplementedApis = luauRuntime.getUnimplementedApiReport()
+            )
+        }
     }
 
     private fun refreshContextActions() {
@@ -418,6 +467,18 @@ class EngineController(
                 }
                 "clear" -> {
                     _hudState.update { it.copy(chatMessages = emptyList()) }
+                    return
+                }
+                "apis" -> {
+                    val summary = luauRuntime.formatUnimplementedApiSummary()
+                    appendConsole(ConsoleEntry.Level.INFO, "Luau", summary)
+                    appendChat("System", summary, isSystem = true)
+                    return
+                }
+                "assets" -> {
+                    val summary = assetManager.missSummary.value.formatSummaryLine()
+                    appendConsole(ConsoleEntry.Level.INFO, "Assets", summary)
+                    appendChat("System", "Assets: $summary", isSystem = true)
                     return
                 }
             }
@@ -743,15 +804,21 @@ class EngineController(
                 avatarHealth = physics.health,
                 avatarMaxHealth = physics.maxHealth,
                 clockTime = place.lighting.clockTime,
-                assetProgress = assetManager.progress.value
+                assetProgress = assetManager.progress.value,
+                assetMissSummary = assetManager.missSummary.value,
+                unimplementedApis = luauRuntime.getUnimplementedApiReport()
             )
         }
     }
+
+    private fun smoothMs(prev: Float, sample: Float): Float =
+        if (prev == 0f) sample else prev * 0.85f + sample * 0.15f
 
     fun stepFrame(dt: Float) {
         synchronized(lock) {
             val hud = _hudState.value
             val isFreeCam = hud.cameraMode == CameraMode.STUDIO_FREE_CAM
+            val t0 = System.nanoTime()
 
             if (isFreeCam) {
                 val forward = Vec3(
@@ -774,10 +841,12 @@ class EngineController(
                 }
                 physics.step(dt, joyX, joyY, camYawRad, j, isFreeCam = false)
             }
+            val t1 = System.nanoTime()
 
             if (!scriptsPaused) {
                 luauRuntime.step(dt)
             }
+            val t2 = System.nanoTime()
 
             particleSystem.step(dt, luauRuntime.equippedTool)
             beamTrailSystem.step(dt)
@@ -802,6 +871,16 @@ class EngineController(
                     if (LuauTweenHelper.raycast(place, lPos, delta, filterList = filter) != null) 0.75f else 0f
                 }
             }
+            val t3 = System.nanoTime()
+            val curPhysMs = (t1 - t0) / 1_000_000f
+            val curLuauMs = (t2 - t1) / 1_000_000f
+            val curAudioMs = (t3 - t2) / 1_000_000f
+            val prev = phaseTimings
+            phaseTimings = prev.copy(
+                physicsMs = smoothMs(prev.physicsMs, curPhysMs),
+                luauMs = smoothMs(prev.luauMs, curLuauMs),
+                audioMs = smoothMs(prev.audioMs, curAudioMs)
+            )
             if (multiplayerManager.sessionState.value.connected) {
                 val horizSpd = kotlin.math.hypot(physics.avatarVel.x.toDouble(), physics.avatarVel.z.toDouble()).toFloat()
                 val animState = when {
@@ -1041,6 +1120,7 @@ class EngineController(
     }
 
     fun captureRenderSnapshot(): RenderSnapshot {
+        val snapStart = System.nanoTime()
         synchronized(lock) {
             val hud = _hudState.value
             val isFreeCam = hud.cameraMode == CameraMode.STUDIO_FREE_CAM
@@ -1173,6 +1253,10 @@ class EngineController(
                     viewportFrames.add(gui)
                 }
             }
+
+            val snapMs = (System.nanoTime() - snapStart) / 1_000_000f
+            val prev = phaseTimings
+            phaseTimings = prev.copy(snapshotMs = smoothMs(prev.snapshotMs, snapMs))
 
             return RenderSnapshot(
                 opaqueParts = opaque,

@@ -30,6 +30,26 @@ data class AssetFetchProgress(
     val active: Boolean = false
 )
 
+data class AssetMissSummary(
+    val requested: Int = 0,
+    val succeeded: Int = 0,
+    val failed: Int = 0,
+    val byReason: Map<String, Int> = emptyMap(),
+    val sampleFailures: List<String> = emptyList()
+) {
+    fun formatSummaryLine(): String {
+        if (requested == 0 && failed == 0) return "No external assets requested"
+        val breakdown = byReason.entries
+            .sortedByDescending { it.value }
+            .joinToString(", ") { "${it.value} ${it.key}" }
+        return if (breakdown.isNotEmpty()) {
+            "$requested requested, $succeeded ok, $breakdown"
+        } else {
+            "$requested requested, $succeeded ok, $failed failed"
+        }
+    }
+}
+
 /**
  * Hybrid Asset Delivery & Cache Manager:
  * 1. Checks user-imported local assets (filesDir/local_assets/<id>*)
@@ -62,12 +82,17 @@ class RbxAssetManager(private val context: Context) {
     val decodedAudioFiles = ConcurrentHashMap<String, File>()
     val unionFallbackChildren = ConcurrentHashMap<String, List<RbxInstance>>()
     private val failedKeys = ConcurrentHashMap.newKeySet<String>()
+    val failureReasons = ConcurrentHashMap<String, String>()
     private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
 
     private val _progress = MutableStateFlow(AssetFetchProgress())
     val progress: StateFlow<AssetFetchProgress> = _progress.asStateFlow()
 
+    private val _missSummary = MutableStateFlow(AssetMissSummary())
+    val missSummary: StateFlow<AssetMissSummary> = _missSummary.asStateFlow()
+
     var onAssetReady: (() -> Unit)? = null
+    var onAssetSummary: ((AssetMissSummary, String) -> Unit)? = null
 
     fun normalizeAssetId(raw: String): String? {
         val trimmed = raw.trim()
@@ -169,9 +194,13 @@ class RbxAssetManager(private val context: Context) {
             }
         }
 
-        if (uniqueIds.isEmpty()) return
+        if (uniqueIds.isEmpty()) {
+            _missSummary.value = AssetMissSummary()
+            return
+        }
 
         _progress.value = AssetFetchProgress(total = uniqueIds.size, resolved = 0, active = true)
+        _missSummary.value = AssetMissSummary(requested = uniqueIds.size)
         scope.launch {
             var done = 0
             for ((assetId, isAudioHint) in uniqueIds) {
@@ -184,9 +213,65 @@ class RbxAssetManager(private val context: Context) {
                 }
                 done++
                 _progress.value = AssetFetchProgress(total = uniqueIds.size, resolved = done, active = done < uniqueIds.size)
+                if (done % 15 == 0 || done == uniqueIds.size) {
+                    _missSummary.value = buildMissSummaryForIds(uniqueIds.keys)
+                }
             }
+            val summary = buildMissSummaryForIds(uniqueIds.keys)
+            _missSummary.value = summary
+            onAssetSummary?.invoke(summary, summary.formatSummaryLine())
             onAssetReady?.invoke()
         }
+    }
+
+    fun buildMissSummaryForIds(requestedIds: Collection<String>): AssetMissSummary {
+        var succeeded = 0
+        var failed = 0
+        val counts = LinkedHashMap<String, Int>()
+        val samples = mutableListOf<String>()
+        for (id in requestedIds) {
+            if (decodedMeshes.containsKey(id) ||
+                decodedBitmaps.containsKey(id) ||
+                decodedAudioFiles.containsKey(id)
+            ) {
+                succeeded++
+            } else if (failedKeys.contains(id) || failureReasons.containsKey(id)) {
+                failed++
+                val reason = failureReasons[id] ?: "Unknown error"
+                counts[reason] = (counts[reason] ?: 0) + 1
+                if (samples.size < 25) {
+                    samples.add("$id ($reason)")
+                }
+            }
+        }
+        return AssetMissSummary(
+            requested = requestedIds.size,
+            succeeded = succeeded,
+            failed = failed,
+            byReason = counts,
+            sampleFailures = samples
+        )
+    }
+
+    internal fun recordDecodeOrFailure(assetId: String, bytes: ByteArray, isAudioHint: Boolean = false): Boolean {
+        if (bytes.isEmpty()) {
+            failedKeys.add(assetId)
+            failureReasons[assetId] = "Empty body"
+            return false
+        }
+        if (decodeAndStore(assetId, bytes, null, isAudioHint)) {
+            failedKeys.remove(assetId)
+            failureReasons.remove(assetId)
+            return true
+        }
+        failedKeys.add(assetId)
+        failureReasons[assetId] = "Decode failed"
+        return false
+    }
+
+    internal fun recordExternalFailure(assetId: String, reason: String) {
+        failedKeys.add(assetId)
+        failureReasons[assetId] = reason
     }
 
     private fun resolveAssetById(assetId: String, isAudioHint: Boolean = false) {
@@ -210,24 +295,37 @@ class RbxAssetManager(private val context: Context) {
         )
         for (f in localCandidates) {
             if (f.exists() && f.length() > 0) {
-                if (decodeAndStore(assetId, f.readBytes(), f, isAudioHint)) return
+                if (decodeAndStore(assetId, f.readBytes(), f, isAudioHint)) {
+                    failureReasons.remove(assetId)
+                    return
+                }
             }
         }
 
         // 2. Check persistent disk cache
         val cached = File(cacheDir, "$assetId.bin")
+        var hadDecodeFailure = false
         if (cached.exists() && cached.length() > 0) {
-            if (decodeAndStore(assetId, cached.readBytes(), cached, isAudioHint)) return
+            if (decodeAndStore(assetId, cached.readBytes(), cached, isAudioHint)) {
+                failureReasons.remove(assetId)
+                return
+            } else {
+                hadDecodeFailure = true
+            }
         }
 
         // 3. Fetch from public Roblox AssetDelivery API when online
-        val bytes = fetchFromPublicCdn(assetId)
+        val (bytes, fetchReason) = fetchFromPublicCdnWithReason(assetId)
         if (bytes != null && bytes.isNotEmpty()) {
             runCatching { cached.writeBytes(bytes) }
             if (decodeAndStore(assetId, bytes, cached, isAudioHint)) {
+                failureReasons.remove(assetId)
                 onAssetReady?.invoke()
                 return
             }
+            failureReasons[assetId] = "Decode failed"
+        } else {
+            failureReasons[assetId] = fetchReason ?: if (hadDecodeFailure) "Decode failed" else "Empty body"
         }
         failedKeys.add(assetId)
     }
@@ -242,11 +340,12 @@ class RbxAssetManager(private val context: Context) {
             robloxCookie = cleanedCookie
             openCloudApiKey = cleanedKey
             failedKeys.clear()
+            failureReasons.clear()
         }
     }
 
-    private fun fetchFromPublicCdn(assetId: String): ByteArray? {
-        return runCatching {
+    private fun fetchFromPublicCdnWithReason(assetId: String): Pair<ByteArray?, String?> {
+        return try {
             val url = "https://assetdelivery.roblox.com/v1/asset/?id=$assetId"
             val builder = Request.Builder()
                 .url(url)
@@ -261,23 +360,48 @@ class RbxAssetManager(private val context: Context) {
                 builder.header("x-api-key", apiKey)
             }
             httpClient.newCall(builder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching null
-                val bodyBytes = resp.body?.bytes() ?: return@runCatching null
+                if (!resp.isSuccessful) {
+                    val reason = when (resp.code) {
+                        401, 403 -> if (robloxCookie.isBlank() && openCloudApiKey.isBlank()) "HTTP ${resp.code} (no auth)" else "HTTP ${resp.code}"
+                        else -> "HTTP ${resp.code}"
+                    }
+                    return null to reason
+                }
+                val bodyBytes = resp.body?.bytes()
+                if (bodyBytes == null || bodyBytes.isEmpty()) {
+                    return null to "Empty body"
+                }
                 // Some endpoints return a JSON descriptor with { "location": "https://..." }
-                if (bodyBytes.isNotEmpty() && bodyBytes[0] == '{'.code.toByte()) {
+                if (bodyBytes[0] == '{'.code.toByte()) {
                     val json = JSONObject(String(bodyBytes))
                     val loc = json.optString("location")
                     if (loc.startsWith("http")) {
                         val cdnReq = Request.Builder().url(loc).build()
                         httpClient.newCall(cdnReq).execute().use { cdnResp ->
-                            if (cdnResp.isSuccessful) return@runCatching cdnResp.body?.bytes()
+                            if (!cdnResp.isSuccessful) {
+                                return null to "CDN HTTP ${cdnResp.code}"
+                            }
+                            val cdnBytes = cdnResp.body?.bytes()
+                            if (cdnBytes == null || cdnBytes.isEmpty()) {
+                                return null to "Empty CDN body"
+                            }
+                            return cdnBytes to null
                         }
                     }
-                    return@runCatching null
+                    val errCode = json.optJSONArray("errors")?.optJSONObject(0)?.optInt("code", -1) ?: -1
+                    return null to if (errCode >= 0) "API error $errCode" else "No redirect location"
                 }
-                bodyBytes
+                bodyBytes to null
             }
-        }.getOrNull()
+        } catch (_: java.net.SocketTimeoutException) {
+            null to "Timeout"
+        } catch (_: java.net.UnknownHostException) {
+            null to "Offline / DNS"
+        } catch (_: java.io.IOException) {
+            null to "Network error"
+        } catch (_: Exception) {
+            null to "Fetch error"
+        }
     }
 
     fun fetchRobloxJson(url: String): JSONObject? {
@@ -315,22 +439,26 @@ class RbxAssetManager(private val context: Context) {
             return true
         }
         // Try Bitmap decode (PNG, JPEG, WebP) downsampled to max 512px
-        val optsBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, optsBounds)
-        if (optsBounds.outWidth > 0 && optsBounds.outHeight > 0) {
-            var sample = 1
-            while ((optsBounds.outWidth / sample) > 512 || (optsBounds.outHeight / sample) > 512) {
-                sample *= 2
+        try {
+            val optsBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, optsBounds)
+            if (optsBounds.outWidth > 0 && optsBounds.outHeight > 0) {
+                var sample = 1
+                while ((optsBounds.outWidth / sample) > 512 || (optsBounds.outHeight / sample) > 512) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                if (bmp != null) {
+                    decodedBitmaps[assetId] = bmp
+                    return true
+                }
             }
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-            if (bmp != null) {
-                decodedBitmaps[assetId] = bmp
-                return true
-            }
+        } catch (_: Throwable) {
+            return false
         }
         return false
     }
@@ -372,7 +500,33 @@ class RbxAssetManager(private val context: Context) {
         decodedMeshes.remove(idPart)
         decodedBitmaps.remove(idPart)
         failedKeys.remove(idPart)
+        failureReasons.remove(idPart)
         safeName
+    }
+
+    fun fetchRawAssetBytes(assetId: String): ByteArray? {
+        val clean = normalizeAssetId(assetId) ?: assetId.trim().takeIf { it.isNotEmpty() } ?: return null
+        val localCandidates = listOf(
+            File(localAssetsDir, "$clean.rbxm"),
+            File(localAssetsDir, "$clean.rbxmx"),
+            File(localAssetsDir, "$clean.bin"),
+            File(localAssetsDir, clean)
+        )
+        for (f in localCandidates) {
+            if (f.exists() && f.length() > 0) {
+                return runCatching { f.readBytes() }.getOrNull()
+            }
+        }
+        val cached = File(cacheDir, "$clean.bin")
+        if (cached.exists() && cached.length() > 0) {
+            return runCatching { cached.readBytes() }.getOrNull()
+        }
+        val (bytes, _) = fetchFromPublicCdnWithReason(clean)
+        if (bytes != null && bytes.isNotEmpty()) {
+            runCatching { cached.writeBytes(bytes) }
+            return bytes
+        }
+        return null
     }
 
     fun getLocalAssetCount(): Int = localAssetsDir.listFiles()?.size ?: 0
@@ -382,7 +536,10 @@ class RbxAssetManager(private val context: Context) {
         cacheDir.listFiles()?.forEach { it.delete() }
         decodedMeshes.clear()
         decodedBitmaps.clear()
+        decodedAudioFiles.clear()
         failedKeys.clear()
+        failureReasons.clear()
+        _missSummary.value = AssetMissSummary()
     }
 
     fun release() {

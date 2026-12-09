@@ -158,14 +158,25 @@ class AnimationEngine {
         return track
     }
 
+    val registeredKeyframeSequences = HashMap<String, RbxInstance>()
+
     fun clear() {
         tracksByAnimator.clear()
         allTracks.clear()
+        registeredKeyframeSequences.clear()
         activeAvatarPoseOverrides = emptyMap()
     }
 
-    fun step(dt: Float, avatarHumanoid: RbxInstance? = null, avatarAnimator: RbxInstance? = null) {
-        if (dt <= 0f || allTracks.isEmpty()) return
+    fun step(
+        dt: Float,
+        avatarHumanoid: RbxInstance? = null,
+        avatarAnimator: RbxInstance? = null,
+        avatarCharacter: RbxInstance? = null
+    ) {
+        if (dt <= 0f || allTracks.isEmpty()) {
+            activeAvatarPoseOverrides = emptyMap()
+            return
+        }
 
         // 1. Advance active tracks & fire keyframe / marker / loop / stopped callbacks
         val tracksToEvaluate = allTracks.filter { it.isPlaying }
@@ -251,6 +262,9 @@ class AnimationEngine {
 
             if (isAvatar) {
                 avatarOverrides.putAll(blendedBones)
+                if (avatarCharacter != null) {
+                    applyPosesToModelMotors(avatarCharacter, blendedBones)
+                }
             } else {
                 // Apply to Model Motor6Ds in the ancestor Model
                 val rigModel = animator.findFirstAncestorOfClass("Model")
@@ -419,6 +433,13 @@ class AnimationEngine {
                 return buildClipFromCurveAnimation(it)
             }
             val animId = source.animationId.ifBlank { (source.properties["AnimationId"] as? String) ?: "" }
+            registeredKeyframeSequences[animId]?.let { reg ->
+                return if (reg.className == "CurveAnimation") {
+                    buildClipFromCurveAnimation(reg)
+                } else {
+                    buildClipFromKeyframeSequence(reg)
+                }
+            }
             val numericId = animId.substringAfterLast("id=", "").ifBlank { animId.substringAfterLast("/", "") }
             val matchedSeq = place.root.getDescendants().firstOrNull { node ->
                 (node.className == "KeyframeSequence" || node.className == "CurveAnimation") && (

@@ -37,23 +37,106 @@ class PhysicsWorld(private val place: RbxPlace) {
         private set
     var avatarVel: Vec3 = Vec3.ZERO
         private set
+
+    fun applyAvatarImpulse(impulse: Vec3) {
+        avatarVel += impulse
+    }
     var avatarYawRad: Float = 0f
     var isGrounded: Boolean = false
         private set
     var rigType: AvatarRigType = place.avatarRigType
+        set(value) {
+            if (field == value) return
+            field = value
+            val rig = localCharacterRig
+            if (rig != null && rig.rigType != value) {
+                val cb = onRigRebuildRequested
+                if (cb != null) {
+                    cb(value)
+                } else {
+                    attachLocalCharacterRig(
+                        CharacterRigBuilder.buildOrCloneRig(
+                            place = place,
+                            rigType = value,
+                            playerName = rig.model.name,
+                            rootCf = currentRootCFrame()
+                        )
+                    )
+                }
+            }
+        }
+
+    var localCharacterRig: CharacterRigHandle? = null
+        private set
+    var onRigRebuildRequested: ((AvatarRigType) -> Unit)? = null
+
+    fun attachLocalCharacterRig(rig: CharacterRigHandle) {
+        localCharacterRig = rig
+        rigType = rig.rigType
+        hipHeight = rig.humanoid.humanoidHipHeight
+        walkSpeed = rig.humanoid.humanoidWalkSpeed.let { if (it > 0f) it else walkSpeed }
+        jumpPower = rig.humanoid.humanoidJumpPower.let { if (it > 0f) it else jumpPower }
+        jumpHeight = rig.humanoid.humanoidJumpHeight
+        autoRotate = rig.humanoid.humanoidAutoRotate
+        lastPartCount = -1
+        syncRigFromPhysics(dt = 0f)
+    }
+
+    fun ensureLocalRig(): CharacterRigHandle {
+        localCharacterRig?.let { return it }
+        val built = CharacterRigBuilder.buildOrCloneRig(
+            place = place,
+            rigType = rigType,
+            playerName = "Builder",
+            rootCf = currentRootCFrame()
+        )
+        localCharacterRig = built
+        return built
+    }
 
     var health: Float = 100f
         set(value) {
             val prev = field
             field = value.coerceIn(0f, maxHealth)
+            localCharacterRig?.humanoid?.humanoidHealth = field
             if (field <= 0f && prev > 0f && respawnCooldown <= 0f) {
                 respawnCooldown = 1.6f
+                updateHumanoidStateTracking()
                 onAvatarDied?.invoke()
             }
         }
     var maxHealth: Float = 100f
+        set(value) {
+            field = value.coerceAtLeast(1f)
+            localCharacterRig?.humanoid?.humanoidMaxHealth = field
+        }
     var walkSpeed: Float = 18f
+        set(value) {
+            field = value
+            localCharacterRig?.humanoid?.humanoidWalkSpeed = value
+        }
     var jumpPower: Float = 52f
+        set(value) {
+            field = value
+            localCharacterRig?.humanoid?.humanoidJumpPower = value
+        }
+    var jumpHeight: Float = 7.2f
+        set(value) {
+            field = value
+            localCharacterRig?.humanoid?.humanoidJumpHeight = value
+        }
+    var hipHeight: Float = if (place.avatarRigType == AvatarRigType.R15) 2.0f else 0f
+        set(value) {
+            field = value
+            localCharacterRig?.humanoid?.humanoidHipHeight = value
+        }
+    var autoRotate: Boolean = true
+        set(value) {
+            field = value
+            localCharacterRig?.humanoid?.humanoidAutoRotate = value
+        }
+    var moveDirection: Vec3 = Vec3.ZERO
+        private set
     var respawnCooldown: Float = 0f
         private set
 
@@ -74,6 +157,10 @@ class PhysicsWorld(private val place: RbxPlace) {
     var isClimbing: Boolean = false
         private set
     var platformStand: Boolean = false
+        set(value) {
+            field = value
+            localCharacterRig?.humanoid?.humanoidPlatformStand = value
+        }
     var avatarPoseOverrides: Map<String, CFrame> = emptyMap()
     var avatarCollisionGroup: String = "Default"
     private var ragdollPitch: Float = 0f
@@ -84,12 +171,29 @@ class PhysicsWorld(private val place: RbxPlace) {
     private var seatExitCooldown: Float = 0f
     private var swimCycle: Float = 0f
     private var moveToTarget: Vec3? = null
+    private var moveToPart: RbxInstance? = null
+    private var moveToActive: Boolean = false
+    private var moveToElapsed: Float = 0f
+    private var lastReportedHumanoidState: String = "Idle"
+    private var lastRunningSpeed: Float = -1f
+    private var wasJumpingState: Boolean = false
+    private var wasFreeFallState: Boolean = false
+    private var lastSeatedReported: RbxInstance? = null
     private val noCollisionPairs = HashSet<String>()
     private val solverManifolds = ArrayList<PhysicsContactManifold>(128)
     private val ikPoseScratch = HashMap<String, CFrame>()
+    private val proceduralPoseScratch = HashMap<String, CFrame>(16)
+    private var wasProceduralActive: Boolean = false
 
-    fun moveTo(target: Vec3) {
-        moveToTarget = target
+    fun moveTo(target: Vec3, part: RbxInstance? = null) {
+        moveToPart = part
+        moveToTarget = if (part != null) part.cframe.pointToObjectSpace(target) else target
+        moveToActive = true
+        moveToElapsed = 0f
+        localCharacterRig?.humanoid?.let { h ->
+            h.humanoidWalkToPoint = target
+            h.humanoidWalkToPart = part
+        }
     }
 
     fun triggerToolSwing() {
@@ -101,6 +205,11 @@ class PhysicsWorld(private val place: RbxPlace) {
             seatedPart = null
             seatExitCooldown = 0.9f
             avatarPos += Vec3(0f, 1.4f, 0f)
+            localCharacterRig?.humanoid?.let { h ->
+                h.humanoidSit = false
+                h.humanoidSeatPart = null
+            }
+            updateHumanoidStateTracking()
         }
     }
 
@@ -115,6 +224,7 @@ class PhysicsWorld(private val place: RbxPlace) {
         fallingDownTimer = 0f
         gettingUpTimer = 0f
         forcedState = null
+        syncRigFromPhysics(dt = 0f)
     }
 
     fun changeHumanoidState(stateName: String) {
@@ -146,6 +256,7 @@ class PhysicsWorld(private val place: RbxPlace) {
                 onAvatarJump?.invoke()
             }
         }
+        updateHumanoidStateTracking()
     }
 
     fun getHumanoidState(): String = when {
@@ -167,6 +278,14 @@ class PhysicsWorld(private val place: RbxPlace) {
     var onAvatarJump: (() -> Unit)? = null
     var onAvatarLand: (() -> Unit)? = null
     var onAvatarDied: (() -> Unit)? = null
+    var onHumanoidStateChanged: ((oldState: String, newState: String) -> Unit)? = null
+    var onHumanoidRunning: ((speed: Float) -> Unit)? = null
+    var onHumanoidJumping: ((active: Boolean) -> Unit)? = null
+    var onHumanoidFreeFalling: ((active: Boolean) -> Unit)? = null
+    var onHumanoidSeated: ((active: Boolean, seat: RbxInstance?) -> Unit)? = null
+    var onHumanoidClimbing: ((speed: Float) -> Unit)? = null
+    var onHumanoidSwimming: ((speed: Float) -> Unit)? = null
+    var onMoveToFinished: ((reached: Boolean) -> Unit)? = null
 
     private var accumulator: Float = 0f
     private val fixedDt: Float = 1f / 60f
@@ -188,40 +307,9 @@ class PhysicsWorld(private val place: RbxPlace) {
     private var lastStaticRevision = -1
     private var lastPartCount = -1
 
-    // Appearance extracted from StarterCharacter / StarterPlayer
-    private var headColor = BrickColors.colorFromId(24)
-    private var torsoColor = BrickColors.colorFromId(23)
-    private var armColor = BrickColors.colorFromId(24)
-    private var legColor = BrickColors.colorFromId(119)
-    private var shirtTextureUrl = ""
-    private var pantsTextureUrl = ""
-    private val accessoryHandles = mutableListOf<RbxInstance>()
-
     init {
-        extractAppearance()
         respawnAvatar()
         ensureSpatialIndexUpToDate()
-    }
-
-    private fun extractAppearance() {
-        val sources = listOfNotNull(place.starterCharacter, place.starterPlayer)
-        for (src in sources) {
-            for (d in src.getDescendants()) {
-                when (d.className) {
-                    "Shirt" -> if (shirtTextureUrl.isBlank() && d.textureId.isNotBlank()) shirtTextureUrl = d.textureId
-                    "Pants" -> if (pantsTextureUrl.isBlank() && d.textureId.isNotBlank()) pantsTextureUrl = d.textureId
-                    "BodyColors" -> {
-                        (d.properties["HeadColor3"] as? Color3)?.let { headColor = it }
-                        (d.properties["TorsoColor3"] as? Color3)?.let { torsoColor = it }
-                        (d.properties["LeftArmColor3"] as? Color3)?.let { armColor = it }
-                        (d.properties["LeftLegColor3"] as? Color3)?.let { legColor = it }
-                    }
-                    "Accessory" -> {
-                        d.findFirstChild("Handle")?.takeIf { it.isBasePart }?.let { accessoryHandles.add(it) }
-                    }
-                }
-            }
-        }
     }
 
     fun respawnAvatar() {
@@ -240,6 +328,18 @@ class PhysicsWorld(private val place: RbxPlace) {
         gettingUpTimer = 0f
         forcedState = null
         seatExitCooldown = 0f
+        val wasMovingTo = moveToActive
+        moveDirection = Vec3.ZERO
+        moveToActive = false
+        moveToTarget = null
+        moveToPart = null
+        if (wasMovingTo) onMoveToFinished?.invoke(false)
+        localCharacterRig?.humanoid?.let { h ->
+            h.humanoidHealth = health
+            h.humanoidSit = false
+            h.humanoidSeatPart = null
+            h.humanoidMoveDirection = Vec3.ZERO
+        }
 
         val spawn = place.spawnLocations.firstOrNull()
         if (spawn != null) {
@@ -256,6 +356,10 @@ class PhysicsWorld(private val place: RbxPlace) {
             }
             avatarPos = Vec3(0f, bestY, 0f)
         }
+        if (localCharacterRig != null) {
+            syncRigFromPhysics(dt = 0f)
+        }
+        updateHumanoidStateTracking()
     }
 
     fun step(
@@ -287,6 +391,7 @@ class PhysicsWorld(private val place: RbxPlace) {
             didJump = false
             accumulator -= fixedDt
         }
+        syncRigFromPhysics(dt)
     }
 
     private fun isTerrainVoxelProxy(part: RbxInstance): Boolean =
@@ -349,8 +454,10 @@ class PhysicsWorld(private val place: RbxPlace) {
                 queryStamp = 0
             }
 
+            val rigPartIds = localCharacterRig?.rigPartIds
             for (idx in parts.indices) {
                 val part = parts[idx]
+                if (rigPartIds != null && part.id in rigPartIds) continue
                 if (isTerrainVoxelProxy(part)) continue
                 if (isWaterVolume(part)) {
                     waterIndices.add(idx)
@@ -473,6 +580,7 @@ class PhysicsWorld(private val place: RbxPlace) {
             stepDynamicIntegrate(part, dt, grav, partsSnapshot)
         }
         stepConstraints(dt)
+        stepNpcRigs(dt)
         if (dynamicIndices.isNotEmpty()) {
             solveDynamicCollisionsPgs(partsSnapshot)
         }
@@ -488,6 +596,8 @@ class PhysicsWorld(private val place: RbxPlace) {
         val activeSeat = seatedPart
         if (activeSeat != null) {
             isSwimming = false
+            moveDirection = Vec3.ZERO
+            localCharacterRig?.humanoid?.humanoidMoveDirection = Vec3.ZERO
             if (jumpRequested) {
                 if (activeSeat.className == "VehicleSeat") {
                     activeSeat.throttleFloat = 0f
@@ -526,7 +636,7 @@ class PhysicsWorld(private val place: RbxPlace) {
                     val deltaCf = nextCf * oldCf.inverse()
                     for (c in place.constraints) {
                         if (!c.constraintEnabled) continue
-                        if (c.className == "WeldConstraint" || c.className == "Weld") {
+                        if (c.className in setOf("WeldConstraint", "Weld", "ManualWeld", "Glue", "Snap")) {
                             val other = when {
                                 c.part0 === activeSeat -> c.part1
                                 c.part1 === activeSeat -> c.part0
@@ -576,13 +686,30 @@ class PhysicsWorld(private val place: RbxPlace) {
         val right = Vec3(cos(cameraYawRad), 0f, -sin(cameraYawRad))
         var desiredDir = if (platformStand) Vec3.ZERO else (right * moveX + forward * moveY)
         if (desiredDir.lengthSq() > 0.01f) {
-            moveToTarget = null
-        } else if (!platformStand) {
-            val targetPos = moveToTarget
+            if (moveToActive) {
+                moveToActive = false
+                moveToTarget = null
+                moveToPart = null
+                onMoveToFinished?.invoke(false)
+            }
+        } else if (!platformStand && moveToActive) {
+            val targetPos = moveToPart?.let { p ->
+                val localOffset = moveToTarget ?: Vec3.ZERO
+                p.cframe.pointToWorldSpace(localOffset)
+            } ?: moveToTarget
             if (targetPos != null) {
+                moveToElapsed += dt
                 val toTarget = Vec3(targetPos.x - avatarPos.x, 0f, targetPos.z - avatarPos.z)
                 if (toTarget.length() <= 1.5f) {
+                    moveToActive = false
                     moveToTarget = null
+                    moveToPart = null
+                    onMoveToFinished?.invoke(true)
+                } else if (moveToElapsed >= 8.0f) {
+                    moveToActive = false
+                    moveToTarget = null
+                    moveToPart = null
+                    onMoveToFinished?.invoke(false)
                 } else {
                     desiredDir = toTarget.normalized()
                 }
@@ -590,6 +717,8 @@ class PhysicsWorld(private val place: RbxPlace) {
         }
         val desiredLen = desiredDir.length()
         val moveVec = if (desiredLen > 0.05f) desiredDir / max(1f, desiredLen) else Vec3.ZERO
+        moveDirection = moveVec
+        localCharacterRig?.humanoid?.humanoidMoveDirection = moveVec
 
         if (fallingDownTimer > 0f) {
             fallingDownTimer = (fallingDownTimer - dt).coerceAtLeast(0f)
@@ -603,8 +732,10 @@ class PhysicsWorld(private val place: RbxPlace) {
         // Detect climbable TrussPart or ladder-tagged surfaces near avatar torso
         val nearbyClimb = queryAabbIndices(avatarPos, Vec3(2.2f, 3.0f, 2.2f))
         var climbPart: RbxInstance? = null
+        val rigPartIds = localCharacterRig?.rigPartIds
         for (nIdx in nearbyClimb.indices) {
             val p = partsSnapshot[nearbyClimb[nIdx]]
+            if (rigPartIds != null && p.id in rigPartIds) continue
             if (p.className == "TrussPart" || "Ladder" in p.partTags || "Climbable" in p.partTags) {
                 val lp = p.cframe.pointToObjectSpace(avatarPos)
                 val h = p.size * 0.5f
@@ -627,8 +758,10 @@ class PhysicsWorld(private val place: RbxPlace) {
             ragdollPitch += (0f - ragdollPitch) * (dt * 12f).coerceIn(0f, 1f)
             ragdollRoll += (0f - ragdollRoll) * (dt * 12f).coerceIn(0f, 1f)
             if (desiredLen > 0.08f) {
-                val targetYaw = atan2(-moveVec.x, -moveVec.z)
-                avatarYawRad = lerpAngle(avatarYawRad, targetYaw, (dt * 12f).coerceIn(0f, 1f))
+                if (autoRotate) {
+                    val targetYaw = atan2(-moveVec.x, -moveVec.z)
+                    avatarYawRad = lerpAngle(avatarYawRad, targetYaw, (dt * 12f).coerceIn(0f, 1f))
+                }
                 if (isSwimming || isClimbing) {
                     swimCycle += dt * 7.5f * desiredLen.coerceIn(0.5f, 1.3f)
                 } else {
@@ -708,8 +841,13 @@ class PhysicsWorld(private val place: RbxPlace) {
         val preGround = wasGrounded
         isGrounded = false
         var bestGroundPart: RbxInstance? = null
-        val radius = 1.15f
-        val halfHeight = 3.0f
+        val rigScale = (localCharacterRig?.currentScale ?: 1f).coerceAtLeast(0.1f)
+        val radius = 1.15f * rigScale
+        val halfHeight = if (rigType == AvatarRigType.R15) {
+            (hipHeight + 1.0f * rigScale).coerceIn(1.2f, 16f)
+        } else {
+            (hipHeight + 3.0f * rigScale).coerceIn(1.2f, 16f)
+        }
 
         val terrainInst = place.workspace.findFirstChildOfClass("Terrain")
         val terrainCollidable = place.terrainVoxelEngine.hasVoxels &&
@@ -723,7 +861,7 @@ class PhysicsWorld(private val place: RbxPlace) {
                     isGrounded = true
                 }
             }
-            for (yOff in floatArrayOf(0f, 1.1f)) {
+            for (yOff in floatArrayOf(0f, 1.1f * rigScale)) {
                 place.terrainVoxelEngine.collideSphere(avatarPos + Vec3(0f, yOff, 0f), radius * 0.95f)?.let { push ->
                     avatarPos += push
                     if (push.y < -0.01f && avatarVel.y > 0f) {
@@ -733,19 +871,20 @@ class PhysicsWorld(private val place: RbxPlace) {
             }
         }
 
-        val nearbyIndices = queryAabbIndices(avatarPos, Vec3(3.5f, 4.5f, 3.5f))
+        val nearbyIndices = queryAabbIndices(avatarPos, Vec3(3.5f * rigScale, halfHeight + 1.5f, 3.5f * rigScale))
 
         for (nIdx in nearbyIndices.indices) {
             val part = partsSnapshot[nearbyIndices[nIdx]]
+            if (rigPartIds != null && part.id in rigPartIds) continue
             if (!part.canCollide || part.transparency >= 0.99f) continue
             if (!place.areCollisionGroupsCollidable(avatarCollisionGroup, part.collisionGroup)) continue
 
-            val maxExtent = part.cachedBoundingRadius + 4.5f
+            val maxExtent = part.cachedBoundingRadius + halfHeight + 1.5f
             if ((avatarPos - part.cframe.position).lengthSq() > maxExtent * maxExtent) continue
 
             val feetWorld = avatarPos + Vec3(0f, -halfHeight + radius, 0f)
             val waistWorld = avatarPos
-            val headWorld = avatarPos + Vec3(0f, 1.1f, 0f)
+            val headWorld = avatarPos + Vec3(0f, 1.1f * rigScale, 0f)
 
             var partTouched = false
             var sidePushVec = Vec3.ZERO
@@ -795,6 +934,10 @@ class PhysicsWorld(private val place: RbxPlace) {
                 if (part.isSeat && seatExitCooldown <= 0f && seatedPart == null && !jumpRequested) {
                     seatedPart = part
                     avatarVel = Vec3.ZERO
+                    localCharacterRig?.humanoid?.let { h ->
+                        h.humanoidSit = true
+                        h.humanoidSeatPart = part
+                    }
                 }
             }
         }
@@ -809,6 +952,8 @@ class PhysicsWorld(private val place: RbxPlace) {
 
         standingPart = bestGroundPart
         lastStandingPartCFrame = bestGroundPart?.cframe
+
+        updateHumanoidStateTracking()
 
         if (avatarPos.y < place.fallenPartsDestroyHeight.coerceAtLeast(-250f)) {
             onAvatarDied?.invoke()
@@ -1021,10 +1166,18 @@ class PhysicsWorld(private val place: RbxPlace) {
     private fun refreshNoCollisionPairs() {
         noCollisionPairs.clear()
         for (c in place.constraints) {
-            if (c.constraintEnabled && c.className == "NoCollisionConstraint") {
-                val p0 = c.part0 ?: continue
-                val p1 = c.part1 ?: continue
-                noCollisionPairs.add(noCollisionPairKey(p0, p1))
+            if (!c.constraintEnabled) continue
+            when (c.className) {
+                "NoCollisionConstraint" -> {
+                    val p0 = c.part0 ?: continue
+                    val p1 = c.part1 ?: continue
+                    noCollisionPairs.add(noCollisionPairKey(p0, p1))
+                }
+                "WeldConstraint", "Weld", "ManualWeld", "Glue", "Snap", "Motor6D", "Rotate" -> {
+                    val p0 = c.part0 ?: c.parent?.takeIf { it.isBasePart } ?: continue
+                    val p1 = c.part1 ?: continue
+                    noCollisionPairs.add(noCollisionPairKey(p0, p1))
+                }
             }
         }
     }
@@ -1172,11 +1325,11 @@ class PhysicsWorld(private val place: RbxPlace) {
         for (c in place.constraints.toList()) {
             if (!c.constraintEnabled) continue
             when (c.className) {
-                "WeldConstraint", "Weld" -> {
+                "WeldConstraint", "Weld", "ManualWeld", "Glue", "Snap" -> {
                     val p0 = c.part0 ?: c.parent?.takeIf { it.isBasePart } ?: continue
                     val p1 = c.part1 ?: continue
                     val rel = c.weldRelCFrame ?: run {
-                        val computed = if (c.className == "Weld" && (c.c0 != CFrame.IDENTITY || c.c1 != CFrame.IDENTITY)) {
+                        val computed = if (c.className != "WeldConstraint" && (c.c0 != CFrame.IDENTITY || c.c1 != CFrame.IDENTITY)) {
                             c.c0 * c.c1.inverse()
                         } else {
                             p0.cframe.inverse() * p1.cframe
@@ -1194,9 +1347,15 @@ class PhysicsWorld(private val place: RbxPlace) {
                         p0.rotVelocity = p1.rotVelocity
                     }
                 }
-                "Motor6D" -> {
+                "Motor6D", "Rotate" -> {
                     val p0 = c.part0 ?: continue
                     val p1 = c.part1 ?: continue
+                    if (abs(c.desiredAngle - c.currentAngle) > 1e-4f && c.motorTransform == CFrame.IDENTITY) {
+                        val step = c.maxVelocity.coerceAtLeast(0.01f) * 60f * dt
+                        val diff = c.desiredAngle - c.currentAngle
+                        c.currentAngle = if (abs(diff) <= step) c.desiredAngle else c.currentAngle + kotlin.math.sign(diff) * step
+                        c.motorTransform = CFrame.fromAnglesXYZ(c.currentAngle, 0f, 0f)
+                    }
                     if (!p1.anchored) {
                         p1.cframe = p0.cframe * c.c0 * c.motorTransform * c.c1.inverse()
                         p1.velocity = p0.velocity
@@ -1636,6 +1795,56 @@ class PhysicsWorld(private val place: RbxPlace) {
                         )
                     }
                 }
+                "BodyGyro" -> {
+                    val host = c.parent?.takeIf { it.isBasePart } ?: continue
+                    if (!host.anchored) {
+                        val mt = c.maxForce // MaxTorque vector stored in maxForce for BodyGyro
+                        if (mt.x > 0.001f || mt.y > 0.001f || mt.z > 0.001f) {
+                            val stiffness = (c.springStiffness / 3000f).coerceIn(0.1f, 8f)
+                            val alpha = (dt * 12f * stiffness).coerceIn(0f, 1f)
+                            val curCf = host.cframe
+                            val tgtCf = c.moverTargetCFrame
+                            val fullLerped = LuauTweenHelper.lerpCFrame(curCf, tgtCf.copy(position = curCf.position), alpha)
+                            val (cx, cy, cz) = curCf.toEulerAnglesXYZ()
+                            val (lx, ly, lz) = fullLerped.toEulerAnglesXYZ()
+                            val ax = if (mt.x > 0.001f) lx else cx
+                            val ay = if (mt.y > 0.001f) ly else cy
+                            val az = if (mt.z > 0.001f) lz else cz
+                            host.cframe = CFrame.fromTranslation(curCf.position.x, curCf.position.y, curCf.position.z) *
+                                CFrame.fromAnglesXYZ(ax, ay, az)
+                            val damp = (1f - (dt * (c.springDamping / 500f).coerceIn(0.5f, 8f))).coerceIn(0f, 1f)
+                            host.rotVelocity = Vec3(
+                                if (mt.x > 0.001f) host.rotVelocity.x * damp else host.rotVelocity.x,
+                                if (mt.y > 0.001f) host.rotVelocity.y * damp else host.rotVelocity.y,
+                                if (mt.z > 0.001f) host.rotVelocity.z * damp else host.rotVelocity.z
+                            )
+                        }
+                    }
+                }
+                "BodyPosition" -> {
+                    val host = c.parent?.takeIf { it.isBasePart } ?: continue
+                    if (!host.anchored) {
+                        val mass = partMass(host).coerceAtLeast(0.5f)
+                        val diff = c.moverTargetPos - host.cframe.position
+                        val gain = (c.springStiffness / (mass * 250f)).coerceIn(2f, 40f)
+                        val damp = (c.springDamping / (mass * 120f)).coerceIn(0.5f, 12f)
+                        val desiredDelta = diff * gain - host.velocity * (damp * dt * 10f).coerceIn(0f, 1f)
+                        host.velocity += clampVecByMaxForce(desiredDelta, c.maxForce, dt, mass)
+                    }
+                }
+                "BodyAngularVelocity" -> {
+                    val host = c.parent?.takeIf { it.isBasePart } ?: continue
+                    if (!host.anchored) {
+                        val mass = partMass(host).coerceAtLeast(0.5f)
+                        val mt = c.maxForce // MaxTorque vector stored in maxForce
+                        val targetW = c.angularVelocityVec
+                        val alpha = (dt * (c.springStiffness / 125f).coerceIn(2f, 30f)).coerceIn(0f, 1f)
+                        val iDiag = localPrincipalInertia(host, mass)
+                        val avgI = ((iDiag.x + iDiag.y + iDiag.z) / 3f).coerceAtLeast(0.05f)
+                        val diff = (targetW - host.rotVelocity) * alpha
+                        host.rotVelocity += clampVecByMaxForce(diff, mt, dt, avgI)
+                    }
+                }
             }
         }
     }
@@ -1724,51 +1933,124 @@ class PhysicsWorld(private val place: RbxPlace) {
         return a + diff * t
     }
 
-    fun buildAvatarLimbs(): List<AvatarLimbRender> {
-        ikPoseScratch.clear()
+    private fun currentRootCFrame(): CFrame {
         val swimPitch = if (isSwimming) -0.45f else 0f
-        val rootCf = CFrame.fromTranslation(avatarPos.x, avatarPos.y - (ragdollPitch * 0.85f), avatarPos.z) *
+        return CFrame.fromTranslation(avatarPos.x, avatarPos.y - (ragdollPitch * 0.85f), avatarPos.z) *
             CFrame.fromAnglesXYZ(0f, avatarYawRad, 0f) *
             CFrame.fromAnglesXYZ(swimPitch + ragdollPitch, 0f, ragdollRoll)
-        PhysicsPgsAndIk.solveIkControls(place.constraints, rootCf, ikPoseScratch)
+    }
 
-        val (limbs, rightArmTipCf) = if (rigType == AvatarRigType.R15) {
-            buildR15Limbs(rootCf)
-        } else {
-            buildR6Limbs(rootCf)
+    private fun updateHumanoidStateTracking() {
+        val newState = getHumanoidState()
+        val oldState = lastReportedHumanoidState
+        if (newState != oldState) {
+            lastReportedHumanoidState = newState
+            onHumanoidStateChanged?.invoke(oldState, newState)
         }
+        val jumpingNow = newState == "Jumping"
+        if (jumpingNow != wasJumpingState) {
+            wasJumpingState = jumpingNow
+            onHumanoidJumping?.invoke(jumpingNow)
+        }
+        val freeFallNow = newState == "Freefall"
+        if (freeFallNow != wasFreeFallState) {
+            wasFreeFallState = freeFallNow
+            onHumanoidFreeFalling?.invoke(freeFallNow)
+        }
+        if (seatedPart !== lastSeatedReported) {
+            lastSeatedReported = seatedPart
+            onHumanoidSeated?.invoke(seatedPart != null, seatedPart)
+        }
+        val horizSpeed = sqrt(avatarVel.x * avatarVel.x + avatarVel.z * avatarVel.z)
+        if (isGrounded && !isSeated && !isClimbing && !isSwimming) {
+            if (abs(horizSpeed - lastRunningSpeed) > 0.25f) {
+                lastRunningSpeed = horizSpeed
+                onHumanoidRunning?.invoke(horizSpeed)
+            }
+        } else if (lastRunningSpeed > 0f) {
+            lastRunningSpeed = 0f
+            onHumanoidRunning?.invoke(0f)
+        }
+        if (isClimbing) {
+            onHumanoidClimbing?.invoke(abs(avatarVel.y))
+        }
+        if (isSwimming) {
+            onHumanoidSwimming?.invoke(avatarVel.length())
+        }
+    }
 
-        val hasExtra = accessoryHandles.isNotEmpty() || equippedTool != null
-        if (!hasExtra) return limbs
+    private fun stepNpcRigs(dt: Float) {
+        val localModel = localCharacterRig?.model
+        for (child in place.workspace.children) {
+            if (child.className == "Model" && child !== localModel) {
+                if (child.findFirstChildOfClass("Humanoid") != null) {
+                    CharacterRigBuilder.solveNpcModelMotors(child, dt)
+                }
+            }
+        }
+    }
 
-        val all = limbs.toMutableList()
-        val headCf = rootCf * CFrame.fromTranslation(0f, if (rigType == AvatarRigType.R15) 1.72f else 1.55f, 0f)
-        for (handle in accessoryHandles) {
-            val wrap = handle.findFirstChildOfClass("WrapLayer") ?: handle.parent?.findFirstChildOfClass("WrapLayer")
+    fun syncRigFromPhysics(dt: Float = 0f) {
+        val rig = ensureLocalRig()
+        ikPoseScratch.clear()
+        val rootCf = currentRootCFrame()
+        PhysicsPgsAndIk.solveIkControls(place.constraints, rootCf, ikPoseScratch)
+        buildProceduralPoses(rig.rigType)
+        CharacterRigBuilder.solveRigMotorHierarchy(
+            rig = rig,
+            rootCf = rootCf,
+            dt = dt,
+            autoStepDesiredAngles = true,
+            proceduralPoses = proceduralPoseScratch,
+            animationOverrides = avatarPoseOverrides,
+            ikOverrides = ikPoseScratch,
+            equippedTool = equippedTool
+        )
+        rig.rootPart.velocity = avatarVel
+    }
+
+    fun buildAvatarLimbs(): List<AvatarLimbRender> {
+        val rig = ensureLocalRig()
+        syncRigFromPhysics(dt = 0f)
+
+        val result = ArrayList<AvatarLimbRender>(20)
+        for (part in rig.model.getDescendants()) {
+            if (!part.isBasePart) continue
+            if (part === rig.rootPart || part.name == "HumanoidRootPart") continue
+            if (part.transparency >= 0.99f) continue
+
+            val parentAcc = part.parent?.takeIf { it.className == "Accessory" || it.className == "Hat" }
+            val wrap = if (parentAcc != null) {
+                part.findFirstChildOfClass("WrapLayer") ?: parentAcc.findFirstChildOfClass("WrapLayer")
+            } else null
             val puff = wrap?.wrapPuffiness ?: 1f
-            val orderY = ((wrap?.wrapOrder ?: 1) - 1) * 0.04f
-            all.add(
+
+            val isHeadPart = part.name == "Head"
+            val customFaceTex = if (isHeadPart) {
+                part.findFirstChild("face")?.takeIf { it.className == "Decal" }?.textureId?.takeIf { it.isNotBlank() } ?: ""
+            } else ""
+            val texId = if (isHeadPart) customFaceTex else part.resolveEffectiveTextureId()
+            val showProceduralSmile = isHeadPart && customFaceTex.isBlank()
+
+            result.add(
                 AvatarLimbRender(
-                    cframe = headCf * CFrame.fromTranslation(0f, 0.55f + orderY, 0f),
-                    size = handle.size * puff,
-                    color = handle.color,
-                    shape = handle.shape,
-                    textureId = handle.resolveEffectiveTextureId(),
-                    meshKey = handle.resolveEffectiveMeshKey()
+                    cframe = part.cframe,
+                    size = part.size * puff,
+                    color = part.color,
+                    shape = part.shape,
+                    isHead = showProceduralSmile,
+                    textureId = texId,
+                    meshKey = part.resolveEffectiveMeshKey()
                 )
             )
         }
 
         val tool = equippedTool
         val toolHandle = tool?.findFirstChild("Handle")?.takeIf { it.isBasePart }
-        if (tool != null && toolHandle != null) {
-            val toolCf = rightArmTipCf *
-                CFrame.fromTranslation(-tool.gripPos.x, -tool.gripPos.y - 0.1f, -0.75f - tool.gripPos.z) *
-                CFrame.fromAnglesXYZ(-0.35f, 0f, 0f)
-            toolHandle.cframe = toolCf
-            all.add(
+        if (tool != null && toolHandle != null && toolHandle.parent?.isDescendantOf(rig.model) != true) {
+            result.add(
                 AvatarLimbRender(
-                    cframe = toolCf,
+                    cframe = toolHandle.cframe,
                     size = toolHandle.size,
                     color = toolHandle.color,
                     shape = toolHandle.shape,
@@ -1777,7 +2059,7 @@ class PhysicsWorld(private val place: RbxPlace) {
                 )
             )
         }
-        return all
+        return result
     }
 
     private fun computeRightArmToolAngle(baseSwing: Float): Float {
@@ -1786,125 +2068,70 @@ class PhysicsWorld(private val place: RbxPlace) {
         return 1.25f - swingAlpha * 1.35f
     }
 
-    private fun poseFor(vararg names: String): CFrame {
-        for (n in names) {
-            ikPoseScratch[n]?.let { return it }
-            avatarPoseOverrides[n]?.let { return it }
-        }
-        return CFrame.IDENTITY
-    }
-
-    private fun buildR6Limbs(rootCf: CFrame): Pair<List<AvatarLimbRender>, CFrame> {
-        val swing = when {
-            isSeated -> 0f
-            isSwimming -> sin(swimCycle) * 0.95f
-            !isGrounded -> 0.55f
-            else -> sin(walkCycle) * 0.55f
-        }
-        val torsoCf = rootCf * poseFor("Torso", "HumanoidRootPart")
-        val headCf = torsoCf * CFrame.fromTranslation(0f, 1.55f, 0f) * poseFor("Head", "Neck")
-
-        fun pivotedLimb(offsetX: Float, pivotY: Float, limbCenterOffsetY: Float, angleX: Float, pose: CFrame): Pair<CFrame, CFrame> {
-            val joint = torsoCf *
-                CFrame.fromTranslation(offsetX, pivotY, 0f) *
-                CFrame.fromAnglesXYZ(angleX, 0f, 0f) *
-                pose
-            return (joint * CFrame.fromTranslation(0f, limbCenterOffsetY, 0f)) to joint
-        }
-
-        val rightAngle = computeRightArmToolAngle(if (isSwimming) 1.35f + swing * 0.5f else swing)
-        val leftAngle = if (isSwimming) 1.35f - swing * 0.5f else -swing
-        val (leftArmCf, _) = pivotedLimb(-1.5f, 0.85f, -0.85f, leftAngle, poseFor("Left Arm", "LeftArm", "Left Shoulder"))
-        val (rightArmCf, rightJoint) = pivotedLimb(1.5f, 0.85f, -0.85f, rightAngle, poseFor("Right Arm", "RightArm", "Right Shoulder"))
-        val rightHandCf = rightJoint * CFrame.fromTranslation(0f, -1.75f, 0f)
-        val legAngle = if (isSeated) 1.42f else if (isSwimming) sin(swimCycle * 1.4f) * 0.45f else swing
-        val otherLegAngle = if (isSeated) 1.42f else if (isSwimming) -sin(swimCycle * 1.4f) * 0.45f else -swing
-        val (leftLegCf, _) = pivotedLimb(-0.5f, -1.0f, -1.0f, legAngle, poseFor("Left Leg", "LeftLeg", "Left Hip"))
-        val (rightLegCf, _) = pivotedLimb(0.5f, -1.0f, -1.0f, otherLegAngle, poseFor("Right Leg", "RightLeg", "Right Hip"))
-
-        return listOf(
-            AvatarLimbRender(headCf, Vec3(1.25f, 1.15f, 1.25f), headColor, PartShape.Block, isHead = true),
-            AvatarLimbRender(torsoCf, Vec3(2.0f, 2.0f, 1.0f), torsoColor, textureId = shirtTextureUrl),
-            AvatarLimbRender(leftArmCf, Vec3(0.95f, 2.0f, 0.95f), armColor, textureId = shirtTextureUrl),
-            AvatarLimbRender(rightArmCf, Vec3(0.95f, 2.0f, 0.95f), armColor, textureId = shirtTextureUrl),
-            AvatarLimbRender(leftLegCf, Vec3(0.95f, 2.0f, 0.95f), legColor, textureId = pantsTextureUrl),
-            AvatarLimbRender(rightLegCf, Vec3(0.95f, 2.0f, 0.95f), legColor, textureId = pantsTextureUrl)
-        ) to rightHandCf
-    }
-
-    private fun buildR15Limbs(rootCf: CFrame): Pair<List<AvatarLimbRender>, CFrame> {
+    private fun buildProceduralPoses(activeRig: AvatarRigType) {
+        proceduralPoseScratch.clear()
         val isMoving = !isSeated && (walkCycle > 0.01f || isSwimming)
+        val hasProceduralActivity = isMoving || !isGrounded || isSeated || isSwimming ||
+            equippedTool != null || toolSwingTimer > 0f
+        if (!hasProceduralActivity) {
+            if (wasProceduralActive) {
+                wasProceduralActive = false
+                if (activeRig == AvatarRigType.R6) {
+                    proceduralPoseScratch["Left Arm"] = CFrame.IDENTITY
+                    proceduralPoseScratch["Right Arm"] = CFrame.IDENTITY
+                    proceduralPoseScratch["Left Leg"] = CFrame.IDENTITY
+                    proceduralPoseScratch["Right Leg"] = CFrame.IDENTITY
+                } else {
+                    proceduralPoseScratch["LowerTorso"] = CFrame.IDENTITY
+                    proceduralPoseScratch["UpperTorso"] = CFrame.IDENTITY
+                    proceduralPoseScratch["LeftUpperArm"] = CFrame.IDENTITY
+                    proceduralPoseScratch["LeftLowerArm"] = CFrame.IDENTITY
+                    proceduralPoseScratch["RightUpperArm"] = CFrame.IDENTITY
+                    proceduralPoseScratch["RightLowerArm"] = CFrame.IDENTITY
+                    proceduralPoseScratch["LeftUpperLeg"] = CFrame.IDENTITY
+                    proceduralPoseScratch["LeftLowerLeg"] = CFrame.IDENTITY
+                    proceduralPoseScratch["RightUpperLeg"] = CFrame.IDENTITY
+                    proceduralPoseScratch["RightLowerLeg"] = CFrame.IDENTITY
+                }
+            }
+            return
+        }
+        wasProceduralActive = true
         val swing = when {
             isSeated -> 0f
             isSwimming -> sin(swimCycle) * 0.95f
-            !isGrounded -> 0.62f
-            else -> sin(walkCycle) * 0.65f
+            !isGrounded -> if (activeRig == AvatarRigType.R15) 0.62f else 0.55f
+            else -> sin(walkCycle) * if (activeRig == AvatarRigType.R15) 0.65f else 0.55f
         }
-        val bobY = if (isGrounded && !isSwimming && isMoving) abs(sin(walkCycle)) * 0.14f else 0f
-        val torsoTwist = if (isGrounded && isMoving) sin(walkCycle) * 0.08f else 0f
-
-        val lowerTorsoCf = rootCf *
-            CFrame.fromTranslation(0f, -0.62f + bobY, 0f) *
-            CFrame.fromAnglesXYZ(0f, torsoTwist * 0.4f, 0f) *
-            poseFor("LowerTorso", "Root")
-        val upperTorsoCf = lowerTorsoCf *
-            CFrame.fromTranslation(0f, 0.96f, 0f) *
-            CFrame.fromAnglesXYZ(if (isMoving && isGrounded) -0.06f else 0f, torsoTwist, 0f) *
-            poseFor("UpperTorso", "Torso", "Waist")
-        val headCf = upperTorsoCf * CFrame.fromTranslation(0f, 1.28f, 0f) * poseFor("Head", "Neck")
-
-        var rightHandWorld = upperTorsoCf
-        fun buildArm(sideX: Float, shoulderAngle: Float, upperName: String, lowerName: String, handName: String, r6Alias: String): List<AvatarLimbRender> {
-            val elbowBend = if (!isGrounded || isSwimming) -0.55f else (-0.18f - max(0f, shoulderAngle) * 0.4f)
-            val upperJoint = upperTorsoCf *
-                CFrame.fromTranslation(sideX, 0.52f, 0f) *
-                CFrame.fromAnglesXYZ(shoulderAngle, 0f, if (sideX < 0f) -0.06f else 0.06f) *
-                poseFor(upperName, r6Alias)
-            val upperCf = upperJoint * CFrame.fromTranslation(0f, -0.42f, 0f)
-            val lowerJoint = upperJoint *
-                CFrame.fromTranslation(0f, -0.84f, 0f) *
-                CFrame.fromAnglesXYZ(elbowBend, 0f, 0f) *
-                poseFor(lowerName)
-            val lowerCf = lowerJoint * CFrame.fromTranslation(0f, -0.36f, 0f)
-            val handCf = lowerJoint * CFrame.fromTranslation(0f, -0.84f, 0f) * poseFor(handName)
-            if (sideX > 0f) rightHandWorld = handCf
-            return listOf(
-                AvatarLimbRender(upperCf, Vec3(0.88f, 0.86f, 0.88f), armColor, textureId = shirtTextureUrl),
-                AvatarLimbRender(lowerCf, Vec3(0.84f, 0.74f, 0.84f), armColor, textureId = shirtTextureUrl),
-                AvatarLimbRender(handCf, Vec3(0.82f, 0.34f, 0.82f), armColor)
-            )
-        }
-
-        fun buildLeg(sideX: Float, hipAngle: Float, upperName: String, lowerName: String, footName: String, r6Alias: String): List<AvatarLimbRender> {
-            val kneeBend = if (isSeated) -1.25f else if (!isGrounded && !isSwimming) 0.55f else max(0f, -hipAngle) * 0.72f + 0.06f
-            val hipJoint = lowerTorsoCf *
-                CFrame.fromTranslation(sideX, -0.36f, 0f) *
-                CFrame.fromAnglesXYZ(hipAngle, 0f, 0f) *
-                poseFor(upperName, r6Alias)
-            val upperCf = hipJoint * CFrame.fromTranslation(0f, -0.45f, 0f)
-            val kneeJoint = hipJoint *
-                CFrame.fromTranslation(0f, -0.90f, 0f) *
-                CFrame.fromAnglesXYZ(kneeBend, 0f, 0f) *
-                poseFor(lowerName)
-            val lowerCf = kneeJoint * CFrame.fromTranslation(0f, -0.42f, 0f)
-            val footCf = kneeJoint * CFrame.fromTranslation(0f, -0.92f, 0f) * poseFor(footName)
-            return listOf(
-                AvatarLimbRender(upperCf, Vec3(0.92f, 0.92f, 0.92f), legColor, textureId = pantsTextureUrl),
-                AvatarLimbRender(lowerCf, Vec3(0.88f, 0.86f, 0.88f), legColor, textureId = pantsTextureUrl),
-                AvatarLimbRender(footCf, Vec3(0.88f, 0.28f, 0.94f), legColor)
-            )
-        }
-
         val rightArmAngle = computeRightArmToolAngle(if (isSwimming) 1.35f + swing * 0.5f else swing)
         val leftArmAngle = if (isSwimming) 1.35f - swing * 0.5f else -swing
-        val list = ArrayList<AvatarLimbRender>(15)
-        list.add(AvatarLimbRender(headCf, Vec3(1.22f, 1.16f, 1.22f), headColor, PartShape.Block, isHead = true))
-        list.add(AvatarLimbRender(upperTorsoCf, Vec3(1.96f, 1.32f, 1.02f), torsoColor, textureId = shirtTextureUrl))
-        list.add(AvatarLimbRender(lowerTorsoCf, Vec3(1.92f, 0.66f, 0.98f), torsoColor, textureId = pantsTextureUrl))
-        list.addAll(buildArm(-1.46f, leftArmAngle, "LeftUpperArm", "LeftLowerArm", "LeftHand", "Left Arm"))
-        list.addAll(buildArm(1.46f, rightArmAngle, "RightUpperArm", "RightLowerArm", "RightHand", "Right Arm"))
-        list.addAll(buildLeg(-0.50f, if (isSeated) 1.35f else if (isSwimming) sin(swimCycle * 1.4f) * 0.4f else swing, "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "Left Leg"))
-        list.addAll(buildLeg(0.50f, if (isSeated) 1.35f else if (isSwimming) -sin(swimCycle * 1.4f) * 0.4f else -swing, "RightUpperLeg", "RightLowerLeg", "RightFoot", "Right Leg"))
-        return list to rightHandWorld
+        val leftLegAngle = if (isSeated) 1.42f else if (isSwimming) sin(swimCycle * 1.4f) * 0.45f else swing
+        val rightLegAngle = if (isSeated) 1.42f else if (isSwimming) -sin(swimCycle * 1.4f) * 0.45f else -swing
+
+        if (activeRig == AvatarRigType.R6) {
+            proceduralPoseScratch["Left Arm"] = CFrame.fromAnglesXYZ(leftArmAngle, 0f, 0f)
+            proceduralPoseScratch["Right Arm"] = CFrame.fromAnglesXYZ(rightArmAngle, 0f, 0f)
+            proceduralPoseScratch["Left Leg"] = CFrame.fromAnglesXYZ(leftLegAngle, 0f, 0f)
+            proceduralPoseScratch["Right Leg"] = CFrame.fromAnglesXYZ(rightLegAngle, 0f, 0f)
+        } else {
+            val bobY = if (isGrounded && !isSwimming && isMoving) abs(sin(walkCycle)) * 0.14f else 0f
+            val torsoTwist = if (isGrounded && isMoving) sin(walkCycle) * 0.08f else 0f
+            proceduralPoseScratch["LowerTorso"] = CFrame.fromTranslation(0f, bobY, 0f) * CFrame.fromAnglesXYZ(0f, torsoTwist * 0.4f, 0f)
+            proceduralPoseScratch["UpperTorso"] = CFrame.fromAnglesXYZ(if (isMoving && isGrounded) -0.06f else 0f, torsoTwist, 0f)
+
+            val lElbow = if (!isGrounded || isSwimming) -0.55f else (-0.18f - max(0f, leftArmAngle) * 0.4f)
+            val rElbow = if (!isGrounded || isSwimming) -0.55f else (-0.18f - max(0f, rightArmAngle) * 0.4f)
+            proceduralPoseScratch["LeftUpperArm"] = CFrame.fromAnglesXYZ(leftArmAngle, 0f, -0.06f)
+            proceduralPoseScratch["LeftLowerArm"] = CFrame.fromAnglesXYZ(lElbow, 0f, 0f)
+            proceduralPoseScratch["RightUpperArm"] = CFrame.fromAnglesXYZ(rightArmAngle, 0f, 0.06f)
+            proceduralPoseScratch["RightLowerArm"] = CFrame.fromAnglesXYZ(rElbow, 0f, 0f)
+
+            val lKnee = if (isSeated) -1.25f else if (!isGrounded && !isSwimming) 0.55f else max(0f, -leftLegAngle) * 0.72f + 0.06f
+            val rKnee = if (isSeated) -1.25f else if (!isGrounded && !isSwimming) 0.55f else max(0f, -rightLegAngle) * 0.72f + 0.06f
+            proceduralPoseScratch["LeftUpperLeg"] = CFrame.fromAnglesXYZ(leftLegAngle, 0f, 0f)
+            proceduralPoseScratch["LeftLowerLeg"] = CFrame.fromAnglesXYZ(lKnee, 0f, 0f)
+            proceduralPoseScratch["RightUpperLeg"] = CFrame.fromAnglesXYZ(rightLegAngle, 0f, 0f)
+            proceduralPoseScratch["RightLowerLeg"] = CFrame.fromAnglesXYZ(rKnee, 0f, 0f)
+        }
     }
 }

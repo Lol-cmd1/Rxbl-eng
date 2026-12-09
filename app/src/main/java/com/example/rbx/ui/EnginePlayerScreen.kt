@@ -80,6 +80,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.rbx.engine.CameraMode
 import com.example.rbx.engine.EngineController
 import com.example.rbx.engine.RbxGLRenderer
+import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CoralDanger
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.ElectricCobalt
@@ -350,7 +351,11 @@ fun EnginePlayerScreen(
                         desc = "Developer Console",
                         active = showConsole,
                         testTag = "toggle_console_button",
-                        onClick = { showConsole = !showConsole }
+                        onClick = {
+                            val next = !showConsole
+                            if (next) controller.refreshDiagnostics()
+                            showConsole = next
+                        }
                     )
                     if (hudState.cameraMode == CameraMode.STUDIO_FREE_CAM) {
                         HudPillIcon(
@@ -387,10 +392,13 @@ fun EnginePlayerScreen(
                                 fontWeight = FontWeight.SemiBold,
                                 color = Color.White
                             )
+                            val t = hudState.telemetry
+                            val frameStr = String.format("%.1fms", t.frameMs)
+                            val hitchSuffix = if (t.hitchCount > 0) " • ${t.hitchCount}h" else ""
                             Text(
-                                text = "${hudState.telemetry.fps} FPS • ${hudState.telemetry.partCount} parts",
+                                text = "${t.fps} FPS ($frameStr)$hitchSuffix • ${t.partCount}p",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = CyanAccent
+                                color = if (t.frameMs > 33.3f) CoralDanger else if (t.hitchCount > 0) AmberWarn else CyanAccent
                             )
                             if (hudState.cameraMode == CameraMode.PLAY_THIRD_PERSON) {
                                 LinearProgressIndicator(

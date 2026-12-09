@@ -28,9 +28,9 @@ class RbxInstance(
     var properties: MutableMap<String, Any?> = HashMap(0)
 
     // Cached fast-access fields for 60 FPS engine & physics
-    var isBasePart: Boolean = false
-    var isSpawnLocation: Boolean = false
-    var isSeat: Boolean = false
+    var isBasePart: Boolean = className in BASE_PART_CLASSES
+    var isSpawnLocation: Boolean = className == "SpawnLocation"
+    var isSeat: Boolean = className == "Seat" || className == "VehicleSeat"
     var cframe: CFrame = CFrame.IDENTITY
     var size: Vec3 = DEFAULT_PART_SIZE
     var initialSize: Vec3 = Vec3.ZERO
@@ -63,6 +63,8 @@ class RbxInstance(
     var c0: CFrame = CFrame.IDENTITY
     var c1: CFrame = CFrame.IDENTITY
     var motorTransform: CFrame = CFrame.IDENTITY
+    var desiredAngle: Float = 0f
+    var currentAngle: Float = 0f
     var weldRelCFrame: CFrame? = null
     var constraintEnabled: Boolean = true
     var actuatorType: String = "None"
@@ -181,6 +183,33 @@ class RbxInstance(
     var primaryPart: RbxInstance? = null
     var worldPivot: CFrame? = null
     var pivotOffset: CFrame = CFrame.IDENTITY
+    var modelScale: Float = 1f
+
+    // Humanoid / Rig / Character Appearance properties
+    var humanoidHealth: Float = 100f
+    var humanoidMaxHealth: Float = 100f
+    var humanoidWalkSpeed: Float = 16f
+    var humanoidJumpPower: Float = 50f
+    var humanoidJumpHeight: Float = 7.2f
+    var humanoidUseJumpPower: Boolean = true
+    var humanoidHipHeight: Float = 0f
+    var humanoidAutoRotate: Boolean = true
+    var humanoidRigType: AvatarRigType = AvatarRigType.R6
+    var humanoidPlatformStand: Boolean = false
+    var humanoidSit: Boolean = false
+    var humanoidSeatPart: RbxInstance? = null
+    var humanoidMoveDirection: Vec3 = Vec3.ZERO
+    var humanoidWalkToPoint: Vec3 = Vec3.ZERO
+    var humanoidWalkToPart: RbxInstance? = null
+    var humanoidScale: Float = 1f
+    var attachmentPoint: CFrame = CFrame.IDENTITY
+    var characterMeshBodyPart: String = ""
+    var headColor3: Color3? = null
+    var torsoColor3: Color3? = null
+    var leftArmColor3: Color3? = null
+    var rightArmColor3: Color3? = null
+    var leftLegColor3: Color3? = null
+    var rightLegColor3: Color3? = null
 
     // ValueBase & UI properties
     var valueData: Any? = null
@@ -189,7 +218,7 @@ class RbxInstance(
     var placeholderColor: Color3 = DEFAULT_PLACEHOLDER_COLOR
     var clearTextOnFocus: Boolean = true
     var textEditable: Boolean = true
-    var isGuiElement: Boolean = false
+    var isGuiElement: Boolean = className in GUI_CLASSES
     var guiVisible: Boolean = true
     var guiEnabled: Boolean = true
     var ignoreGuiInset: Boolean = false
@@ -355,11 +384,7 @@ class RbxInstance(
         child.parent?.children?.remove(child)
         child.parent = this
         children.add(child)
-        visualCachePopulated = false
-    }
-
-    fun invalidateVisualCache() {
-        visualCachePopulated = false
+        invalidateVisualCache()
     }
 
     private fun copyFieldsTo(copy: RbxInstance) {
@@ -397,6 +422,8 @@ class RbxInstance(
         copy.c0 = c0
         copy.c1 = c1
         copy.motorTransform = motorTransform
+        copy.desiredAngle = desiredAngle
+        copy.currentAngle = currentAngle
         copy.weldRelCFrame = weldRelCFrame
         copy.constraintEnabled = constraintEnabled
         copy.actuatorType = actuatorType
@@ -496,6 +523,31 @@ class RbxInstance(
         copy.primaryPart = primaryPart
         copy.worldPivot = worldPivot
         copy.pivotOffset = pivotOffset
+        copy.modelScale = modelScale
+        copy.humanoidHealth = humanoidHealth
+        copy.humanoidMaxHealth = humanoidMaxHealth
+        copy.humanoidWalkSpeed = humanoidWalkSpeed
+        copy.humanoidJumpPower = humanoidJumpPower
+        copy.humanoidJumpHeight = humanoidJumpHeight
+        copy.humanoidUseJumpPower = humanoidUseJumpPower
+        copy.humanoidHipHeight = humanoidHipHeight
+        copy.humanoidAutoRotate = humanoidAutoRotate
+        copy.humanoidRigType = humanoidRigType
+        copy.humanoidPlatformStand = humanoidPlatformStand
+        copy.humanoidSit = humanoidSit
+        copy.humanoidSeatPart = humanoidSeatPart
+        copy.humanoidMoveDirection = humanoidMoveDirection
+        copy.humanoidWalkToPoint = humanoidWalkToPoint
+        copy.humanoidWalkToPart = humanoidWalkToPart
+        copy.humanoidScale = humanoidScale
+        copy.attachmentPoint = attachmentPoint
+        copy.characterMeshBodyPart = characterMeshBodyPart
+        copy.headColor3 = headColor3
+        copy.torsoColor3 = torsoColor3
+        copy.leftArmColor3 = leftArmColor3
+        copy.rightArmColor3 = rightArmColor3
+        copy.leftLegColor3 = leftLegColor3
+        copy.rightLegColor3 = rightLegColor3
         copy.valueData = valueData
         copy.labelText = labelText
         copy.placeholderText = placeholderText
@@ -735,6 +787,14 @@ class RbxInstance(
         }
         walk(this)
         return result
+    }
+
+    fun invalidateVisualCache() {
+        visualCachePopulated = false
+        cachedEffectiveTexId = ""
+        cachedSurfaceTexInfo = null
+        cachedSurfaceApp = null
+        cachedSpecialMesh = null
     }
 
     private fun ensureVisualCache() {
@@ -1215,11 +1275,12 @@ class RbxInstance(
                     cframe = (properties["CFrame"] as? CFrame) ?: CFrame.IDENTITY
                     lightAngle = (properties["FieldOfView"] as? Number)?.toFloat()?.coerceIn(10f, 120f) ?: 70f
                 }
-                "WeldConstraint", "Weld", "Motor6D", "HingeConstraint", "RopeConstraint", "SpringConstraint",
+                "WeldConstraint", "Weld", "ManualWeld", "Glue", "Snap", "Motor6D", "Rotate", "HingeConstraint", "RopeConstraint", "SpringConstraint",
                 "BallSocketConstraint", "PrismaticConstraint", "CylindricalConstraint",
                 "PlaneConstraint", "RigidConstraint", "RodConstraint", "TorsionSpringConstraint",
                 "UniversalConstraint", "LineForce", "NoCollisionConstraint",
                 "AlignPosition", "AlignOrientation", "LinearVelocity", "BodyVelocity", "BodyForce",
+                "BodyGyro", "BodyPosition", "BodyAngularVelocity",
                 "VectorForce", "Torque", "AngularVelocity" -> {
                     constraintEnabled = (properties["Enabled"] as? Boolean) ?: true
                     part0 = properties["Part0"] as? RbxInstance
@@ -1229,26 +1290,50 @@ class RbxInstance(
                     c0 = (properties["C0"] as? CFrame) ?: CFrame.IDENTITY
                     c1 = (properties["C1"] as? CFrame) ?: CFrame.IDENTITY
                     motorTransform = (properties["Transform"] as? CFrame) ?: CFrame.IDENTITY
+                    desiredAngle = (properties["DesiredAngle"] as? Number)?.toFloat() ?: 0f
+                    currentAngle = (properties["CurrentAngle"] as? Number)?.toFloat() ?: 0f
                     actuatorType = (properties["ActuatorType"]?.toString()) ?: "None"
                     angularVelocityScalar = (properties["AngularVelocity"] as? Number)?.toFloat() ?: 0f
                     angularVelocityVec = (properties["AngularVelocity"] as? Vec3) ?: Vec3.ZERO
                     motorMaxTorque = (properties["MotorMaxTorque"] as? Number)?.toFloat()
                         ?: (properties["MaxTorque"] as? Number)?.toFloat() ?: 10000f
                     ropeLength = (properties["Length"] as? Number)?.toFloat()?.coerceAtLeast(0.1f) ?: 10f
-                    springStiffness = (properties["Stiffness"] as? Number)?.toFloat() ?: 180f
-                    springDamping = (properties["Damping"] as? Number)?.toFloat() ?: 14f
+                    springStiffness = (properties["P"] as? Number)?.toFloat()
+                        ?: (properties["Stiffness"] as? Number)?.toFloat()
+                        ?: when (className) {
+                            "BodyGyro" -> 3000f
+                            "BodyPosition" -> 10000f
+                            "BodyAngularVelocity" -> 1250f
+                            else -> 180f
+                        }
+                    springDamping = (properties["D"] as? Number)?.toFloat()
+                        ?: (properties["Damping"] as? Number)?.toFloat()
+                        ?: when (className) {
+                            "BodyGyro" -> 500f
+                            "BodyPosition" -> 1250f
+                            else -> 14f
+                        }
                     springFreeLength = (properties["FreeLength"] as? Number)?.toFloat()?.coerceAtLeast(0.1f) ?: 6f
-                    maxForce = (properties["MaxForce"] as? Vec3)
-                        ?: (properties["MaxForce"] as? Number)?.toFloat()?.let { Vec3(it, it, it) }
-                        ?: Vec3(4000f, 4000f, 4000f)
+                    maxForce = if (className == "BodyGyro" || className == "BodyAngularVelocity") {
+                        (properties["MaxTorque"] as? Vec3)
+                            ?: (properties["maxTorque"] as? Vec3)
+                            ?: (properties["MaxTorque"] as? Number)?.toFloat()?.let { Vec3(it, it, it) }
+                            ?: if (className == "BodyGyro") Vec3(400000f, 0f, 400000f) else Vec3(4000f, 4000f, 4000f)
+                    } else {
+                        (properties["MaxForce"] as? Vec3)
+                            ?: (properties["maxForce"] as? Vec3)
+                            ?: (properties["MaxForce"] as? Number)?.toFloat()?.let { Vec3(it, it, it) }
+                            ?: Vec3(4000f, 4000f, 4000f)
+                    }
                     moverVelocity = (properties["VectorVelocity"] as? Vec3)
                         ?: (properties["Velocity"] as? Vec3)
+                        ?: (properties["velocity"] as? Vec3)
                         ?: Vec3.ZERO
-                    moverForce = (properties["Force"] as? Vec3) ?: Vec3.ZERO
+                    moverForce = (properties["Force"] as? Vec3) ?: (properties["force"] as? Vec3) ?: Vec3.ZERO
                     forceVec = (properties["Force"] as? Vec3) ?: Vec3.ZERO
                     torqueVec = (properties["Torque"] as? Vec3) ?: Vec3.ZERO
-                    moverTargetPos = (properties["Position"] as? Vec3) ?: Vec3.ZERO
-                    moverTargetCFrame = (properties["CFrame"] as? CFrame) ?: CFrame.IDENTITY
+                    moverTargetPos = (properties["Position"] as? Vec3) ?: (properties["position"] as? Vec3) ?: Vec3.ZERO
+                    moverTargetCFrame = (properties["CFrame"] as? CFrame) ?: (properties["cframe"] as? CFrame) ?: CFrame.IDENTITY
                     responsiveness = (properties["Responsiveness"] as? Number)?.toFloat()?.coerceIn(1f, 200f) ?: 10f
                     limitsEnabled = (properties["LimitsEnabled"] as? Boolean) ?: false
                     upperAngle = (properties["UpperAngle"] as? Number)?.toFloat() ?: 45f
@@ -1259,7 +1344,8 @@ class RbxInstance(
                     targetPosition = (properties["TargetPosition"] as? Number)?.toFloat() ?: 0f
                     targetAngle = (properties["TargetAngle"] as? Number)?.toFloat() ?: 0f
                     servoMaxTorque = (properties["ServoMaxTorque"] as? Number)?.toFloat() ?: 10000f
-                    maxVelocity = (properties["MaxVelocity"] as? Number)?.toFloat() ?: 100f
+                    maxVelocity = (properties["MaxVelocity"] as? Number)?.toFloat()
+                        ?: if (className == "Motor6D" || className == "Rotate") 0.1f else 100f
                     maxAngularVelocity = (properties["MaxAngularVelocity"] as? Number)?.toFloat() ?: 50f
                     relativeTo = (properties["RelativeTo"]?.toString()) ?: "Attachment0"
                     applyAtCenterOfMass = (properties["ApplyAtCenterOfMass"] as? Boolean) ?: true
@@ -1275,6 +1361,17 @@ class RbxInstance(
                     restAngle = (properties["RestAngle"] as? Number)?.toFloat() ?: 0f
                     torsionStiffness = (properties["Stiffness"] as? Number)?.toFloat() ?: 100f
                     torsionDamping = (properties["Damping"] as? Number)?.toFloat() ?: 10f
+                }
+                "Explosion" -> {
+                    moverTargetPos = (properties["Position"] as? Vec3) ?: Vec3.ZERO
+                    lightRange = (properties["BlastRadius"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 4f
+                    motorMaxTorque = (properties["BlastPressure"] as? Number)?.toFloat() ?: 500000f
+                    guiVisible = (properties["Visible"] as? Boolean) ?: true
+                }
+                "Smoke" -> {
+                    emitterEnabled = (properties["Enabled"] as? Boolean) ?: true
+                    particleColor = (properties["Color"] as? Color3) ?: Color3.WHITE
+                    particleSize = (properties["Size"] as? Number)?.toFloat()?.coerceIn(0.1f, 100f) ?: 1f
                 }
                 "IKControl" -> {
                     constraintEnabled = (properties["Enabled"] as? Boolean) ?: true
@@ -1423,6 +1520,91 @@ class RbxInstance(
                 }
                 "Pants" -> {
                     textureId = (properties["PantsTemplate"] as? String) ?: ""
+                }
+                "ShirtGraphic" -> {
+                    textureId = (properties["Graphic"] as? String) ?: ""
+                }
+                "CharacterMesh" -> {
+                    characterMeshBodyPart = when (val bp = properties["BodyPart"]) {
+                        is Number -> when (bp.toInt()) {
+                            0 -> "Head"
+                            1 -> "Torso"
+                            2 -> "LeftArm"
+                            3 -> "RightArm"
+                            4 -> "LeftLeg"
+                            5 -> "RightLeg"
+                            else -> "Torso"
+                        }
+                        is String -> bp.substringAfterLast('.').ifBlank { "Torso" }
+                        else -> "Torso"
+                    }
+                    val mid = properties["MeshId"]
+                    meshId = when (mid) {
+                        is Number -> if (mid.toLong() > 0L) "rbxassetid://${mid.toLong()}" else ""
+                        is String -> mid
+                        else -> ""
+                    }
+                    val otid = properties["OverlayTextureId"] ?: properties["BaseTextureId"]
+                    textureId = when (otid) {
+                        is Number -> if (otid.toLong() > 0L) "rbxassetid://${otid.toLong()}" else ""
+                        is String -> otid
+                        else -> ""
+                    }
+                }
+                "BodyColors" -> {
+                    fun pickColor(c3Key: String, bcKey: String): Color3? {
+                        (properties[c3Key] as? Color3)?.let { return it }
+                        return when (val bc = properties[bcKey]) {
+                            is Int -> BrickColors.colorFromId(bc)
+                            is Number -> BrickColors.colorFromId(bc.toInt())
+                            is String -> BrickColors.colorFromName(bc)
+                            else -> null
+                        }
+                    }
+                    headColor3 = pickColor("HeadColor3", "HeadColor")
+                    torsoColor3 = pickColor("TorsoColor3", "TorsoColor")
+                    leftArmColor3 = pickColor("LeftArmColor3", "LeftArmColor")
+                    rightArmColor3 = pickColor("RightArmColor3", "RightArmColor")
+                    leftLegColor3 = pickColor("LeftLegColor3", "LeftLegColor")
+                    rightLegColor3 = pickColor("RightLegColor3", "RightLegColor")
+                }
+                "Accessory", "Hat" -> {
+                    attachmentPoint = (properties["AttachmentPoint"] as? CFrame) ?: run {
+                        val pos = (properties["AttachmentPos"] as? Vec3) ?: Vec3.ZERO
+                        val fwd = (properties["AttachmentForward"] as? Vec3)
+                        val up = (properties["AttachmentUp"] as? Vec3)
+                        val right = (properties["AttachmentRight"] as? Vec3)
+                        if (fwd != null && up != null && right != null) {
+                            CFrame(
+                                position = pos,
+                                r00 = right.x, r01 = up.x, r02 = -fwd.x,
+                                r10 = right.y, r11 = up.y, r12 = -fwd.y,
+                                r20 = right.z, r21 = up.z, r22 = -fwd.z
+                            )
+                        } else {
+                            CFrame.fromTranslation(pos.x, pos.y, pos.z)
+                        }
+                    }
+                }
+                "Humanoid" -> {
+                    humanoidMaxHealth = ((properties["MaxHealth"] as? Number)?.toFloat() ?: 100f).coerceAtLeast(1f)
+                    humanoidHealth = ((properties["Health"] as? Number)?.toFloat() ?: humanoidMaxHealth).coerceIn(0f, humanoidMaxHealth)
+                    humanoidWalkSpeed = (properties["WalkSpeed"] as? Number)?.toFloat() ?: 16f
+                    humanoidJumpPower = (properties["JumpPower"] as? Number)?.toFloat() ?: 50f
+                    humanoidJumpHeight = (properties["JumpHeight"] as? Number)?.toFloat() ?: 7.2f
+                    humanoidUseJumpPower = (properties["UseJumpPower"] as? Boolean) ?: true
+                    humanoidRigType = when (val rt = properties["RigType"]) {
+                        is AvatarRigType -> rt
+                        is Number -> if (rt.toInt() == 1) AvatarRigType.R15 else AvatarRigType.R6
+                        is String -> if (rt.contains("15", ignoreCase = true)) AvatarRigType.R15 else AvatarRigType.R6
+                        else -> AvatarRigType.R6
+                    }
+                    humanoidHipHeight = (properties["HipHeight"] as? Number)?.toFloat()
+                        ?: if (humanoidRigType == AvatarRigType.R15) 2.0f else 0f
+                    humanoidAutoRotate = (properties["AutoRotate"] as? Boolean) ?: true
+                    humanoidPlatformStand = (properties["PlatformStand"] as? Boolean) ?: false
+                    humanoidSit = (properties["Sit"] as? Boolean) ?: false
+                    humanoidSeatPart = properties["SeatPart"] as? RbxInstance
                 }
                 "IntValue", "NumberValue", "StringValue", "BoolValue",
                 "ObjectValue", "Color3Value", "Vector3Value", "CFrameValue",

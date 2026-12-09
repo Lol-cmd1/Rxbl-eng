@@ -106,12 +106,14 @@ object RbxPlaceLoader {
                 "ParticleEmitter" -> particleEmitters.add(node)
                 "Beam", "Trail" -> beamsAndTrails.add(node)
                 "Highlight" -> highlights.add(node)
-                "WeldConstraint", "Weld", "Motor6D", "HingeConstraint", "RopeConstraint", "SpringConstraint",
+                "WeldConstraint", "Weld", "ManualWeld", "Glue", "Snap", "Motor6D", "Rotate",
+                "HingeConstraint", "RopeConstraint", "SpringConstraint",
                 "BallSocketConstraint", "PrismaticConstraint", "CylindricalConstraint",
                 "PlaneConstraint", "RigidConstraint", "RodConstraint", "TorsionSpringConstraint",
                 "UniversalConstraint", "LineForce", "NoCollisionConstraint",
                 "AlignPosition", "AlignOrientation", "LinearVelocity", "AngularVelocity",
-                "BodyVelocity", "BodyForce", "VectorForce", "Torque" -> constraints.add(node)
+                "BodyVelocity", "BodyForce", "BodyGyro", "BodyPosition", "BodyAngularVelocity",
+                "VectorForce", "Torque" -> constraints.add(node)
                 "Script", "LocalScript" -> {
                     val hasCode = node.scriptSource.isNotBlank() || node.scriptBytecode != null
                     if (!node.scriptDisabled && hasCode) {

@@ -33,7 +33,15 @@ data class RenderTelemetry(
     val fps: Int = 0,
     val drawCalls: Int = 0,
     val partCount: Int = 0,
-    val visibleParts: Int = 0
+    val visibleParts: Int = 0,
+    val frameMs: Float = 0f,
+    val physicsMs: Float = 0f,
+    val luauMs: Float = 0f,
+    val audioMs: Float = 0f,
+    val snapshotMs: Float = 0f,
+    val glMs: Float = 0f,
+    val hitchCount: Int = 0,
+    val lastHitchMs: Float = 0f
 )
 
 /**
@@ -174,6 +182,7 @@ class RbxGLRenderer(
         controller.stepFrame(dt)
 
         val snapshot = controller.captureRenderSnapshot()
+        val glStartNs = System.nanoTime()
         val wShader = worldShader ?: return
         val sShader = shadowShader ?: return
         val skShader = skyShader ?: return
@@ -700,18 +709,33 @@ class RbxGLRenderer(
             GLES30.glEnable(GLES30.GL_CULL_FACE)
         }
 
+        val frameEndNs = System.nanoTime()
+        val frameMs = (frameEndNs - now) / 1_000_000f
+        val glMs = (frameEndNs - glStartNs) / 1_000_000f
+        controller.frameTimings.recordFrame(frameMs, glMs)
+
         frameCounter++
-        if (now - lastFpsTimestampNs >= 500_000_000L) {
-            val secs = (now - lastFpsTimestampNs) / 1_000_000_000.0
+        if (frameEndNs - lastFpsTimestampNs >= 500_000_000L) {
+            val secs = (frameEndNs - lastFpsTimestampNs) / 1_000_000_000.0
             val fps = (frameCounter / secs).toInt()
             frameCounter = 0
-            lastFpsTimestampNs = now
+            lastFpsTimestampNs = frameEndNs
+            val phases = controller.phaseTimings
+            val ft = controller.frameTimings
             controller.updateTelemetry(
                 RenderTelemetry(
                     fps = fps,
                     drawCalls = drawCalls,
                     partCount = snapshot.totalPartCount,
-                    visibleParts = snapshot.opaqueParts.size + snapshot.transparentParts.size
+                    visibleParts = snapshot.opaqueParts.size + snapshot.transparentParts.size,
+                    frameMs = ft.smoothFrameMs,
+                    physicsMs = phases.physicsMs,
+                    luauMs = phases.luauMs,
+                    audioMs = phases.audioMs,
+                    snapshotMs = phases.snapshotMs,
+                    glMs = ft.smoothGlMs,
+                    hitchCount = ft.hitchCount,
+                    lastHitchMs = ft.lastHitchMs
                 )
             )
         }

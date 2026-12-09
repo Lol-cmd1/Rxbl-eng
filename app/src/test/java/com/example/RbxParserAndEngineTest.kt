@@ -434,26 +434,43 @@ local remote = Rep:FindFirstChild("PingEvent")
 local obj = Mod.new(10)
 obj:Add(5)
 
-remote.OnServerEvent:Connect(function(plr, bonus)
-  obj:Add(bonus)
-end)
-remote:FireServer(7)
-
 local part = workspace:FindFirstChild("TargetBox")
 local tween = TweenService:Create(part, TweenInfo.new(1, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), {Transparency = 0.8})
 tween:Play()
 
 local res = workspace:Raycast(Vector3.new(0, 0, 20), Vector3.new(0, 0, -40))
+local baseVal = obj.Count
+if res and res.Instance == part then
+  baseVal = baseVal + 100
+end
+
+remote.OnServerEvent:Connect(function(plr, bonus)
+  obj:Add(bonus)
+  local ls = plr:FindFirstChild("leaderstats")
+  if ls then
+    local val = ls:FindFirstChild("Result")
+    if val then
+      val.Value = baseVal + bonus
+    end
+  end
+end)
+                    </ProtectedString>
+                  </Properties>
+                </Item>
+                <Item class="LocalScript">
+                  <Properties>
+                    <string name="Name">ClientPingScript</string>
+                    <ProtectedString name="Source">
+local Rep = game:GetService("ReplicatedStorage")
+local remote = Rep:FindFirstChild("PingEvent")
 local ls = Instance.new("Folder")
 ls.Name = "leaderstats"
 ls.Parent = game:GetService("Players").LocalPlayer
 local val = Instance.new("IntValue")
 val.Name = "Result"
-val.Value = obj.Count
+val.Value = 0
 val.Parent = ls
-if res and res.Instance == part then
-  val.Value = val.Value + 100
-end
+remote:FireServer(7)
                     </ProtectedString>
                   </Properties>
                 </Item>
@@ -490,9 +507,10 @@ return Counter
         var captured: Map<String, String> = emptyMap()
         val runtime = LuauRuntime(place, physics, { _, _, _ -> }, { stats -> captured = stats })
         runtime.startAllScripts()
+        runtime.step(0.016f)
         assertEquals("122", captured["Result"])
 
-        runtime.step(0.5f)
+        runtime.step(0.484f)
         val box = place.allParts.first { it.name == "TargetBox" }
         assertEquals(0.4f, box.transparency, 0.05f)
         runtime.stop()
@@ -774,7 +792,7 @@ end)
                         <CoordinateFrame name="CFrame"><X>-10</X><Y>2</Y><Z>0</Z></CoordinateFrame>
                       </Properties>
                     </Item>
-                    <Item class="Script">
+                    <Item class="LocalScript">
                       <Properties>
                         <string name="Name">FeatureScript</string>
                         <ProtectedString name="Source">
@@ -916,7 +934,7 @@ end, true)
                     """
                     <roblox version="4">
                       <Item class="Workspace"><Properties><string name="Name">Workspace</string></Properties>
-                        <Item class="Script"><Properties><string name="Name">ReadBack</string><ProtectedString name="Source">
+                        <Item class="LocalScript"><Properties><string name="Name">ReadBack</string><ProtectedString name="Source">
 local ds = game:GetService("DataStoreService"):GetDataStore("TestStore")
 local ls = Instance.new("Folder")
 ls.Name = "leaderstats"
@@ -1386,7 +1404,7 @@ _G.BootOrder = "First"
                     </Properties>
                   </Item>
                 </Item>
-                <Item class="Script">
+                <Item class="LocalScript">
                   <Properties>
                     <string name="Name">ApiTest</string>
                     <ProtectedString name="Source"><![CDATA[
@@ -1577,7 +1595,7 @@ out.Parent = workspace
                     </Item>
                   </Item>
                 </Item>
-                <Item class="Script">
+                <Item class="LocalScript">
                   <Properties>
                     <string name="Name">AnimDriver</string>
                     <ProtectedString name="Source"><![CDATA[
@@ -1685,7 +1703,7 @@ end)
               </Item>
               <Item class="Workspace">
                 <Properties><string name="Name">Workspace</string></Properties>
-                <Item class="Script">
+                <Item class="LocalScript">
                   <Properties>
                     <string name="Name">GuiTester</string>
                     <ProtectedString name="Source"><![CDATA[
@@ -1836,7 +1854,7 @@ end)
                     <CoordinateFrame name="CFrame"><X>40</X><Y>2</Y><Z>0</Z></CoordinateFrame>
                   </Properties>
                 </Item>
-                <Item class="Script">
+                <Item class="LocalScript">
                   <Properties>
                     <string name="Name">PhysicsShapesTest</string>
                     <ProtectedString name="Source"><![CDATA[
@@ -2151,7 +2169,7 @@ out.Parent = workspace
                     </Properties>
                   </Item>
                 </Item>
-                <Item class="Script">
+                <Item class="LocalScript">
                   <Properties>
                     <string name="Name">WorldMain</string>
                     <ProtectedString name="Source"><![CDATA[
