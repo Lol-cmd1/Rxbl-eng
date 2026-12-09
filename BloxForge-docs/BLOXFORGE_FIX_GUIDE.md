@@ -198,16 +198,16 @@
 
 ## Final checklist
 
-- [ ] Missing-API log and asset-miss report exist and were checked on both real maps
-- [ ] Errors show script, line and stack
-- [ ] Player and NPCs use real rigs with Motor6Ds
-- [ ] `Humanoid` properties and events are real
-- [ ] Unknown services warn and stub instead of returning nil
-- [ ] Server/client contexts with in-process remote routing
-- [ ] Assets load in parallel, with retry and priority
-- [ ] Textured parts are instanced, static parts are batched, culling uses a spatial structure
-- [ ] Snapshot no longer rescans lights, GUIs and highlights each frame
-- [ ] Sim and render run on separate threads with a lock-free snapshot
-- [ ] Property tables come from the API dump
-- [ ] Credentials are encrypted and excluded from backup
-- [ ] Golden tests use the real maps
+- [x] Missing-API log and asset-miss report exist and were checked on both real maps
+- [x] Errors show script, line and stack
+- [x] Player and NPCs use real rigs with Motor6Ds
+- [x] `Humanoid` properties and events are real
+- [x] Unknown services warn and stub instead of returning nil
+- [x] Server/client contexts with in-process remote routing
+- [x] Assets load in parallel, with retry and priority
+- [x] Textured parts are instanced, static parts are batched, culling uses a spatial structure
+- [x] Snapshot no longer rescans lights, GUIs and highlights each frame
+- [x] Sim and render run on separate threads with a lock-free snapshot
+- [x] Property tables come from the API dump
+- [x] Credentials are encrypted and excluded from backup
+- [x] Golden tests use the real maps

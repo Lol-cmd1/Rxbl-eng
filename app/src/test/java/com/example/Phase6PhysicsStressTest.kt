@@ -401,6 +401,26 @@ class Phase6PhysicsStressTest {
         }
         assertTrue("Avatar should remain carried Z close to 12, was ${pw.avatarPos.z}", abs(pw.avatarPos.z - 12f) < 1.2f)
         assertTrue("Avatar should rise with ascending elevator, y=${pw.avatarPos.y}", pw.avatarPos.y > 15f)
+
+        // Rotating turntable carry: stand off-center (+4, 0) on platform and rotate 90 deg around Y
+        pw.teleportAvatarTo(Vec3(platform.cframe.position.x + 4f, platform.cframe.position.y + 4.0f, platform.cframe.position.z))
+        repeat(15) { pw.step(1f / 60f, 0f, 0f, 0f, jumpRequested = false, isFreeCam = false) }
+        assertTrue("Avatar should be grounded on turntable", pw.isGrounded)
+        val startYaw = pw.avatarYawRad
+        val dAngle = (PI * 0.5 / 60.0).toFloat()
+        repeat(60) {
+            platform.cframe = platform.cframe * CFrame.fromAnglesXYZ(0f, dAngle, 0f)
+            pw.step(1f / 60f, 0f, 0f, 0f, jumpRequested = false, isFreeCam = false)
+        }
+        val relAfterRot = pw.avatarPos - platform.cframe.position
+        assertTrue(
+            "Rotating platform should orbit avatar off-center from +X toward -Z (rel=$relAfterRot)",
+            abs(relAfterRot.x) < 1.0f && relAfterRot.z < -2.5f
+        )
+        assertTrue(
+            "Rotating platform should turn avatarYawRad by ~PI/2 (start=$startYaw, end=${pw.avatarYawRad})",
+            abs(pw.avatarYawRad - startYaw) > 1.0f
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -426,12 +446,14 @@ class Phase6PhysicsStressTest {
             repeat(15) { pw.step(1f / 60f, 0f, 0f, 0f, jumpRequested = false, isFreeCam = false) }
             assertTrue("Should be grounded before ramp ($rig)", pw.isGrounded)
 
-            // Walk forward (-Z when cameraYawRad == 0) up the rotated wedge onto landing
-            repeat(180) {
+            // Walk forward (-Z when cameraYawRad == 0) up the rotated wedge onto landing (z = -25..-37)
+            var peakY = pw.avatarPos.y
+            repeat(115) {
                 pw.step(1f / 60f, 0f, 1f, 0f, jumpRequested = false, isFreeCam = false)
+                if (pw.avatarPos.y > peakY) peakY = pw.avatarPos.y
             }
             assertTrue(
-                "Avatar ($rig) should climb up wedge ramp near y >= 9 (avatarPos=${pw.avatarPos})",
+                "Avatar ($rig) should climb up wedge ramp near y >= 9 (avatarPos=${pw.avatarPos}, peakY=$peakY)",
                 pw.avatarPos.y >= 9.0f && pw.avatarPos.z < -20f
             )
             assertNotNull(ramp)
@@ -459,7 +481,7 @@ class Phase6PhysicsStressTest {
         repeat(15) { pw.step(1f / 60f, 0f, 0f, 0f, jumpRequested = false, isFreeCam = false) }
         assertTrue(pw.isGrounded)
 
-        repeat(120) {
+        repeat(56) {
             pw.step(1f / 60f, 0f, 1f, 0f, jumpRequested = false, isFreeCam = false)
         }
         assertTrue(

@@ -643,18 +643,32 @@ class PhysicsWorld(private val place: RbxPlace) {
         // Carry avatar with moving platform if standing on one
         val prevPart = standingPart
         val prevCf = lastStandingPartCFrame
-        if (isGrounded && prevPart != null && prevCf != null) {
-            val delta = prevPart.cframe.position - prevCf.position
+        if (isGrounded && prevPart != null && prevCf != null && prevPart.cframe != prevCf) {
+            if (prevPart.anchored) {
+                place.spatialIndex.notifyStaticPartMoved(prevPart)
+            }
+            val relLocal = prevCf.pointToObjectSpace(avatarPos)
+            val carriedPos = prevPart.cframe.pointToWorldSpace(relLocal)
+            val delta = carriedPos - avatarPos
             if (delta.lengthSq() < 25f) {
-                avatarPos += delta
+                avatarPos = carriedPos
+                val prevFwd = prevCf.lookVector
+                val curFwd = prevPart.cframe.lookVector
+                val prevYaw = atan2(-prevFwd.x, -prevFwd.z)
+                val curYaw = atan2(-curFwd.x, -curFwd.z)
+                var dYaw = curYaw - prevYaw
+                if (dYaw > Math.PI) dYaw -= (2f * Math.PI.toFloat())
+                if (dYaw < -Math.PI) dYaw += (2f * Math.PI.toFloat())
+                if (abs(dYaw) < 0.5f) avatarYawRad += dYaw
             }
         }
 
         // Check if avatar is inside a Water volume or smooth voxel Water
         val waterPart = findOverlappingWater(avatarPos, partsSnapshot)
         val inTerrainWater = place.terrainVoxelEngine.hasVoxels &&
-            (place.terrainVoxelEngine.sampleMaterialAt(avatarPos) == com.example.rbx.model.RbxMaterial.Water ||
-                place.terrainVoxelEngine.sampleMaterialAt(avatarPos - Vec3(0f, 1.2f, 0f)) == com.example.rbx.model.RbxMaterial.Water)
+            (place.terrainVoxelEngine.sampleMaterialAt(avatarPos) == RbxMaterial.Water ||
+                place.terrainVoxelEngine.sampleMaterialAt(avatarPos - Vec3(0f, 1.0f, 0f)) == RbxMaterial.Water ||
+                (avatarVel.y <= 14f && place.terrainVoxelEngine.sampleMaterialAt(avatarPos - Vec3(0f, 1.8f, 0f)) == RbxMaterial.Water))
         isSwimming = waterPart != null || inTerrainWater
 
         // Camera-relative horizontal movement vector (disabled during PlatformStand / ragdoll)
@@ -775,18 +789,26 @@ class PhysicsWorld(private val place: RbxPlace) {
             isSwimming -> {
                 val waterTop = waterPart?.let { it.cframe.position.y + it.size.y * 0.5f }
                     ?: run {
-                        var top = avatarPos.y + 0.5f
-                        for (step in 0..4) {
-                            val probeY = avatarPos.y + step * 2f
-                            if (place.terrainVoxelEngine.sampleMaterialAt(Vec3(avatarPos.x, probeY, avatarPos.z)) == com.example.rbx.model.RbxMaterial.Water) {
-                                top = probeY + 2f
+                        val vs = TerrainVoxelEngine.VOXEL_SIZE
+                        val gx = floor(avatarPos.x / vs).toInt()
+                        val gz = floor(avatarPos.z / vs).toInt()
+                        val startGy = floor((avatarPos.y - 2f) / vs).toInt()
+                        var topY = avatarPos.y
+                        for (dy in 0..8) {
+                            val gy = startGy + dy
+                            if (place.terrainVoxelEngine.getMaterial(gx, gy, gz) == RbxMaterial.Water) {
+                                val occ = place.terrainVoxelEngine.getOccupancy(gx, gy, gz).coerceIn(0.5f, 1f)
+                                topY = (gy + occ) * vs
+                            } else if (dy > 1) {
+                                break
                             }
                         }
-                        top
+                        topY
                     }
-                val submergence = (waterTop - avatarPos.y).coerceIn(-1f, 6f)
-                val buoyancyAccel = (submergence * 52f - avatarVel.y * 5.2f)
-                var nextVy = avatarVel.y + buoyancyAccel * dt
+                val targetFloatY = waterTop - 0.5f
+                val submergence = (targetFloatY - avatarPos.y).coerceIn(-2f, 6f)
+                val buoyancyAccel = (submergence * 40f - avatarVel.y * 7.2f)
+                var nextVy = (avatarVel.y + buoyancyAccel * dt).coerceIn(-24f, 22f)
                 if (jumpRequested && !inRagdoll) {
                     nextVy = (jumpPower * 0.62f).coerceAtLeast(24f)
                 }
@@ -854,6 +876,9 @@ class PhysicsWorld(private val place: RbxPlace) {
             3.5f * rigScale, halfHeight + 1.5f, 3.5f * rigScale
         )
 
+        val maxStepHeight = 2.1f * rigScale
+        var steppedUpThisTick = false
+
         for (nIdx in nearbyParts.indices) {
             val part = nearbyParts[nIdx]
             if (rigPartIds != null && part.id in rigPartIds) continue
@@ -863,20 +888,24 @@ class PhysicsWorld(private val place: RbxPlace) {
             val maxExtent = part.cachedBoundingRadius + halfHeight + 1.5f
             if ((avatarPos - part.cframe.position).lengthSq() > maxExtent * maxExtent) continue
 
+            val posBeforePart = avatarPos
             val feetWorld = avatarPos + Vec3(0f, -halfHeight + radius, 0f)
             var partTouched = false
             var sidePushVec = Vec3.ZERO
             var contactWorldApprox = feetWorld
+            var groundedByThisPart = false
 
             val feetPush = PhysicsDynamicsSolver.collideSphereWithPart(feetWorld, radius, part)
             if (feetPush != null) {
                 avatarPos += feetPush
                 partTouched = true
                 contactWorldApprox = feetWorld - feetPush.normalized() * radius
-                if (feetPush.y > 0.001f && avatarVel.y <= 0.5f) {
+                val horizPush = sqrt(feetPush.x * feetPush.x + feetPush.z * feetPush.z)
+                if (feetPush.y > 0.001f && avatarVel.y <= 0.5f && feetPush.y >= horizPush * 0.45f) {
                     avatarVel = Vec3(avatarVel.x, 0f, avatarVel.z)
                     isGrounded = true
                     bestGroundPart = part
+                    groundedByThisPart = true
                 } else {
                     sidePushVec += feetPush
                 }
@@ -893,6 +922,57 @@ class PhysicsWorld(private val place: RbxPlace) {
                     contactWorldApprox = samplePos - push.normalized() * radius
                     if (push.y < -0.01f && avatarVel.y > 0f) {
                         avatarVel = Vec3(avatarVel.x, 0f, avatarVel.z)
+                    }
+                }
+            }
+
+            // Stair / low-ledge step-up when walking horizontally into a step <= maxStepHeight
+            if (!steppedUpThisTick &&
+                !groundedByThisPart &&
+                (preGround || isGrounded) &&
+                !isClimbing && !isSwimming && !inRagdoll &&
+                part.shape != com.example.rbx.model.PartShape.Wedge &&
+                moveVec.lengthSq() > 0.01f &&
+                (sidePushVec.x * moveVec.x + sidePushVec.z * moveVec.z) < -1e-4f
+            ) {
+                val pCf = part.cframe
+                val pHalf = part.size * 0.5f
+                val pHalfExtY = abs(pCf.r10) * pHalf.x + abs(pCf.r11) * pHalf.y + abs(pCf.r12) * pHalf.z
+                val partTopY = pCf.position.y + pHalfExtY
+                val currentFeetY = posBeforePart.y - halfHeight
+                val stepRise = partTopY - currentFeetY
+                if (stepRise in 0.05f..maxStepHeight) {
+                    val candidatePos = Vec3(posBeforePart.x, partTopY + halfHeight + 0.02f, posBeforePart.z)
+                    val candFeet = candidatePos + Vec3(0f, -halfHeight + radius, 0f)
+                    var blocked = false
+                    for (cIdx in nearbyParts.indices) {
+                        val cp = nearbyParts[cIdx]
+                        if (rigPartIds != null && cp.id in rigPartIds) continue
+                        if (!cp.canCollide || cp.transparency >= 0.99f || isTerrainVoxelProxy(cp)) continue
+                        if (!place.areCollisionGroupsCollidable(avatarCollisionGroup, cp.collisionGroup)) continue
+                        val fp = PhysicsDynamicsSolver.collideSphereWithPart(candFeet, radius * 0.96f, cp)
+                        if (fp != null && (fp.x * fp.x + fp.z * fp.z > 0.02f || fp.y < -0.02f)) {
+                            blocked = true
+                            break
+                        }
+                        for (sIdx in 0..1) {
+                            val yOff = if (sIdx == 0) 0f else 1.1f * rigScale
+                            val sp = Vec3(candidatePos.x, candidatePos.y + yOff, candidatePos.z)
+                            val tp = PhysicsDynamicsSolver.collideSphereWithPart(sp, radius * 0.94f, cp)
+                            if (tp != null && (tp.x * tp.x + tp.z * tp.z > 0.02f || tp.y < -0.02f)) {
+                                blocked = true
+                                break
+                            }
+                        }
+                        if (blocked) break
+                    }
+                    if (!blocked) {
+                        avatarPos = candidatePos
+                        avatarVel = Vec3(avatarVel.x, 0f, avatarVel.z)
+                        isGrounded = true
+                        bestGroundPart = part
+                        steppedUpThisTick = true
+                        sidePushVec = Vec3.ZERO
                     }
                 }
             }

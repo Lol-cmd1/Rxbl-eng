@@ -388,27 +388,63 @@ object PhysicsPgsAndIk {
     ) {
         if (manifolds.isEmpty()) return
 
-        // Positional projection (split-impulse style damped Baumgarte)
-        for (m in manifolds) {
-            val penCorr = (m.penetration - 0.002f).coerceAtLeast(0f) * 0.72f
-            if (penCorr <= 0f) continue
-            val aFree = !m.bodyA.anchored
-            val bFree = !m.bodyB.anchored
-            if (aFree && bFree) {
-                val ma = massOf(m.bodyA); val mb = massOf(m.bodyB)
-                val tot = ma + mb
-                m.bodyA.cframe = m.bodyA.cframe.copy(position = m.bodyA.cframe.position + m.normal * (penCorr * mb / tot))
-                m.bodyB.cframe = m.bodyB.cframe.copy(position = m.bodyB.cframe.position - m.normal * (penCorr * ma / tot))
-            } else if (aFree) {
-                m.bodyA.cframe = m.bodyA.cframe.copy(position = m.bodyA.cframe.position + m.normal * penCorr)
-            } else if (bFree) {
-                m.bodyB.cframe = m.bodyB.cframe.copy(position = m.bodyB.cframe.position - m.normal * penCorr)
+        // Iterative Non-linear Gauss-Seidel (NGS) positional projection so multi-body stacks
+        // do not squash lower boxes into static floors.
+        val posOffsets = java.util.IdentityHashMap<RbxInstance, Vec3>(manifolds.size * 2)
+        val posPasses = 4
+        for (pass in 0 until posPasses) {
+            val forward = (pass and 1) == 0
+            val startIdx = if (forward) 0 else manifolds.size - 1
+            val endIdx = if (forward) manifolds.size else -1
+            val step = if (forward) 1 else -1
+            var idx = startIdx
+            while (idx != endIdx) {
+                val m = manifolds[idx]
+                idx += step
+                val aFree = !m.bodyA.anchored
+                val bFree = !m.bodyB.anchored
+                if (!aFree && !bFree) continue
+
+                val offA = posOffsets[m.bodyA] ?: Vec3.ZERO
+                val offB = posOffsets[m.bodyB] ?: Vec3.ZERO
+                val resolvedAlongNormal = (offA - offB).dot(m.normal)
+                val remPen = m.penetration - resolvedAlongNormal - 0.002f
+                if (remPen <= 0f) continue
+
+                val stiffness = if (!aFree || !bFree) 0.85f else 0.72f
+                val penCorr = remPen * stiffness
+                if (aFree && bFree) {
+                    val ma = massOf(m.bodyA); val mb = massOf(m.bodyB)
+                    val tot = ma + mb
+                    val dA = m.normal * (penCorr * mb / tot)
+                    val dB = m.normal * (penCorr * ma / tot)
+                    m.bodyA.cframe = m.bodyA.cframe.copy(position = m.bodyA.cframe.position + dA)
+                    m.bodyB.cframe = m.bodyB.cframe.copy(position = m.bodyB.cframe.position - dB)
+                    posOffsets[m.bodyA] = offA + dA
+                    posOffsets[m.bodyB] = offB - dB
+                } else if (aFree) {
+                    val dA = m.normal * penCorr
+                    m.bodyA.cframe = m.bodyA.cframe.copy(position = m.bodyA.cframe.position + dA)
+                    posOffsets[m.bodyA] = offA + dA
+                } else {
+                    val dB = m.normal * penCorr
+                    m.bodyB.cframe = m.bodyB.cframe.copy(position = m.bodyB.cframe.position - dB)
+                    posOffsets[m.bodyB] = offB - dB
+                }
             }
         }
 
-        // Sequential impulse velocity iterations
-        repeat(iterations) { iter ->
-            for (m in manifolds) {
+        // Symmetric Gauss-Seidel sequential impulse velocity iterations
+        val effIterations = max(iterations, 20)
+        for (iter in 0 until effIterations) {
+            val forward = (iter and 1) == 0
+            val startIdx = if (forward) 0 else manifolds.size - 1
+            val endIdx = if (forward) manifolds.size else -1
+            val step = if (forward) 1 else -1
+            var idx = startIdx
+            while (idx != endIdx) {
+                val m = manifolds[idx]
+                idx += step
                 val a = m.bodyA
                 val b = m.bodyB
                 val aFree = !a.anchored

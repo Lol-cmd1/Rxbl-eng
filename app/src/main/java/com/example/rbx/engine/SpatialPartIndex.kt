@@ -92,6 +92,14 @@ class SpatialPartIndex {
 
     private val lock = Any()
     private val traversalStackLocal = ThreadLocal.withInitial { IntArray(256) }
+    private val movedStaticParts = LinkedHashSet<RbxInstance>()
+
+    fun notifyStaticPartMoved(part: RbxInstance) {
+        if (!part.anchored) return
+        synchronized(lock) {
+            movedStaticParts.add(part)
+        }
+    }
 
     fun ensureUpToDate(place: RbxPlace) {
         val rev = place.staticPhysicsRevision
@@ -128,6 +136,7 @@ class SpatialPartIndex {
     }
 
     private fun rebuildFromPlaceLocked(place: RbxPlace, rev: Int, partCountSnapshot: Int, visRev: Int) {
+        movedStaticParts.clear()
         val snapshot = place.allParts.toList()
         val statics = ArrayList<RbxInstance>(snapshot.size)
         val dynamics = ArrayList<RbxInstance>(64)
@@ -561,6 +570,34 @@ class SpatialPartIndex {
                 }
                 stack[sp++] = rightChild
                 stack[sp++] = nLeft[nodeIdx]
+            }
+        }
+
+        if (movedStaticParts.isNotEmpty()) {
+            synchronized(lock) {
+                for (part in movedStaticParts) {
+                    val cf = part.cframe
+                    val pos = cf.position
+                    val hx = part.size.x * 0.5f
+                    val hy = part.size.y * 0.5f
+                    val hz = part.size.z * 0.5f
+                    val ex = abs(cf.r00) * hx + abs(cf.r01) * hy + abs(cf.r02) * hz + 0.001f
+                    val ey = abs(cf.r10) * hx + abs(cf.r11) * hy + abs(cf.r12) * hz + 0.001f
+                    val ez = abs(cf.r20) * hx + abs(cf.r21) * hy + abs(cf.r22) * hz + 0.001f
+                    if (pos.x + ex >= minX && pos.x - ex <= maxX &&
+                        pos.y + ey >= minY && pos.y - ey <= maxY &&
+                        pos.z + ez >= minZ && pos.z - ez <= maxZ
+                    ) {
+                        var already = false
+                        for (k in outParts.indices) {
+                            if (outParts[k] === part) {
+                                already = true
+                                break
+                            }
+                        }
+                        if (!already) outParts.add(part)
+                    }
+                }
             }
         }
     }

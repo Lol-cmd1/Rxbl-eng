@@ -1,22 +1,17 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# BloxForge
 
-# Run and deploy your AI Studio app
+Native Android emulator for Roblox `.rbxl` (binary) and `.rbxlx` (XML) place files, built with Kotlin, Jetpack Compose, and OpenGL ES 3.0.
 
-This contains everything you need to run your app locally.
+## Features
 
-View your app in AI Studio: https://ai.studio/apps/c996f1b7-8d6b-4921-b4e7-5d034fc04ac0
+- **Place & Asset Parsers (`com.example.rbx.parser`)**: Binary `.rbxl` (ZSTD/LZ4/raw chunks) and `.rbxlx` XML loading, FileMesh decoding (v1–v6 + Draco/skinning), CSG union decoding, smooth voxel terrain decoding, and API-dump-driven schema defaults (`assets/roblox_api_dump.json`).
+- **3D Renderer (`RbxGLRenderer`, `RenderBatchingAndLighting`)**: OpenGL ES 3.0 viewport with PCF sun shadows, procedural plastic studs, textured instancing, static spatial culling, dynamic lights, particle/beam/trail VFX, and ScreenGui / BillboardGui overlays.
+- **Physics & Character Rigs (`PhysicsWorld`, `CharacterRigBuilder`)**: Fixed 60 Hz simulation on a dedicated thread with lock-free double-buffered render snapshots, multi-pass PGS/NGS constraint & stacking solver (`Motor6D`, `HingeConstraint`, `RopeConstraint`, `SpringConstraint`, `BallSocketConstraint`, `WeldConstraint`), exact wedge/sphere/cylinder collision, stair step-up, voxel water buoyancy, and R6/R15 avatar rigs.
+- **Luau Runtime (`LuauRuntime`)**: AST evaluator and bytecode VM with separate Server/Client script contexts, in-process RemoteEvent/RemoteFunction routing, signals, coroutines, TweenService, DataStore, and unimplemented-API diagnostics.
+- **Credential Hygiene**: Optional `.ROBLOSECURITY` cookies and Open Cloud API keys are encrypted at rest via Android Keystore (`AES/GCM/NoPadding`), redacted from logs/toString, and excluded from Android Auto Backup and device-to-device transfers.
 
-## Run Locally
+## Running Unit Tests
 
-**Prerequisites:**  [Android Studio](https://developer.android.com/studio)
-
-
-1. Open Android Studio
-2. Select **Open** and choose the directory containing this project
-3. Allow Android Studio to fix any incompatibilities as it imports the project.
-4. Create a file named `.env` in the project directory and set `GEMINI_API_KEY` in that file to your Gemini API key (see `.env.example` for an example)
-5. Remove this line from the app's `build.gradle.kts` file: `signingConfig = signingConfigs.getByName("debugConfig")`
-6. Run the app on an emulator or physical device
-7. If you have already published your app in AI Studio, please [request upload key reset](https://support.google.com/googleplay/android-developer/answer/9842756#zippy=%2Crequest-an-upload-key-reset) in Google Play Console.
+```bash
+./gradlew :app:testDebugUnitTest
+```

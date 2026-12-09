@@ -274,26 +274,86 @@ internal object PhysicsDynamicsSolver {
                 } else null
             }
             PartShape.Wedge -> {
-                if (abs(local.x) > half.x + radius || abs(local.z) > half.z + radius || local.y < -half.y - radius || local.y > half.y + radius) {
+                if (abs(local.x) > half.x + radius || abs(local.z) > half.z + radius ||
+                    local.y < -half.y - radius || local.y > half.y + radius
+                ) {
                     return null
                 }
-                val tZ = ((local.z + half.z) / part.size.z.coerceAtLeast(0.01f)).coerceIn(0f, 1f)
-                val slopeY = -half.y + tZ * part.size.y
-                val clampedX = local.x.coerceIn(-half.x, half.x)
-                val clampedZ = local.z.coerceIn(-half.z, half.z)
-                val clampedY = local.y.coerceIn(-half.y, slopeY)
-                val closest = Vec3(clampedX, clampedY, clampedZ)
+                val sy = part.size.y.coerceAtLeast(0.01f)
+                val sz = part.size.z.coerceAtLeast(0.01f)
+                val cx = local.x.coerceIn(-half.x, half.x)
+                val ly = local.y
+                val lz = local.z
+
+                // 2D right triangle in (y, z): A=(-hy,-hz), B=(-hy,+hz), C=(+hy,+hz)
+                // Slope plane AC outward normal in (y, z) is (sz, -sy).
+                val slopeSigned = (ly + half.y) * sz - (lz + half.z) * sy
+                val insideTri = ly >= -half.y && lz <= half.z && slopeSigned <= 0f
+
+                if (insideTri && abs(local.x) <= half.x) {
+                    // Sphere center is inside the wedge prism: push out along nearest face
+                    val slopeLen = sqrt(sy * sy + sz * sz)
+                    val dSlope = -slopeSigned / slopeLen
+                    val dBottom = ly + half.y
+                    val dBack = half.z - lz
+                    val dSide = half.x - abs(local.x)
+                    val pushLocal = when {
+                        dSlope <= dBottom && dSlope <= dBack && dSlope <= dSide -> {
+                            val ny = sz / slopeLen
+                            val nz = -sy / slopeLen
+                            Vec3(0f, ny * (dSlope + radius), nz * (dSlope + radius))
+                        }
+                        dBottom <= dBack && dBottom <= dSide -> Vec3(0f, -(dBottom + radius), 0f)
+                        dBack <= dSide -> Vec3(0f, 0f, dBack + radius)
+                        else -> Vec3((if (local.x >= 0f) 1f else -1f) * (dSide + radius), 0f, 0f)
+                    }
+                    return rotateLocalToWorld(part.cframe, pushLocal)
+                }
+
+                // Closest point on triangle (y, z)
+                val cy: Float
+                val cz: Float
+                if (insideTri) {
+                    cy = ly
+                    cz = lz
+                } else {
+                    // Candidate 1: bottom edge AB (y = -hy, z in [-hz, hz])
+                    val abY = -half.y
+                    val abZ = lz.coerceIn(-half.z, half.z)
+                    val dAb = (ly - abY) * (ly - abY) + (lz - abZ) * (lz - abZ)
+
+                    // Candidate 2: back edge BC (z = +hz, y in [-hy, hy])
+                    val bcY = ly.coerceIn(-half.y, half.y)
+                    val bcZ = half.z
+                    val dBc = (ly - bcY) * (ly - bcY) + (lz - bcZ) * (lz - bcZ)
+
+                    // Candidate 3: slope edge CA (-hy,-hz) -> (+hy,+hz)
+                    val t = (((ly + half.y) * sy + (lz + half.z) * sz) / (sy * sy + sz * sz)).coerceIn(0f, 1f)
+                    val caY = -half.y + t * sy
+                    val caZ = -half.z + t * sz
+                    val dCa = (ly - caY) * (ly - caY) + (lz - caZ) * (lz - caZ)
+
+                    if (dCa <= dAb && dCa <= dBc) {
+                        cy = caY; cz = caZ
+                    } else if (dAb <= dBc) {
+                        cy = abY; cz = abZ
+                    } else {
+                        cy = bcY; cz = bcZ
+                    }
+                }
+
+                val closest = Vec3(cx, cy, cz)
                 val diff = local - closest
                 val distSq = diff.lengthSq()
-                if (distSq < radius * radius) {
-                    val pushLocal = if (distSq > 1e-6f) {
-                        val d = sqrt(distSq)
-                        diff * ((radius - d) / d)
-                    } else {
-                        Vec3(0f, (slopeY + radius) - local.y, 0f)
-                    }
-                    rotateLocalToWorld(part.cframe, pushLocal)
-                } else null
+                if (distSq >= radius * radius) return null
+                val pushLocal = if (distSq > 1e-6f) {
+                    val d = sqrt(distSq)
+                    diff * ((radius - d) / d)
+                } else {
+                    val slopeLen = sqrt(sy * sy + sz * sz)
+                    Vec3(0f, (sz / slopeLen) * radius, (-sy / slopeLen) * radius)
+                }
+                rotateLocalToWorld(part.cframe, pushLocal)
             }
             else -> {
                 val cx = local.x.coerceIn(-half.x, half.x)

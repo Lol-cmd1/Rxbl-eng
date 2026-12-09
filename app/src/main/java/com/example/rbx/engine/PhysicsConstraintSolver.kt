@@ -30,10 +30,15 @@ internal object PhysicsConstraintSolver {
                     val p1 = c.part1 ?: continue
                     outPairs.add(noCollisionPairKey(p0, p1))
                 }
-                "WeldConstraint", "Weld", "ManualWeld", "Glue", "Snap", "Motor6D", "Rotate" -> {
-                    val p0 = c.part0 ?: c.parent?.takeIf { it.isBasePart } ?: continue
-                    val p1 = c.part1 ?: continue
-                    outPairs.add(noCollisionPairKey(p0, p1))
+                "WeldConstraint", "Weld", "ManualWeld", "Glue", "Snap", "Motor6D", "Rotate",
+                "RigidConstraint", "HingeConstraint", "BallSocketConstraint",
+                "UniversalConstraint", "PrismaticConstraint", "CylindricalConstraint" -> {
+                    val p0 = c.attachment0?.parent?.takeIf { it.isBasePart }
+                        ?: c.part0 ?: c.parent?.takeIf { it.isBasePart } ?: continue
+                    val p1 = c.attachment1?.parent?.takeIf { it.isBasePart } ?: c.part1 ?: continue
+                    if (p0 !== p1) {
+                        outPairs.add(noCollisionPairKey(p0, p1))
+                    }
                 }
             }
         }
@@ -102,7 +107,7 @@ internal object PhysicsConstraintSolver {
                 "Motor6D", "Rotate" -> {
                     val p0 = c.part0 ?: continue
                     val p1 = c.part1 ?: continue
-                    if (abs(c.desiredAngle - c.currentAngle) > 1e-4f && c.motorTransform == CFrame.IDENTITY) {
+                    if (abs(c.desiredAngle - c.currentAngle) > 1e-4f) {
                         val step = c.maxVelocity.coerceAtLeast(0.01f) * 60f * dt
                         val diff = c.desiredAngle - c.currentAngle
                         c.currentAngle = if (abs(diff) <= step) c.desiredAngle else c.currentAngle + kotlin.math.sign(diff) * step
@@ -118,21 +123,118 @@ internal object PhysicsConstraintSolver {
                     val a1 = c.attachment1
                     val p0 = a0?.parent?.takeIf { it.isBasePart } ?: c.part0
                     val p1 = a1?.parent?.takeIf { it.isBasePart } ?: c.part1
-                    val pivotCf = a0?.resolveWorldCFrame() ?: p0?.cframe ?: continue
-                    val targetPart = when {
-                        p1 != null && !p1.anchored -> p1
-                        p0 != null && !p0.anchored -> p0
-                        else -> null
-                    } ?: continue
-                    if (c.actuatorType.contains("Motor", ignoreCase = true) && abs(c.angularVelocityScalar) > 0.001f) {
-                        val axisWorld = pivotCf.rightVector.normalized()
-                        val dAngle = c.angularVelocityScalar * dt
-                        val rot = CFrame.fromAxisAngle(axisWorld, dAngle)
-                        val relPos = targetPart.cframe.position - pivotCf.position
-                        val rotatedPos = pivotCf.position + rot.vectorToWorldSpace(relPos)
-                        targetPart.cframe = (rot * targetPart.cframe).copy(position = rotatedPos)
-                        targetPart.velocity = Vec3.ZERO
-                        targetPart.rotVelocity = axisWorld * c.angularVelocityScalar
+                    val a0Local = a0?.cframe ?: CFrame.IDENTITY
+                    val a1Local = a1?.cframe ?: CFrame.IDENTITY
+                    val a0World = if (p0 != null) p0.cframe * a0Local else (a0?.resolveWorldCFrame() ?: continue)
+                    val a1World = if (p1 != null) p1.cframe * a1Local else (a1?.resolveWorldCFrame() ?: continue)
+                    val p0Free = p0 != null && !p0.anchored
+                    val p1Free = p1 != null && !p1.anchored
+                    if (!p0Free && !p1Free) continue
+
+                    val isMotor = c.actuatorType.contains("Motor", ignoreCase = true)
+                    val isServo = c.actuatorType.contains("Servo", ignoreCase = true)
+
+                    fun shortestArc(fromDir: Vec3, toDir: Vec3, fallbackAxis: Vec3): CFrame {
+                        val dot = fromDir.dot(toDir).coerceIn(-1f, 1f)
+                        return when {
+                            dot > 0.99995f -> CFrame.IDENTITY
+                            dot < -0.99995f -> CFrame.fromAxisAngle(fallbackAxis, Math.PI.toFloat())
+                            else -> CFrame.fromAxisAngle(fromDir.cross(toDir), kotlin.math.acos(dot))
+                        }
+                    }
+
+                    if (p0Free && p1Free) {
+                        // Two unanchored bodies: split position & axis correction by inverse mass
+                        val m0 = PhysicsDynamicsSolver.partMass(p0!!)
+                        val m1 = PhysicsDynamicsSolver.partMass(p1!!)
+                        val tot = m0 + m1
+                        val delta = a1World.position - a0World.position
+                        if (delta.lengthSq() > 1e-6f) {
+                            p0.cframe = p0.cframe.copy(position = p0.cframe.position + delta * (m1 / tot))
+                            p1.cframe = p1.cframe.copy(position = p1.cframe.position - delta * (m0 / tot))
+                        }
+                        val axis0 = a0World.rightVector.normalized()
+                        val axis1 = a1World.rightVector.normalized()
+                        val alignRot = shortestArc(axis1, axis0, a0World.upVector.normalized())
+                        val midPos = p1.cframe.position
+                        p1.cframe = (alignRot * p1.cframe).copy(position = midPos).orthonormalize()
+                        if (isMotor && abs(c.angularVelocityScalar) > 0.001f) {
+                            val spin = CFrame.fromAxisAngle(axis0, c.angularVelocityScalar * dt)
+                            val piv = p0.cframe * a0Local
+                            val rel = p1.cframe.position - piv.position
+                            p1.cframe = (spin * p1.cframe).copy(position = piv.position + spin.vectorToWorldSpace(rel)).orthonormalize()
+                            p1.rotVelocity = p0.rotVelocity + axis0 * c.angularVelocityScalar
+                        }
+                        val pivotPos = (p0.cframe * a0Local).position
+                        val r0 = p0.cframe.position - pivotPos
+                        val r1 = p1.cframe.position - pivotPos
+                        val vPiv0 = p0.velocity + p0.rotVelocity.cross(r0)
+                        val vPiv1 = p1.velocity + p1.rotVelocity.cross(r1)
+                        val relVPiv = vPiv1 - vPiv0
+                        p0.velocity += relVPiv * (m1 / tot)
+                        p1.velocity -= relVPiv * (m0 / tot)
+                    } else {
+                        // One anchored/fixed, one free
+                        val anchorPart = if (p1Free) p0 else p1
+                        val freePart = if (p1Free) p1!! else p0!!
+                        val anchorAttWorld = if (p1Free) a0World else a1World
+                        val freeAttLocal = if (p1Free) a1Local else a0Local
+                        val freeAttWorld = if (p1Free) a1World else a0World
+                        val motorSign = if (p1Free) 1f else -1f
+
+                        val axis0 = anchorAttWorld.rightVector.normalized()
+                        val axis1 = freeAttWorld.rightVector.normalized()
+                        val alignRot = shortestArc(axis1, axis0, anchorAttWorld.upVector.normalized())
+                        var newRot = (alignRot * freePart.cframe).copy(position = Vec3.ZERO).orthonormalize()
+
+                        if (isMotor && abs(c.angularVelocityScalar) > 0.001f) {
+                            val dAngle = c.angularVelocityScalar * motorSign * dt
+                            val spinRot = CFrame.fromAxisAngle(axis0, dAngle)
+                            newRot = (spinRot * newRot).orthonormalize()
+                            freePart.rotVelocity = (anchorPart?.rotVelocity ?: Vec3.ZERO) + axis0 * (c.angularVelocityScalar * motorSign)
+                        } else if (isServo) {
+                            val u0 = anchorAttWorld.upVector.normalized()
+                            val u1 = (newRot * freeAttLocal).upVector.normalized()
+                            val sinA = u0.cross(u1).dot(axis0)
+                            val cosA = u0.dot(u1)
+                            val curDeg = Math.toDegrees(kotlin.math.atan2(sinA.toDouble(), cosA.toDouble())).toFloat()
+                            val errRad = Math.toRadians((c.targetAngle - curDeg).toDouble()).toFloat()
+                            val stepAng = errRad.coerceIn(-c.maxAngularVelocity * dt, c.maxAngularVelocity * dt)
+                            newRot = (CFrame.fromAxisAngle(axis0, stepAng) * newRot).orthonormalize()
+                            freePart.rotVelocity = (anchorPart?.rotVelocity ?: Vec3.ZERO)
+                        } else {
+                            // Passive hinge: keep only angular velocity around the hinge axis
+                            val anchorW = anchorPart?.rotVelocity ?: Vec3.ZERO
+                            val relW = freePart.rotVelocity - anchorW
+                            freePart.rotVelocity = anchorW + axis0 * relW.dot(axis0)
+                        }
+
+                        if (c.limitsEnabled) {
+                            val u0 = anchorAttWorld.upVector.normalized()
+                            val u1 = (newRot * freeAttLocal).upVector.normalized()
+                            val curDeg = Math.toDegrees(kotlin.math.atan2(u0.cross(u1).dot(axis0).toDouble(), u0.dot(u1).toDouble())).toFloat()
+                            val lo = min(c.lowerAngle, c.upperAngle)
+                            val hi = max(c.lowerAngle, c.upperAngle)
+                            val clamped = curDeg.coerceIn(lo, hi)
+                            if (abs(clamped - curDeg) > 0.01f) {
+                                val corrRad = Math.toRadians((clamped - curDeg).toDouble()).toFloat()
+                                newRot = (CFrame.fromAxisAngle(axis0, corrRad) * newRot).orthonormalize()
+                                freePart.rotVelocity = anchorPart?.rotVelocity ?: Vec3.ZERO
+                            }
+                        }
+
+                        val pinnedPos = anchorAttWorld.position - newRot.vectorToWorldSpace(freeAttLocal.position)
+                        freePart.cframe = newRot.copy(position = pinnedPos)
+
+                        val r = freePart.cframe.position - anchorAttWorld.position
+                        val anchorV = anchorPart?.velocity ?: Vec3.ZERO
+                        if (isMotor) {
+                            freePart.velocity = anchorV + freePart.rotVelocity.cross(r)
+                        } else {
+                            // Remove linear velocity mismatch at the pivot while preserving tangential swing
+                            val vPivot = freePart.velocity + freePart.rotVelocity.cross(r) - anchorV
+                            freePart.velocity -= vPivot
+                        }
                     }
                 }
                 "BallSocketConstraint" -> {

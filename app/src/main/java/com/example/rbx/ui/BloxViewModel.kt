@@ -50,6 +50,7 @@ class BloxViewModel(application: Application) : AndroidViewModel(application) {
     init {
         com.example.rbx.model.RbxApiSchema.ensureLoaded(application)
         viewModelScope.launch {
+            runCatching { repository.migratePlaintextCredentials() }
             _bundledPlaces.value = repository.inspectBundledCatalogStats()
         }
     }
@@ -181,7 +182,16 @@ class BloxViewModel(application: Application) : AndroidViewModel(application) {
                             initialShadows = cfg.shadowsEnabled,
                             initialStuds = cfg.studsEnabled,
                             initialFov = cfg.fovDeg
-                        )
+                        ).also { ctrl ->
+                            ctrl.configureNetworkingAndAuth(
+                                displayName = cfg.playerDisplayName,
+                                robloxCookie = cfg.robloxCookie,
+                                openCloudApiKey = cfg.openCloudApiKey,
+                                openCloudUniverseId = cfg.openCloudUniverseId,
+                                relayUrl = cfg.multiplayerRelayUrl,
+                                roomId = item.id
+                            )
+                        }
                     }
                 }
                 _loading.value = false

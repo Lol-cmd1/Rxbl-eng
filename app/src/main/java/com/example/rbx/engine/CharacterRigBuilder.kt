@@ -877,7 +877,7 @@ object CharacterRigBuilder {
                 val p0 = m.part0 ?: continue
                 val p1 = m.part1 ?: continue
                 if (p0.id in ready) {
-                    if (dt > 0f && abs(m.desiredAngle - m.currentAngle) > 1e-4f && m.motorTransform == CFrame.IDENTITY) {
+                    if (dt > 0f && abs(m.desiredAngle - m.currentAngle) > 1e-4f) {
                         val step = (m.maxVelocity.coerceAtLeast(0.01f) * 60f * dt)
                         val diff = m.desiredAngle - m.currentAngle
                         m.currentAngle = if (abs(diff) <= step) m.desiredAngle else m.currentAngle + kotlin.math.sign(diff) * step

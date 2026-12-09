@@ -49,9 +49,20 @@ data class EngineSettings(
     val openCloudApiKey: String = "",
     val openCloudUniverseId: String = "",
     val multiplayerRelayUrl: String = ""
-)
+) {
+    override fun toString(): String =
+        "EngineSettings(shadowsEnabled=$shadowsEnabled, studsEnabled=$studsEnabled, " +
+            "fovDeg=$fovDeg, cameraSensitivity=$cameraSensitivity, darkTheme=$darkTheme, " +
+            "playerDisplayName=$playerDisplayName, " +
+            "robloxCookie=${if (robloxCookie.isBlank()) "" else "[REDACTED]"}, " +
+            "openCloudApiKey=${if (openCloudApiKey.isBlank()) "" else "[REDACTED]"}, " +
+            "openCloudUniverseId=$openCloudUniverseId, multiplayerRelayUrl=$multiplayerRelayUrl)"
+}
 
-class PlaceRepository(private val context: Context) {
+class PlaceRepository(
+    private val context: Context,
+    private val credentialCipher: CredentialCipher = CredentialCipher()
+) {
 
     private val KEY_IMPORTED_JSON = stringPreferencesKey("imported_places_json")
     private val KEY_SHADOWS = booleanPreferencesKey("shadows_enabled")
@@ -78,11 +89,24 @@ class PlaceRepository(private val context: Context) {
             cameraSensitivity = prefs[KEY_SENSITIVITY] ?: 1.0f,
             darkTheme = prefs[KEY_DARK_THEME] ?: true,
             playerDisplayName = prefs[KEY_DISPLAY_NAME] ?: "Builder",
-            robloxCookie = prefs[KEY_ROBLOX_COOKIE] ?: "",
-            openCloudApiKey = prefs[KEY_OPENCLOUD_KEY] ?: "",
+            robloxCookie = credentialCipher.decrypt(prefs[KEY_ROBLOX_COOKIE]),
+            openCloudApiKey = credentialCipher.decrypt(prefs[KEY_OPENCLOUD_KEY]),
             openCloudUniverseId = prefs[KEY_OPENCLOUD_UNIVERSE] ?: "",
             multiplayerRelayUrl = prefs[KEY_RELAY_URL] ?: ""
         )
+    }
+
+    suspend fun migratePlaintextCredentials() {
+        context.bloxDataStore.edit { prefs ->
+            val rawCookie = prefs[KEY_ROBLOX_COOKIE]
+            if (!rawCookie.isNullOrBlank() && !credentialCipher.isEncrypted(rawCookie)) {
+                prefs[KEY_ROBLOX_COOKIE] = credentialCipher.encrypt(rawCookie)
+            }
+            val rawKey = prefs[KEY_OPENCLOUD_KEY]
+            if (!rawKey.isNullOrBlank() && !credentialCipher.isEncrypted(rawKey)) {
+                prefs[KEY_OPENCLOUD_KEY] = credentialCipher.encrypt(rawKey)
+            }
+        }
     }
 
     suspend fun updateSettings(transform: (EngineSettings) -> EngineSettings) {
@@ -94,8 +118,8 @@ class PlaceRepository(private val context: Context) {
                 cameraSensitivity = prefs[KEY_SENSITIVITY] ?: 1.0f,
                 darkTheme = prefs[KEY_DARK_THEME] ?: true,
                 playerDisplayName = prefs[KEY_DISPLAY_NAME] ?: "Builder",
-                robloxCookie = prefs[KEY_ROBLOX_COOKIE] ?: "",
-                openCloudApiKey = prefs[KEY_OPENCLOUD_KEY] ?: "",
+                robloxCookie = credentialCipher.decrypt(prefs[KEY_ROBLOX_COOKIE]),
+                openCloudApiKey = credentialCipher.decrypt(prefs[KEY_OPENCLOUD_KEY]),
                 openCloudUniverseId = prefs[KEY_OPENCLOUD_UNIVERSE] ?: "",
                 multiplayerRelayUrl = prefs[KEY_RELAY_URL] ?: ""
             )
@@ -106,8 +130,8 @@ class PlaceRepository(private val context: Context) {
             prefs[KEY_SENSITIVITY] = updated.cameraSensitivity
             prefs[KEY_DARK_THEME] = updated.darkTheme
             prefs[KEY_DISPLAY_NAME] = updated.playerDisplayName
-            prefs[KEY_ROBLOX_COOKIE] = updated.robloxCookie
-            prefs[KEY_OPENCLOUD_KEY] = updated.openCloudApiKey
+            prefs[KEY_ROBLOX_COOKIE] = credentialCipher.encrypt(updated.robloxCookie)
+            prefs[KEY_OPENCLOUD_KEY] = credentialCipher.encrypt(updated.openCloudApiKey)
             prefs[KEY_OPENCLOUD_UNIVERSE] = updated.openCloudUniverseId
             prefs[KEY_RELAY_URL] = updated.multiplayerRelayUrl
         }

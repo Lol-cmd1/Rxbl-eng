@@ -28,7 +28,7 @@ internal suspend fun LuauRuntime.getRbxInstanceProperty(obj: RbxInstance, k: Str
     return when (k) {
         "Name" -> obj.name
         "Parent" -> obj.parent
-        "ClassName" -> obj.className
+        "ClassName", "className" -> obj.className
         "CurrentCamera" -> if (obj === place.workspace) currentCameraProxy else obj.findFirstChild("CurrentCamera")
         "Terrain" -> if (obj === place.workspace) ensureTerrainInstance() else obj.findFirstChild("Terrain")
         "Gravity" -> if (obj === place.workspace) place.gravity.toDouble() else obj.findFirstChild("Gravity")
