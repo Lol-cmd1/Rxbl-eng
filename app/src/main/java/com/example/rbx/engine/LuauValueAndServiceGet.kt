@@ -553,12 +553,12 @@ internal suspend fun LuauRuntime.getNonInstanceProperty(obj: Any?, key: Any?, k:
             }
             "HasTag" -> NativeFn { args ->
                 val inst = args.getOrNull(0) as? RbxInstance
-                inst?.partTags?.contains(args.getOrNull(1)?.toString() ?: "") == true
+                inst?.hasTag(args.getOrNull(1)?.toString() ?: "") == true
             }
             "GetTags" -> NativeFn { args ->
                 val inst = args.getOrNull(0) as? RbxInstance
                 val tbl = mutableMapOf<Any?, Any?>()
-                inst?.partTags?.forEachIndexed { idx, t -> tbl[(idx + 1).toDouble()] = t }
+                inst?.tagsOrNull?.forEachIndexed { idx, t -> tbl[(idx + 1).toDouble()] = t }
                 tbl
             }
             "GetTagged" -> NativeFn { args ->
@@ -568,7 +568,7 @@ internal suspend fun LuauRuntime.getNonInstanceProperty(obj: Any?, key: Any?, k:
                 val seen = HashSet<String>()
                 fun scan(root: RbxInstance) {
                     for (d in root.getDescendants()) {
-                        if (tag in d.partTags && seen.add(d.id)) {
+                        if (d.hasTag(tag) && seen.add(d.id)) {
                             tbl[outIdx.toDouble()] = d
                             outIdx++
                         }

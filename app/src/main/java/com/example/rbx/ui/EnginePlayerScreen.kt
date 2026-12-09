@@ -127,18 +127,28 @@ fun EnginePlayerScreen(
     val glSurfaceViewHolder = remember { arrayOfNulls<GLSurfaceView>(1) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    DisposableEffect(lifecycleOwner, renderer) {
+    DisposableEffect(lifecycleOwner, renderer, controller) {
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            controller.startSimulationLoop()
+        }
         val observer = LifecycleEventObserver { _, event ->
-            val view = glSurfaceViewHolder[0] ?: return@LifecycleEventObserver
+            val view = glSurfaceViewHolder[0]
             when (event) {
-                Lifecycle.Event.ON_RESUME -> view.onResume()
-                Lifecycle.Event.ON_PAUSE -> view.onPause()
+                Lifecycle.Event.ON_RESUME -> {
+                    view?.onResume()
+                    controller.startSimulationLoop()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    controller.stopSimulationLoop()
+                    view?.onPause()
+                }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            controller.stopSimulationLoop()
             val view = glSurfaceViewHolder[0]
             glSurfaceViewHolder[0] = null
             if (view != null) {

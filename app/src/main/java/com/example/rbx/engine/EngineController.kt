@@ -1,10 +1,8 @@
 package com.example.rbx.engine
 
-import android.opengl.Matrix
 import com.example.rbx.model.AvatarRigType
 import com.example.rbx.model.Color3
 import com.example.rbx.model.LightingSettings
-import com.example.rbx.model.NormalId
 import com.example.rbx.model.RbxInstance
 import com.example.rbx.model.RbxMaterial
 import com.example.rbx.model.RbxPlace
@@ -13,190 +11,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.math.abs
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.cos
-import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tan
-
-enum class CameraMode {
-    PLAY_THIRD_PERSON,
-    STUDIO_FREE_CAM
-}
-
-enum class GraphicsQuality(val label: String) {
-    LOW("Low"),
-    MEDIUM("Medium"),
-    HIGH("High")
-}
-
-data class ChatMessage(
-    val id: Long,
-    val sender: String,
-    val text: String,
-    val isSystem: Boolean = false
-)
-
-data class LeaderboardPlayer(
-    val name: String,
-    val displayName: String,
-    val stats: Map<String, String> = emptyMap()
-)
-
-data class DynamicLightSnapshot(
-    val pos: Vec3,
-    val range: Float,
-    val color: Color3,
-    val brightness: Float,
-    val dir: Vec3 = Vec3(0f, -1f, 0f),
-    val cosHalfAngle: Float = -1f
-)
-
-data class HighlightRenderInfo(
-    val fillColor: Color3,
-    val outlineColor: Color3,
-    val fillAlpha: Float,
-    val outlineAlpha: Float,
-    val alwaysOnTop: Boolean = true
-)
-
-data class ContextActionUi(
-    val name: String,
-    val title: String
-)
-
-data class ProjectedBillboard(
-    val billboard: RbxInstance,
-    val screenX: Float,
-    val screenY: Float,
-    val viewWidth: Int,
-    val viewHeight: Int,
-    val distance: Float
-)
-
-data class ProjectedSurfaceGui(
-    val surfaceGui: RbxInstance,
-    val screenX: Float,
-    val screenY: Float,
-    val widthPx: Float,
-    val heightPx: Float,
-    val rotationXDeg: Float,
-    val rotationYDeg: Float,
-    val rotationZDeg: Float,
-    val viewWidth: Int,
-    val viewHeight: Int,
-    val distance: Float
-)
-
-data class ToolSlotUi(
-    val id: String,
-    val name: String,
-    val toolTip: String,
-    val textureId: String,
-    val isEquipped: Boolean
-)
-
-data class ActivePromptUi(
-    val promptId: String,
-    val actionText: String,
-    val objectText: String,
-    val holdDuration: Float,
-    val keyboardKey: String,
-    val screenX: Float,
-    val screenY: Float,
-    val viewWidth: Int,
-    val viewHeight: Int
-)
-
-data class RenderSnapshot(
-    val opaqueParts: List<RbxInstance>,
-    val transparentParts: List<RbxInstance>,
-    val dynamicLights: List<DynamicLightSnapshot>,
-    val particles: List<ParticleRender>,
-    val beamRibbons: List<BeamRibbonRender>,
-    val highlightByPartId: Map<String, HighlightRenderInfo>,
-    val avatarLimbs: List<AvatarLimbRender>,
-    val showAvatar: Boolean,
-    val viewportFrames: List<RbxInstance>,
-    val selectedPart: RbxInstance?,
-    val selectedPartId: String?,
-    val cameraPos: Vec3,
-    val cameraTarget: Vec3,
-    val shadowFocus: Vec3,
-    val fovDeg: Float,
-    val lighting: LightingSettings,
-    val shadowsEnabled: Boolean,
-    val studsEnabled: Boolean,
-    val totalPartCount: Int
-)
-
-data class EngineHudState(
-    val placeTitle: String = "",
-    val placeFormat: String = "",
-    val cameraMode: CameraMode = CameraMode.PLAY_THIRD_PERSON,
-    val shiftLock: Boolean = false,
-    val rigType: AvatarRigType = AvatarRigType.R6,
-    val masterVolume: Float = 0.8f,
-    val audioPaused: Boolean = false,
-    val avatarHealth: Float = 100f,
-    val avatarMaxHealth: Float = 100f,
-    val isSeated: Boolean = false,
-    val isSwimming: Boolean = false,
-    val telemetry: RenderTelemetry = RenderTelemetry(),
-    val selectedInstance: RbxInstance? = null,
-    val inspectorVersion: Int = 0,
-    val consoleLogs: List<ConsoleEntry> = emptyList(),
-    val chatMessages: List<ChatMessage> = emptyList(),
-    val unreadChatCount: Int = 0,
-    val leaderboardPlayers: List<LeaderboardPlayer> = listOf(LeaderboardPlayer("Player1", "Builder")),
-    val networkSession: NetworkSessionState = NetworkSessionState(),
-    val assetProgress: AssetFetchProgress = AssetFetchProgress(),
-    val clockTime: Float = 14f,
-    val shadowsEnabled: Boolean = true,
-    val studsEnabled: Boolean = true,
-    val graphicsQuality: GraphicsQuality = GraphicsQuality.HIGH,
-    val fovDeg: Float = 70f,
-    val scriptsPaused: Boolean = false,
-    val screenGuis: List<RbxInstance> = emptyList(),
-    val projectedBillboards: List<ProjectedBillboard> = emptyList(),
-    val projectedSurfaceGuis: List<ProjectedSurfaceGui> = emptyList(),
-    val backpackTools: List<ToolSlotUi> = emptyList(),
-    val equippedToolId: String? = null,
-    val activePrompt: ActivePromptUi? = null,
-    val contextActions: List<ContextActionUi> = emptyList(),
-    val guiRevision: Int = 0,
-    val assetMissSummary: AssetMissSummary = AssetMissSummary(),
-    val unimplementedApis: List<UnimplementedApiStat> = emptyList()
-)
-
-data class SimPhaseTimings(
-    val physicsMs: Float = 0f,
-    val luauMs: Float = 0f,
-    val audioMs: Float = 0f,
-    val snapshotMs: Float = 0f
-)
-
-class FrameTimingAccumulator {
-    var hitchCount: Int = 0
-        private set
-    var lastHitchMs: Float = 0f
-        private set
-    var smoothFrameMs: Float = 0f
-        private set
-    var smoothGlMs: Float = 0f
-        private set
-
-    fun recordFrame(frameMs: Float, glMs: Float) {
-        smoothFrameMs = if (smoothFrameMs == 0f) frameMs else smoothFrameMs * 0.85f + frameMs * 0.15f
-        smoothGlMs = if (smoothGlMs == 0f) glMs else smoothGlMs * 0.85f + glMs * 0.15f
-        if (frameMs > 33.3f) {
-            hitchCount++
-            lastHitchMs = frameMs
-        }
-    }
-}
 
 /**
  * Coordinates PhysicsWorld, LuauRuntime, RbxAssetManager, ParticleSystem, Camera, Picking, and RenderSnapshots.
@@ -241,6 +64,21 @@ class EngineController(
     val hudState: StateFlow<EngineHudState> = _hudState.asStateFlow()
 
     private val lock = Any()
+    private val simInputQueue = ConcurrentLinkedQueue<() -> Unit>()
+    private val publishedSnapshot = AtomicReference<RenderSnapshot?>(null)
+    private val cameraMatricesRef = AtomicReference(
+        CameraMatricesSnapshot(1, 1, FloatArray(16), FloatArray(16))
+    )
+    private val simStopRequested = AtomicBoolean(false)
+    private var simThread: Thread? = null
+    internal var hudThrottleIntervalNs: Long = 50_000_000L
+    @Volatile private var lastHudStepEmitNs: Long = 0L
+    @Volatile private var lastTelemetryEmitNs: Long = 0L
+    val hudEmissionCount = AtomicInteger(0)
+    @Volatile var isSimulationLoopRunning: Boolean = false
+        private set
+    @Volatile var simTickCount: Long = 0L
+        private set
 
     @Volatile private var joyX: Float = 0f
     @Volatile private var joyY: Float = 0f
@@ -256,10 +94,6 @@ class EngineController(
     private var lastCamPos: Vec3 = Vec3(0f, 18f, 34f)
     private var lastCamTarget: Vec3 = Vec3(0f, 4f, 0f)
 
-    private var lastViewWidth = 1
-    private var lastViewHeight = 1
-    private val lastViewProj = FloatArray(16)
-    private val lastInvViewProj = FloatArray(16)
     private val clipTmp = FloatArray(4)
     private val worldTmp = FloatArray(4)
 
@@ -341,8 +175,8 @@ class EngineController(
             appendChat(sender, text, isSystem = false)
         }
         multiplayerManager.onPartTransformReceived = { partId, cf, vel ->
-            synchronized(lock) {
-                place.allParts.firstOrNull { it.id == partId }?.let { p ->
+            enqueueSimAction {
+                place.findInstanceById(partId)?.takeIf { it.isBasePart }?.let { p ->
                     p.cframe = cf
                     p.velocity = vel
                     if (p.anchored) place.staticPhysicsRevision++
@@ -375,6 +209,81 @@ class EngineController(
         refreshTools()
         refreshContextActions()
         refreshDiagnostics()
+        publishedSnapshot.set(captureRenderSnapshot())
+    }
+
+    fun enqueueSimAction(action: () -> Unit) {
+        if (isSimulationLoopRunning) {
+            simInputQueue.add(action)
+        } else {
+            synchronized(lock) { action() }
+        }
+    }
+
+    private fun drainSimInputQueueLocked() {
+        while (true) {
+            val action = simInputQueue.poll() ?: break
+            action()
+        }
+    }
+
+    fun readLatestSnapshot(): RenderSnapshot =
+        publishedSnapshot.get() ?: captureRenderSnapshot()
+
+    @Synchronized
+    fun startSimulationLoop() {
+        if (isSimulationLoopRunning) return
+        if (publishedSnapshot.get() == null) {
+            publishedSnapshot.set(captureRenderSnapshot())
+        }
+        simStopRequested.set(false)
+        isSimulationLoopRunning = true
+        val t = Thread({
+            val fixedPeriodNs = 16_666_667L
+            var prevNs = System.nanoTime()
+            while (!simStopRequested.get()) {
+                val tickStartNs = System.nanoTime()
+                val dt = ((tickStartNs - prevNs) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.05f)
+                prevNs = tickStartNs
+                try {
+                    stepFrame(dt)
+                    publishedSnapshot.set(captureRenderSnapshot())
+                    simTickCount++
+                } catch (_: Throwable) {
+                    // Keep dedicated simulation loop resilient across transient frame exceptions
+                }
+                val elapsedNs = System.nanoTime() - tickStartNs
+                val sleepNs = fixedPeriodNs - elapsedNs
+                if (sleepNs > 1_000_000L) {
+                    try {
+                        Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+            isSimulationLoopRunning = false
+        }, "BloxForge-Sim").apply {
+            isDaemon = true
+            priority = Thread.NORM_PRIORITY + 1
+        }
+        simThread = t
+        t.start()
+    }
+
+    @Synchronized
+    fun stopSimulationLoop() {
+        simStopRequested.set(true)
+        val t = simThread
+        simThread = null
+        isSimulationLoopRunning = false
+        if (t != null && t !== Thread.currentThread()) {
+            try {
+                t.interrupt()
+                t.join(500L)
+            } catch (_: InterruptedException) {
+            }
+        }
     }
 
     fun retryFailedAssets() {
@@ -557,44 +466,44 @@ class EngineController(
 
     fun requestJump() {
         jumpQueued = true
-        luauRuntime.fireJumpRequest()
+        enqueueSimAction { luauRuntime.fireJumpRequest() }
     }
 
     fun equipOrToggleTool(toolId: String) {
-        synchronized(lock) {
+        enqueueSimAction {
             audioEngine.playClick()
             luauRuntime.equipOrToggleTool(toolId)
         }
     }
 
     fun activateEquippedTool() {
-        synchronized(lock) {
+        enqueueSimAction {
             luauRuntime.activateEquippedTool()
         }
     }
 
     fun triggerProximityPrompt(promptId: String) {
-        synchronized(lock) {
+        enqueueSimAction {
             audioEngine.playClick()
             luauRuntime.fireProximityPrompt(promptId)
         }
     }
 
     fun triggerContextAction(actionName: String) {
-        synchronized(lock) {
+        enqueueSimAction {
             audioEngine.playClick()
             luauRuntime.fireContextAction(actionName)
         }
     }
 
     fun fireUserInput(began: Boolean, keyName: String, isTouch: Boolean = false) {
-        synchronized(lock) {
+        enqueueSimAction {
             luauRuntime.fireUserInput(began, keyName, isTouch)
         }
     }
 
     fun rotateCamera(deltaYawRad: Float, deltaPitchRad: Float) {
-        synchronized(lock) {
+        enqueueSimAction {
             if (_hudState.value.cameraMode == CameraMode.STUDIO_FREE_CAM) {
                 freeCamYawRad += deltaYawRad
                 freeCamPitchRad = (freeCamPitchRad + deltaPitchRad).coerceIn(-1.45f, 1.45f)
@@ -606,7 +515,7 @@ class EngineController(
     }
 
     fun zoomCamera(scaleFactor: Float) {
-        synchronized(lock) {
+        enqueueSimAction {
             if (_hudState.value.cameraMode == CameraMode.PLAY_THIRD_PERSON) {
                 camDistance = (camDistance / scaleFactor).coerceIn(0.6f, 65f)
             }
@@ -614,7 +523,7 @@ class EngineController(
     }
 
     fun toggleCameraMode() {
-        synchronized(lock) {
+        enqueueSimAction {
             val next = if (_hudState.value.cameraMode == CameraMode.PLAY_THIRD_PERSON) {
                 freeCamPos = computePlayCameraPos()
                 freeCamYawRad = camYawRad
@@ -632,20 +541,20 @@ class EngineController(
     }
 
     fun toggleScriptsPaused() {
-        synchronized(lock) {
+        enqueueSimAction {
             scriptsPaused = !scriptsPaused
             _hudState.update { it.copy(scriptsPaused = scriptsPaused) }
         }
     }
 
     fun respawnAvatar() {
-        synchronized(lock) {
+        enqueueSimAction {
             physics.respawnAvatar()
         }
     }
 
     fun setClockTime(hour: Float) {
-        synchronized(lock) {
+        enqueueSimAction {
             val h = hour.coerceIn(0f, 24f)
             place.lighting.clockTime = h
             _hudState.update { it.copy(clockTime = h) }
@@ -676,7 +585,7 @@ class EngineController(
     }
 
     fun setRigType(rig: AvatarRigType) {
-        synchronized(lock) {
+        enqueueSimAction {
             physics.rigType = rig
             _hudState.update { it.copy(rigType = rig) }
         }
@@ -694,28 +603,38 @@ class EngineController(
     }
 
     fun fireGuiButtonClick(guiId: String) {
-        audioEngine.playClick()
-        luauRuntime.fireGuiButtonClick(guiId)
+        enqueueSimAction {
+            audioEngine.playClick()
+            luauRuntime.fireGuiButtonClick(guiId)
+        }
     }
 
     fun fireTextBoxFocused(guiId: String) {
-        luauRuntime.fireTextBoxFocused(guiId)
+        enqueueSimAction {
+            luauRuntime.fireTextBoxFocused(guiId)
+        }
     }
 
     fun updateTextBoxText(guiId: String, newText: String) {
-        luauRuntime.updateTextBoxText(guiId, newText)
+        enqueueSimAction {
+            luauRuntime.updateTextBoxText(guiId, newText)
+        }
     }
 
     fun fireTextBoxFocusLost(guiId: String, enterPressed: Boolean) {
-        luauRuntime.fireTextBoxFocusLost(guiId, enterPressed)
+        enqueueSimAction {
+            luauRuntime.fireTextBoxFocusLost(guiId, enterPressed)
+        }
     }
 
     fun fireDragDetectorEvent(detectorId: String, eventName: String, deltaPx: com.example.rbx.model.Vec2) {
-        luauRuntime.fireDragDetectorEvent(detectorId, eventName, deltaPx)
+        enqueueSimAction {
+            luauRuntime.fireDragDetectorEvent(detectorId, eventName, deltaPx)
+        }
     }
 
     fun selectInstance(inst: RbxInstance?) {
-        synchronized(lock) {
+        enqueueSimAction {
             selectedInstance = inst
             _hudState.update {
                 it.copy(selectedInstance = inst, inspectorVersion = it.inspectorVersion + 1)
@@ -725,7 +644,7 @@ class EngineController(
 
     fun focusFreeCamOn(inst: RbxInstance) {
         if (!inst.isBasePart) return
-        synchronized(lock) {
+        enqueueSimAction {
             val dist = (inst.size.length() * 1.4f).coerceIn(8f, 45f)
             freeCamPos = inst.cframe.position + Vec3(dist * 0.6f, dist * 0.45f, dist * 0.7f)
             val toPart = (inst.cframe.position - freeCamPos).normalized()
@@ -744,7 +663,7 @@ class EngineController(
         canCollide: Boolean? = null,
         posDelta: Vec3? = null
     ) {
-        synchronized(lock) {
+        enqueueSimAction {
             color?.let {
                 inst.color = it
                 if (inst.isBasePart && inst.anchored) place.staticVisualRevision++
@@ -773,51 +692,33 @@ class EngineController(
         }
     }
 
-    private fun rayPickClosestPartLocked(ray: Math3D.Ray): RbxInstance? {
-        place.spatialIndex.ensureUpToDate(place)
-        rayQueryScratch.clear()
-        place.spatialIndex.queryRay(
-            ray.origin.x, ray.origin.y, ray.origin.z,
-            ray.direction.x, ray.direction.y, ray.direction.z,
-            2500f,
-            rayQueryScratch
-        )
-        var closestDist = Float.MAX_VALUE
-        var hit: RbxInstance? = null
-        for (i in rayQueryScratch.indices) {
-            val part = rayQueryScratch[i]
-            val toPart = part.cframe.position - ray.origin
-            val tProj = toPart.dot(ray.direction)
-            val rad = part.cachedBoundingRadius + 0.5f
-            if (tProj < -rad) continue
-            if (toPart.lengthSq() - tProj * tProj > rad * rad) continue
-            val dist = Math3D.rayIntersectsObb(ray, part.cframe, part.size)
-            if (dist != null && dist < closestDist) {
-                closestDist = dist
-                hit = part
-            }
+    private fun rayPickClosestPartLocked(ray: Math3D.Ray): RbxInstance? =
+        EngineProjection.rayPickClosestPart(place, ray, rayQueryScratch)
+
+    private fun pickPartAtScreenLocked(x: Float, y: Float) {
+        val camMats = cameraMatricesRef.get()
+        val ray = Math3D.screenPointToRay(x, y, camMats.width, camMats.height, camMats.invViewProj)
+        val hit = rayPickClosestPartLocked(ray)
+        selectedInstance = hit
+        _hudState.update {
+            it.copy(selectedInstance = hit, inspectorVersion = it.inspectorVersion + 1)
         }
-        return hit
     }
 
     fun pickPartAtScreen(x: Float, y: Float) {
-        synchronized(lock) {
-            val ray = Math3D.screenPointToRay(x, y, lastViewWidth, lastViewHeight, lastInvViewProj)
-            val hit = rayPickClosestPartLocked(ray)
-            selectedInstance = hit
-            _hudState.update {
-                it.copy(selectedInstance = hit, inspectorVersion = it.inspectorVersion + 1)
-            }
+        enqueueSimAction {
+            pickPartAtScreenLocked(x, y)
         }
     }
 
     fun handleViewportTap(x: Float, y: Float, isStudioPick: Boolean) {
-        if (isStudioPick || _hudState.value.cameraMode == CameraMode.STUDIO_FREE_CAM) {
-            pickPartAtScreen(x, y)
-            return
-        }
-        synchronized(lock) {
-            val ray = Math3D.screenPointToRay(x, y, lastViewWidth, lastViewHeight, lastInvViewProj)
+        enqueueSimAction {
+            if (isStudioPick || _hudState.value.cameraMode == CameraMode.STUDIO_FREE_CAM) {
+                pickPartAtScreenLocked(x, y)
+                return@enqueueSimAction
+            }
+            val camMats = cameraMatricesRef.get()
+            val ray = Math3D.screenPointToRay(x, y, camMats.width, camMats.height, camMats.invViewProj)
             val hitPart = rayPickClosestPartLocked(ray)
             val detector = hitPart?.findFirstChildOfClass("ClickDetector")
                 ?: hitPart?.parent?.takeIf { it.className == "Model" }?.findFirstChildOfClass("ClickDetector")
@@ -826,7 +727,7 @@ class EngineController(
                 if (distFromAvatar <= detector.clickMaxDistance) {
                     audioEngine.playClick()
                     luauRuntime.fireClickDetector(detector.id)
-                    return
+                    return@enqueueSimAction
                 }
             }
             if (luauRuntime.equippedTool != null) {
@@ -841,15 +742,22 @@ class EngineController(
         viewProj: FloatArray,
         invViewProj: FloatArray
     ) {
-        synchronized(lock) {
-            lastViewWidth = width
-            lastViewHeight = height
-            System.arraycopy(viewProj, 0, lastViewProj, 0, 16)
-            System.arraycopy(invViewProj, 0, lastInvViewProj, 0, 16)
-        }
+        cameraMatricesRef.set(
+            CameraMatricesSnapshot(
+                width = width,
+                height = height,
+                viewProj = viewProj.copyOf(),
+                invViewProj = invViewProj.copyOf()
+            )
+        )
     }
 
     fun updateTelemetry(t: RenderTelemetry) {
+        val now = System.nanoTime()
+        val prev = lastTelemetryEmitNs
+        if (prev != 0L && now - prev < hudThrottleIntervalNs) return
+        lastTelemetryEmitNs = now
+        hudEmissionCount.incrementAndGet()
         _hudState.update {
             it.copy(
                 telemetry = t,
@@ -868,6 +776,7 @@ class EngineController(
 
     fun stepFrame(dt: Float) {
         synchronized(lock) {
+            drainSimInputQueueLocked()
             val hud = _hudState.value
             val isFreeCam = hud.cameraMode == CameraMode.STUDIO_FREE_CAM
             val t0 = System.nanoTime()
@@ -951,88 +860,38 @@ class EngineController(
                 )
             }
 
-            val projected = projectBillboardsLocked()
-            val surfaceGuis = projectSurfaceGuisLocked()
-            val nearestPrompt = findNearestActivePromptLocked()
-            if (
-                projected != hud.projectedBillboards ||
-                surfaceGuis != hud.projectedSurfaceGuis ||
-                nearestPrompt != hud.activePrompt ||
-                physics.rigType != hud.rigType ||
-                physics.isSeated != hud.isSeated ||
-                physics.isSwimming != hud.isSwimming
-            ) {
-                _hudState.update {
-                    it.copy(
-                        projectedBillboards = projected,
-                        projectedSurfaceGuis = surfaceGuis,
-                        activePrompt = nearestPrompt,
-                        rigType = physics.rigType,
-                        isSeated = physics.isSeated,
-                        isSwimming = physics.isSwimming
-                    )
+            val hudNowNs = System.nanoTime()
+            if (lastHudStepEmitNs == 0L || hudNowNs - lastHudStepEmitNs >= hudThrottleIntervalNs) {
+                lastHudStepEmitNs = hudNowNs
+                val projected = projectBillboardsLocked()
+                val surfaceGuis = projectSurfaceGuisLocked()
+                val nearestPrompt = findNearestActivePromptLocked()
+                if (
+                    projected != hud.projectedBillboards ||
+                    surfaceGuis != hud.projectedSurfaceGuis ||
+                    nearestPrompt != hud.activePrompt ||
+                    physics.rigType != hud.rigType ||
+                    physics.isSeated != hud.isSeated ||
+                    physics.isSwimming != hud.isSwimming
+                ) {
+                    hudEmissionCount.incrementAndGet()
+                    _hudState.update {
+                        it.copy(
+                            projectedBillboards = projected,
+                            projectedSurfaceGuis = surfaceGuis,
+                            activePrompt = nearestPrompt,
+                            rigType = physics.rigType,
+                            isSeated = physics.isSeated,
+                            isSwimming = physics.isSwimming
+                        )
+                    }
                 }
             }
         }
     }
 
-    private fun projectWorldToScreen(worldPos: Vec3): Pair<Float, Float>? {
-        if (lastViewWidth <= 1 || lastViewHeight <= 1) return null
-        worldTmp[0] = worldPos.x
-        worldTmp[1] = worldPos.y
-        worldTmp[2] = worldPos.z
-        worldTmp[3] = 1f
-        Matrix.multiplyMV(clipTmp, 0, lastViewProj, 0, worldTmp, 0)
-        val w = clipTmp[3]
-        if (w <= 0.05f) return null
-        val ndcX = clipTmp[0] / w
-        val ndcY = clipTmp[1] / w
-        val sx = ((ndcX + 1f) * 0.5f) * lastViewWidth
-        val sy = ((1f - ndcY) * 0.5f) * lastViewHeight
-        if (sx < -180f || sx > lastViewWidth + 180f || sy < -180f || sy > lastViewHeight + 180f) {
-            return null
-        }
-        return sx to sy
-    }
-
-    private fun findNearestActivePromptLocked(): ActivePromptUi? {
-        if (lastViewWidth <= 1 || lastViewHeight <= 1) return null
-        var bestPrompt: RbxInstance? = null
-        var bestDist = Float.MAX_VALUE
-        var bestPos = Vec3.ZERO
-
-        for (prompt in place.proximityPrompts) {
-            if (!prompt.promptEnabled) continue
-            val host = prompt.parent ?: continue
-            val pos = when {
-                host.isBasePart -> host.cframe.position + Vec3(0f, host.size.y * 0.5f + 1.2f, 0f)
-                host.className == "Model" -> {
-                    val firstPart = host.children.firstOrNull { it.isBasePart } ?: continue
-                    firstPart.cframe.position + Vec3(0f, firstPart.size.y * 0.5f + 1.2f, 0f)
-                }
-                else -> continue
-            }
-            val d = (pos - physics.avatarPos).length()
-            if (d <= prompt.maxActivationDistance && d < bestDist) {
-                bestDist = d
-                bestPrompt = prompt
-                bestPos = pos
-            }
-        }
-        val prompt = bestPrompt ?: return null
-        val (sx, sy) = projectWorldToScreen(bestPos) ?: return null
-        return ActivePromptUi(
-            promptId = prompt.id,
-            actionText = prompt.actionText,
-            objectText = prompt.objectText,
-            holdDuration = prompt.holdDuration,
-            keyboardKey = prompt.keyboardKeyCode,
-            screenX = sx,
-            screenY = sy,
-            viewWidth = lastViewWidth,
-            viewHeight = lastViewHeight
-        )
-    }
+    private fun findNearestActivePromptLocked(): ActivePromptUi? =
+        EngineProjection.findNearestActivePrompt(place, physics.avatarPos, cameraMatricesRef.get(), worldTmp, clipTmp)
 
     private fun ensurePlayerGuiCacheLocked() {
         val rev = luauRuntime.guiTreeRevision
@@ -1148,142 +1007,29 @@ class EngineController(
     }
 
     private fun projectSurfaceGuisLocked(): List<ProjectedSurfaceGui> {
-        if (lastViewWidth <= 1 || lastViewHeight <= 1) return emptyList()
         ensurePlayerGuiCacheLocked()
-        if (place.surfaceGuis.isEmpty() && cachedPlayerSurfaceGuis.isEmpty()) return emptyList()
-        val candidates = ArrayList<RbxInstance>()
-        for (i in place.surfaceGuis.indices) {
-            val d = place.surfaceGuis[i]
-            if (d.guiEnabled) candidates.add(d)
-        }
-        for (i in cachedPlayerSurfaceGuis.indices) {
-            val d = cachedPlayerSurfaceGuis[i]
-            if (d.guiEnabled) candidates.add(d)
-        }
-        if (candidates.isEmpty()) return emptyList()
-        val result = ArrayList<ProjectedSurfaceGui>(candidates.size)
-
-        val camDir = (lastCamTarget - lastCamPos).normalized()
-        val camRight = camDir.cross(Vec3.UP).normalized().let {
-            if (it.lengthSq() < 1e-4f) Vec3(1f, 0f, 0f) else it
-        }
-        val camUp = camRight.cross(camDir).normalized()
-
-        for (sg in candidates) {
-            val targetPart = sg.adornee ?: sg.parent?.takeIf { it.isBasePart } ?: continue
-            val half = targetPart.size * 0.5f
-            val (localOffset, localU, localV, halfW, halfH) = when (sg.surfaceFace) {
-                NormalId.Front -> arrayOf(Vec3(0f, 0f, -half.z - 0.04f), Vec3(-1f, 0f, 0f), Vec3(0f, -1f, 0f), half.x, half.y)
-                NormalId.Back -> arrayOf(Vec3(0f, 0f, half.z + 0.04f), Vec3(1f, 0f, 0f), Vec3(0f, -1f, 0f), half.x, half.y)
-                NormalId.Top -> arrayOf(Vec3(0f, half.y + 0.04f, 0f), Vec3(1f, 0f, 0f), Vec3(0f, 0f, 1f), half.x, half.z)
-                NormalId.Bottom -> arrayOf(Vec3(0f, -half.y - 0.04f, 0f), Vec3(1f, 0f, 0f), Vec3(0f, 0f, -1f), half.x, half.z)
-                NormalId.Right -> arrayOf(Vec3(half.x + 0.04f, 0f, 0f), Vec3(0f, 0f, -1f), Vec3(0f, -1f, 0f), half.z, half.y)
-                NormalId.Left -> arrayOf(Vec3(-half.x - 0.04f, 0f, 0f), Vec3(0f, 0f, 1f), Vec3(0f, -1f, 0f), half.z, half.y)
-            }
-            val off = localOffset as Vec3
-            val uLocal = localU as Vec3
-            val vLocal = localV as Vec3
-            val hw = halfW as Float
-            val hh = halfH as Float
-
-            val worldAnchor = targetPart.cframe.pointToWorldSpace(off)
-            val worldNormal = targetPart.cframe.vectorToWorldSpace(sg.surfaceFace.localNormal).normalized()
-            val toCam = (lastCamPos - worldAnchor).normalized()
-            val alwaysOnTop = (sg.properties["AlwaysOnTop"] as? Boolean) == true
-            if (!alwaysOnTop && worldNormal.dot(toCam) < 0.05f) continue
-
-            val dist = (worldAnchor - lastCamPos).length()
-            if (dist > sg.maxDistance || dist < 0.3f) continue
-            val (sx, sy) = projectWorldToScreen(worldAnchor) ?: continue
-
-            val worldU = targetPart.cframe.vectorToWorldSpace(uLocal).normalized()
-            val worldV = targetPart.cframe.vectorToWorldSpace(vLocal).normalized()
-            val pTL = projectWorldToScreen(worldAnchor - worldU * hw - worldV * hh)
-            val pTR = projectWorldToScreen(worldAnchor + worldU * hw - worldV * hh)
-            val pBL = projectWorldToScreen(worldAnchor - worldU * hw + worldV * hh)
-
-            val (wPx, hPx, rotZDeg) = if (pTL != null && pTR != null && pBL != null) {
-                val dxU = pTR.first - pTL.first
-                val dyU = pTR.second - pTL.second
-                val dxV = pBL.first - pTL.first
-                val dyV = pBL.second - pTL.second
-                val w = kotlin.math.hypot(dxU.toDouble(), dyU.toDouble()).toFloat().coerceIn(36f, lastViewWidth * 1.4f)
-                val h = kotlin.math.hypot(dxV.toDouble(), dyV.toDouble()).toFloat().coerceIn(24f, lastViewHeight * 1.4f)
-                val roll = Math.toDegrees(kotlin.math.atan2(dyU.toDouble(), dxU.toDouble())).toFloat()
-                Triple(w, h, roll)
-            } else {
-                val fallbackScale = (30f / dist.coerceAtLeast(8f)).coerceIn(0.4f, 1.4f)
-                Triple(180f * fallbackScale, 100f * fallbackScale, 0f)
-            }
-
-            // Compute face tilt angles relative to camera basis for 3D perspective graphicsLayer
-            val nRight = worldNormal.dot(camRight)
-            val nUp = worldNormal.dot(camUp)
-            val nFwd = (-worldNormal).dot(camDir).coerceAtLeast(0.05f)
-            val rotYDeg = (-Math.toDegrees(kotlin.math.atan2(nRight.toDouble(), nFwd.toDouble()))).toFloat().coerceIn(-68f, 68f)
-            val rotXDeg = Math.toDegrees(kotlin.math.atan2(nUp.toDouble(), nFwd.toDouble())).toFloat().coerceIn(-68f, 68f)
-
-            result.add(
-                ProjectedSurfaceGui(
-                    surfaceGui = sg,
-                    screenX = sx,
-                    screenY = sy,
-                    widthPx = wPx,
-                    heightPx = hPx,
-                    rotationXDeg = rotXDeg,
-                    rotationYDeg = rotYDeg,
-                    rotationZDeg = rotZDeg,
-                    viewWidth = lastViewWidth,
-                    viewHeight = lastViewHeight,
-                    distance = dist
-                )
-            )
-        }
-        result.sortByDescending { it.distance }
-        return result
+        return EngineProjection.projectSurfaceGuis(
+            placeSurfaceGuis = place.surfaceGuis,
+            playerSurfaceGuis = cachedPlayerSurfaceGuis,
+            camPos = lastCamPos,
+            camTarget = lastCamTarget,
+            camMats = cameraMatricesRef.get(),
+            worldTmp = worldTmp,
+            clipTmp = clipTmp
+        )
     }
 
     private fun projectBillboardsLocked(): List<ProjectedBillboard> {
-        if (lastViewWidth <= 1 || lastViewHeight <= 1) return emptyList()
         ensurePlayerGuiCacheLocked()
-        if (place.billboardGuis.isEmpty() && cachedPlayerBillboardGuis.isEmpty()) return emptyList()
-        val candidates = ArrayList<RbxInstance>()
-        for (i in place.billboardGuis.indices) {
-            val d = place.billboardGuis[i]
-            if (d.guiEnabled) candidates.add(d)
-        }
-        for (i in cachedPlayerBillboardGuis.indices) {
-            val d = cachedPlayerBillboardGuis[i]
-            if (d.guiEnabled) candidates.add(d)
-        }
-        if (candidates.isEmpty()) return emptyList()
-        val result = ArrayList<ProjectedBillboard>(candidates.size)
-
-        for (bb in candidates) {
-            val targetPart = bb.adornee ?: bb.parent?.takeIf { it.isBasePart }
-            val anchorPos = when {
-                targetPart != null -> targetPart.cframe.position + bb.studsOffset
-                bb.parent?.name == "Head" || bb.parent?.name == "HumanoidRootPart" ->
-                    physics.avatarPos + Vec3(0f, 2.3f, 0f) + bb.studsOffset
-                else -> continue
-            }
-            val dist = (anchorPos - lastCamPos).length()
-            if (dist > bb.maxDistance || dist < 0.25f) continue
-
-            val (sx, sy) = projectWorldToScreen(anchorPos) ?: continue
-            result.add(
-                ProjectedBillboard(
-                    billboard = bb,
-                    screenX = sx,
-                    screenY = sy,
-                    viewWidth = lastViewWidth,
-                    viewHeight = lastViewHeight,
-                    distance = dist
-                )
-            )
-        }
-        result.sortByDescending { it.distance }
-        return result
+        return EngineProjection.projectBillboards(
+            placeBillboards = place.billboardGuis,
+            playerBillboards = cachedPlayerBillboardGuis,
+            avatarPos = physics.avatarPos,
+            camPos = lastCamPos,
+            camMats = cameraMatricesRef.get(),
+            worldTmp = worldTmp,
+            clipTmp = clipTmp
+        )
     }
 
     fun captureRenderSnapshot(): RenderSnapshot {
@@ -1321,7 +1067,8 @@ class EngineController(
                 if (it.lengthSq() < 1e-4f) Vec3(1f, 0f, 0f) else it.normalized()
             }
             val camUp = camRight.cross(camForward).normalized()
-            val aspect = (lastViewWidth.toFloat() / lastViewHeight.coerceAtLeast(1).toFloat()).coerceIn(0.45f, 2.8f)
+            val camMats = cameraMatricesRef.get()
+            val aspect = (camMats.width.toFloat() / camMats.height.coerceAtLeast(1).toFloat()).coerceIn(0.45f, 2.8f)
             val tanHalfV = tan(Math.toRadians((hud.fovDeg * 0.5).coerceIn(10.0, 75.0))).toFloat()
             val tanHalfH = tanHalfV * aspect
             val secV = sqrt(1f + tanHalfV * tanHalfV)
@@ -1469,6 +1216,7 @@ class EngineController(
     }
 
     fun release() {
+        stopSimulationLoop()
         multiplayerManager.disconnect()
         luauRuntime.stop()
         audioEngine.release()

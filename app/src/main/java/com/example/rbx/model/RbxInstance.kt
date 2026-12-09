@@ -1,22 +1,15 @@
 package com.example.rbx.model
 
-import com.example.rbx.engine.TerrainVoxelEngine
 import com.example.rbx.parser.CsgConvexHull
 import com.example.rbx.parser.DracoAndCsgDecoder
-import java.util.Collections
 import java.util.IdentityHashMap
-
-data class SurfaceTexInfo(
-    val textureId: String,
-    val studsPerTileU: Float,
-    val studsPerTileV: Float,
-    val offsetStudsU: Float,
-    val offsetStudsV: Float,
-    val faceToken: Int // -1 = whole part, 0..5 = NormalId token
-)
 
 /**
  * Represents a node in the Roblox DataModel hierarchy (Workspace, Part, MeshPart, UnionOperation, Script, Light, etc.).
+ *
+ * Phase 5.2: Hot transform, rendering, and physics fields stay direct on RbxInstance for 60 FPS access;
+ * ~220 rare class-specific fields and metadata maps (properties, tags, attributes) are lazily allocated
+ * per domain in RbxInstanceComponents.kt, and dynamic properties/IsA queries route through RbxApiSchema.
  */
 class RbxInstance(
     val id: String,
@@ -25,12 +18,70 @@ class RbxInstance(
     var parent: RbxInstance? = null
 ) {
     val children: MutableList<RbxInstance> = ArrayList(0)
-    var properties: MutableMap<String, Any?> = HashMap(0)
 
-    // Cached fast-access fields for 60 FPS engine & physics
-    var isBasePart: Boolean = className in BASE_PART_CLASSES
+    // Lazy metadata maps — null until actually populated so 187k plain nodes stay compact
+    private var _properties: MutableMap<String, Any?>? = null
+    private var _partTags: MutableSet<String>? = null
+    private var _attributes: MutableMap<String, Any?>? = null
+
+    var properties: MutableMap<String, Any?>
+        get() = _properties ?: HashMap<String, Any?>(4).also { _properties = it }
+        set(value) { _properties = if (value.isEmpty()) null else value }
+
+    var partTags: MutableSet<String>
+        get() = _partTags ?: HashSet<String>(4).also { _partTags = it }
+        set(value) { _partTags = if (value.isEmpty()) null else value }
+
+    var attributes: MutableMap<String, Any?>
+        get() = _attributes ?: HashMap<String, Any?>(4).also { _attributes = it }
+        set(value) { _attributes = if (value.isEmpty()) null else value }
+
+    val propertiesOrNull: Map<String, Any?>? get() = _properties
+    val tagsOrNull: Set<String>? get() = _partTags
+    val attributesOrNull: Map<String, Any?>? get() = _attributes
+
+    fun getRawProperty(key: String): Any? = _properties?.get(key)
+    fun setRawProperty(key: String, value: Any?) {
+        if (value == null) {
+            _properties?.remove(key)
+            if (_properties?.isEmpty() == true) _properties = null
+        } else {
+            properties[key] = value
+        }
+    }
+    fun removeRawProperty(key: String): Any? {
+        val m = _properties ?: return null
+        val prev = m.remove(key)
+        if (m.isEmpty()) _properties = null
+        return prev
+    }
+    fun hasProperties(): Boolean = _properties?.isNotEmpty() == true
+
+    fun hasTag(tag: String): Boolean = _partTags?.contains(tag) == true
+    fun addTag(tag: String): Boolean = partTags.add(tag)
+    fun removeTag(tag: String): Boolean {
+        val t = _partTags ?: return false
+        val removed = t.remove(tag)
+        if (t.isEmpty()) _partTags = null
+        return removed
+    }
+
+    fun getAttributeValue(key: String): Any? = _attributes?.get(key)
+    fun setAttributeValue(key: String, value: Any?) {
+        if (value == null) {
+            val a = _attributes ?: return
+            a.remove(key)
+            if (a.isEmpty()) _attributes = null
+        } else {
+            attributes[key] = value
+        }
+    }
+
+    // Cached fast-access hot fields for 60 FPS engine & physics
+    var isBasePart: Boolean = className in BASE_PART_CLASSES || RbxApiSchema.isA(className, "BasePart")
     var isSpawnLocation: Boolean = className == "SpawnLocation"
     var isSeat: Boolean = className == "Seat" || className == "VehicleSeat"
+    var isGuiElement: Boolean = className in GUI_CLASSES || RbxApiSchema.isA(className, "GuiObject") || RbxApiSchema.isA(className, "LayerCollector")
     var cframe: CFrame = CFrame.IDENTITY
     var size: Vec3 = DEFAULT_PART_SIZE
     var initialSize: Vec3 = Vec3.ZERO
@@ -51,111 +102,9 @@ class RbxInstance(
     var friction: Float = 0.35f
     var restitution: Float = 0.25f
     var density: Float = 1.0f
-    var partTags: MutableSet<String> = HashSet(0)
-    var attributes: MutableMap<String, Any?> = HashMap(0)
     var collisionGroup: String = "Default"
-
-    // Attachment / Constraint / Mover properties
-    var part0: RbxInstance? = null
-    var part1: RbxInstance? = null
-    var attachment0: RbxInstance? = null
-    var attachment1: RbxInstance? = null
-    var c0: CFrame = CFrame.IDENTITY
-    var c1: CFrame = CFrame.IDENTITY
-    var motorTransform: CFrame = CFrame.IDENTITY
-    var desiredAngle: Float = 0f
-    var currentAngle: Float = 0f
-    var weldRelCFrame: CFrame? = null
-    var constraintEnabled: Boolean = true
-    var actuatorType: String = "None"
-    var angularVelocityScalar: Float = 0f
-    var motorMaxTorque: Float = 10000f
-    var ropeLength: Float = 10f
-    var springStiffness: Float = 180f
-    var springDamping: Float = 14f
-    var springFreeLength: Float = 6f
-    var maxForce: Vec3 = DEFAULT_MAX_FORCE
-    var moverVelocity: Vec3 = Vec3.ZERO
-    var moverForce: Vec3 = Vec3.ZERO
-    var moverTargetPos: Vec3 = Vec3.ZERO
-    var moverTargetCFrame: CFrame = CFrame.IDENTITY
-    var responsiveness: Float = 10f
-    var limitsEnabled: Boolean = false
-    var upperAngle: Float = 45f
-    var lowerAngle: Float = -45f
-    var upperLimit: Float = 10f
-    var lowerLimit: Float = -10f
-    var motorMaxAcceleration: Float = 100f
-    var targetPosition: Float = 0f
-    var targetAngle: Float = 0f
-    var servoMaxTorque: Float = 10000f
-    var maxVelocity: Float = 100f
-    var maxAngularVelocity: Float = 50f
-    var angularVelocityVec: Vec3 = Vec3.ZERO
-    var torqueVec: Vec3 = Vec3.ZERO
-    var forceVec: Vec3 = Vec3.ZERO
-    var relativeTo: String = "Attachment0"
-    var applyAtCenterOfMass: Boolean = true
-    var alignOneAttachment: Boolean = true
-    var rigidityEnabled: Boolean = false
-    var velocityConstraintMode: String = "Vector"
-    var lineDirection: Vec3 = UNIT_X
-    var planeTangent: Vec3 = UNIT_X
-    var planeBinormal: Vec3 = UNIT_Z
-    var lineForceMagnitude: Float = 0f
-    var inverseSquareLaw: Boolean = false
-    var restAngle: Float = 0f
-    var torsionStiffness: Float = 100f
-    var torsionDamping: Float = 10f
     var enableFluidForces: Boolean = false
-
-    // IKControl & Layered Clothing (WrapLayer)
-    var ikType: String = "Transform"
-    var ikEndEffector: RbxInstance? = null
-    var ikChainRoot: RbxInstance? = null
-    var ikTarget: RbxInstance? = null
-    var ikPole: RbxInstance? = null
-    var ikWeight: Float = 1f
-    var wrapOrder: Int = 1
-    var wrapPuffiness: Float = 1f
-
-    // VehicleSeat / Seat properties
-    var throttleFloat: Float = 0f
-    var steerFloat: Float = 0f
-    var maxSpeed: Float = 25f
-    var torque: Float = 10f
-    var turnSpeed: Float = 1f
-
-    // Animation / KeyframeSequence / Keyframe / Pose properties
-    var animationId: String = ""
-    var animLoop: Boolean = true
-    var animPriority: Int = 2
-    var keyframeTime: Float = 0f
-    var poseWeight: Float = 1f
-    var poseEasingStyle: EasingStyle = EasingStyle.Linear
-    var poseEasingDirection: EasingDirection = EasingDirection.Out
-    var markerValue: String = ""
-
-    // MeshPart / SpecialMesh / UnionOperation / Decal / Texture / SurfaceAppearance PBR fields
-    var meshId: String = ""
-    var textureId: String = ""
-    var normalMapId: String = ""
-    var roughnessMapId: String = ""
-    var metalnessMapId: String = ""
-    var meshDataBytes: ByteArray? = null
-    var childDataBytes: ByteArray? = null
-    var physicsDataBytes: ByteArray? = null
-    @Volatile
-    private var cachedPhysicsHulls: List<CsgConvexHull>? = null
     internal var hasExplicitColor3: Boolean = false
-    var meshType: String = ""
-    var meshScale: Vec3 = Vec3.ONE
-    var studsPerTileU: Float = 2f
-    var studsPerTileV: Float = 2f
-    var offsetStudsU: Float = 0f
-    var offsetStudsV: Float = 0f
-    var decalFace: NormalId = NormalId.Front
-    var isTiledTexture: Boolean = false
 
     // Cached visual child lookups for zero-allocation 60 FPS rendering in large places
     var cachedBoundingRadius: Float = 2.4f
@@ -165,220 +114,354 @@ class RbxInstance(
     private var cachedSurfaceApp: RbxInstance? = null
     private var cachedSpecialMesh: RbxInstance? = null
 
-    // Light properties
-    var lightEnabled: Boolean = true
-    var lightColor: Color3 = Color3.WHITE
-    var lightBrightness: Float = 1f
-    var lightRange: Float = 16f
-    var lightAngle: Float = 90f
-    var lightFace: NormalId = NormalId.Front
+    // Lazy domain component containers (remain null unless this node actually needs them)
+    internal var _constraint: ConstraintData? = null
+    internal var _meshTex: MeshTextureData? = null
+    internal var _effect: EffectData? = null
+    internal var _gui: GuiData? = null
+    internal var _humanoid: HumanoidData? = null
+    internal var _audio: AudioData? = null
+    internal var _scriptAnim: ScriptAnimData? = null
 
-    // Script properties (including optional binary Luau bytecode & RunContext)
-    var scriptSource: String = ""
-    var scriptBytecode: ByteArray? = null
-    var scriptDisabled: Boolean = false
-    var runContext: Int = 0 // 0=Legacy, 1=Server, 2=Client, 3=Plugin
+    private fun ensureConstraint(): ConstraintData = _constraint ?: ConstraintData().also { _constraint = it }
+    private fun ensureMeshTex(): MeshTextureData = _meshTex ?: MeshTextureData().also { _meshTex = it }
+    private fun ensureEffect(): EffectData = _effect ?: EffectData().also { _effect = it }
+    private fun ensureGui(): GuiData = _gui ?: GuiData().also { _gui = it }
+    private fun ensureHumanoid(): HumanoidData = _humanoid ?: HumanoidData().also { _humanoid = it }
+    private fun ensureAudio(): AudioData = _audio ?: AudioData().also { _audio = it }
+    private fun ensureScriptAnim(): ScriptAnimData = _scriptAnim ?: ScriptAnimData().also { _scriptAnim = it }
 
-    // Model / Pivot properties
-    var primaryPart: RbxInstance? = null
-    var worldPivot: CFrame? = null
-    var pivotOffset: CFrame = CFrame.IDENTITY
-    var modelScale: Float = 1f
+    val hasConstraintData: Boolean get() = _constraint != null
+    val hasMeshTexData: Boolean get() = _meshTex != null
+    val hasEffectData: Boolean get() = _effect != null
+    val hasGuiData: Boolean get() = _gui != null
+    val hasHumanoidData: Boolean get() = _humanoid != null
+    val hasAudioData: Boolean get() = _audio != null
+    val hasScriptAnimData: Boolean get() = _scriptAnim != null
 
-    // Humanoid / Rig / Character Appearance properties
-    var humanoidHealth: Float = 100f
-    var humanoidMaxHealth: Float = 100f
-    var humanoidWalkSpeed: Float = 16f
-    var humanoidJumpPower: Float = 50f
-    var humanoidJumpHeight: Float = 7.2f
-    var humanoidUseJumpPower: Boolean = true
-    var humanoidHipHeight: Float = 0f
-    var humanoidAutoRotate: Boolean = true
-    var humanoidRigType: AvatarRigType = AvatarRigType.R6
-    var humanoidPlatformStand: Boolean = false
-    var humanoidSit: Boolean = false
-    var humanoidSeatPart: RbxInstance? = null
-    var humanoidMoveDirection: Vec3 = Vec3.ZERO
-    var humanoidWalkToPoint: Vec3 = Vec3.ZERO
-    var humanoidWalkToPart: RbxInstance? = null
-    var humanoidScale: Float = 1f
-    var attachmentPoint: CFrame = CFrame.IDENTITY
-    var characterMeshBodyPart: String = ""
-    var headColor3: Color3? = null
-    var torsoColor3: Color3? = null
-    var leftArmColor3: Color3? = null
-    var rightArmColor3: Color3? = null
-    var leftLegColor3: Color3? = null
-    var rightLegColor3: Color3? = null
+    // ------------------------------------------------------------------
+    // Zero-backing-field delegating properties (preserve exact API compatibility)
+    // ------------------------------------------------------------------
 
-    // ValueBase & UI properties
-    var valueData: Any? = null
-    var labelText: String = ""
-    var placeholderText: String = ""
-    var placeholderColor: Color3 = DEFAULT_PLACEHOLDER_COLOR
-    var clearTextOnFocus: Boolean = true
-    var textEditable: Boolean = true
-    var isGuiElement: Boolean = className in GUI_CLASSES
-    var guiVisible: Boolean = true
-    var guiEnabled: Boolean = true
-    var ignoreGuiInset: Boolean = false
-    var guiPosition: UDim2 = UDim2.ZERO
-    var guiSize: UDim2 = DEFAULT_GUI_SIZE
-    var anchorPoint: Vec2 = Vec2.ZERO
-    var backgroundColor: Color3 = Color3.WHITE
-    var backgroundTransparency: Float = 0f
-    var borderSizePixel: Int = 1
-    var borderColor: Color3 = DEFAULT_BORDER_COLOR
-    var zIndex: Int = 1
-    var clipsDescendants: Boolean = false
-    var layoutOrder: Int = 0
-    var textColor: Color3 = Color3.BLACK
-    var textSize: Float = 14f
-    var textTransparency: Float = 0f
-    var textScaled: Boolean = false
-    var textWrapped: Boolean = false
-    var richText: Boolean = false
-    var imageUrl: String = ""
-    var imageColor: Color3 = Color3.WHITE
-    var imageTransparency: Float = 0f
-    var imageScaleType: String = "Stretch"
-    var sliceCenter: RbxRect = DEFAULT_SLICE_CENTER
-    var sliceScale: Float = 1f
-    var cornerRadius: UDim = UDim.ZERO
-    var strokeThickness: Float = 1f
-    var strokeColor: Color3 = Color3.BLACK
-    var strokeTransparency: Float = 0f
-    var applyStrokeMode: String = "Contextual"
-    var guiRotation: Float = 0f
-    var automaticCanvasSize: String = "None"
-    var minSize: Vec2 = Vec2.ZERO
-    var maxSize: Vec2 = DEFAULT_MAX_SIZE
-    var flexMode: String = "None"
-    var growRatio: Float = 0f
-    var shrinkRatio: Float = 0f
-    var aspectType: String = "FitWithinMaxSize"
-    var dominantAxis: String = "Width"
-    var currentCamera: RbxInstance? = null
-    var listPadding: UDim = UDim.ZERO
-    var fillDirectionVertical: Boolean = true
-    var horizontalAlignment: Int = 1
-    var verticalAlignment: Int = 1
-    var paddingTop: UDim = UDim.ZERO
-    var paddingBottom: UDim = UDim.ZERO
-    var paddingLeft: UDim = UDim.ZERO
-    var paddingRight: UDim = UDim.ZERO
-    var canvasSize: UDim2 = DEFAULT_CANVAS_SIZE
-    var canvasPosition: Vec2 = Vec2.ZERO
-    var scrollingEnabled: Boolean = true
-    var scrollBarThickness: Int = 8
-    var cellSize: UDim2 = DEFAULT_GUI_SIZE
-    var cellPadding: UDim2 = DEFAULT_CELL_PADDING
-    var aspectRatio: Float = 1f
-    var uiScale: Float = 1f
-    var gradientColors: List<ColorSequenceKeypoint> = emptyList()
-    var gradientRotation: Float = 0f
-    var currentPageIndex: Int = 0
-    var studsOffset: Vec3 = Vec3.ZERO
-    var maxDistance: Float = 120f
-    var adornee: RbxInstance? = null
-    var surfaceFace: NormalId = NormalId.Front
-    var surfaceCanvasSize: Vec2 = Vec2(800f, 600f)
-    var groupColor: Color3 = Color3.WHITE
-    var groupTransparency: Float = 0f
-    var listWraps: Boolean = false
-    var dragEnabled: Boolean = true
-    var dragStyle: String = "TranslatePlane"
+    // Attachment / Constraint / Mover / IK / VehicleSeat
+    var part0: RbxInstance? get() = _constraint?.part0; set(v) { if (v != null || _constraint != null) ensureConstraint().part0 = v }
+    var part1: RbxInstance? get() = _constraint?.part1; set(v) { if (v != null || _constraint != null) ensureConstraint().part1 = v }
+    var attachment0: RbxInstance? get() = _constraint?.attachment0; set(v) { if (v != null || _constraint != null) ensureConstraint().attachment0 = v }
+    var attachment1: RbxInstance? get() = _constraint?.attachment1; set(v) { if (v != null || _constraint != null) ensureConstraint().attachment1 = v }
+    var c0: CFrame get() = _constraint?.c0 ?: CFrame.IDENTITY; set(v) { ensureConstraint().c0 = v }
+    var c1: CFrame get() = _constraint?.c1 ?: CFrame.IDENTITY; set(v) { ensureConstraint().c1 = v }
+    var motorTransform: CFrame get() = _constraint?.motorTransform ?: CFrame.IDENTITY; set(v) { ensureConstraint().motorTransform = v }
+    var desiredAngle: Float get() = _constraint?.desiredAngle ?: 0f; set(v) { ensureConstraint().desiredAngle = v }
+    var currentAngle: Float get() = _constraint?.currentAngle ?: 0f; set(v) { ensureConstraint().currentAngle = v }
+    var weldRelCFrame: CFrame? get() = _constraint?.weldRelCFrame; set(v) { if (v != null || _constraint != null) ensureConstraint().weldRelCFrame = v }
+    var constraintEnabled: Boolean get() = _constraint?.constraintEnabled ?: true; set(v) { ensureConstraint().constraintEnabled = v }
+    var actuatorType: String get() = _constraint?.actuatorType ?: "None"; set(v) { ensureConstraint().actuatorType = v }
+    var angularVelocityScalar: Float get() = _constraint?.angularVelocityScalar ?: 0f; set(v) { ensureConstraint().angularVelocityScalar = v }
+    var motorMaxTorque: Float get() = _constraint?.motorMaxTorque ?: 10000f; set(v) { ensureConstraint().motorMaxTorque = v }
+    var ropeLength: Float get() = _constraint?.ropeLength ?: 10f; set(v) { ensureConstraint().ropeLength = v }
+    var springStiffness: Float get() = _constraint?.springStiffness ?: 180f; set(v) { ensureConstraint().springStiffness = v }
+    var springDamping: Float get() = _constraint?.springDamping ?: 14f; set(v) { ensureConstraint().springDamping = v }
+    var springFreeLength: Float get() = _constraint?.springFreeLength ?: 6f; set(v) { ensureConstraint().springFreeLength = v }
+    var maxForce: Vec3 get() = _constraint?.maxForce ?: ConstraintData.DEFAULT_MAX_FORCE; set(v) { ensureConstraint().maxForce = v }
+    var moverVelocity: Vec3 get() = _constraint?.moverVelocity ?: Vec3.ZERO; set(v) { ensureConstraint().moverVelocity = v }
+    var moverForce: Vec3 get() = _constraint?.moverForce ?: Vec3.ZERO; set(v) { ensureConstraint().moverForce = v }
+    var moverTargetPos: Vec3 get() = _constraint?.moverTargetPos ?: Vec3.ZERO; set(v) { ensureConstraint().moverTargetPos = v }
+    var moverTargetCFrame: CFrame get() = _constraint?.moverTargetCFrame ?: CFrame.IDENTITY; set(v) { ensureConstraint().moverTargetCFrame = v }
+    var responsiveness: Float get() = _constraint?.responsiveness ?: 10f; set(v) { ensureConstraint().responsiveness = v }
+    var limitsEnabled: Boolean get() = _constraint?.limitsEnabled ?: false; set(v) { ensureConstraint().limitsEnabled = v }
+    var upperAngle: Float get() = _constraint?.upperAngle ?: 45f; set(v) { ensureConstraint().upperAngle = v }
+    var lowerAngle: Float get() = _constraint?.lowerAngle ?: -45f; set(v) { ensureConstraint().lowerAngle = v }
+    var upperLimit: Float get() = _constraint?.upperLimit ?: 10f; set(v) { ensureConstraint().upperLimit = v }
+    var lowerLimit: Float get() = _constraint?.lowerLimit ?: -10f; set(v) { ensureConstraint().lowerLimit = v }
+    var motorMaxAcceleration: Float get() = _constraint?.motorMaxAcceleration ?: 100f; set(v) { ensureConstraint().motorMaxAcceleration = v }
+    var targetPosition: Float get() = _constraint?.targetPosition ?: 0f; set(v) { ensureConstraint().targetPosition = v }
+    var targetAngle: Float get() = _constraint?.targetAngle ?: 0f; set(v) { ensureConstraint().targetAngle = v }
+    var servoMaxTorque: Float get() = _constraint?.servoMaxTorque ?: 10000f; set(v) { ensureConstraint().servoMaxTorque = v }
+    var maxVelocity: Float get() = _constraint?.maxVelocity ?: 100f; set(v) { ensureConstraint().maxVelocity = v }
+    var maxAngularVelocity: Float get() = _constraint?.maxAngularVelocity ?: 50f; set(v) { ensureConstraint().maxAngularVelocity = v }
+    var angularVelocityVec: Vec3 get() = _constraint?.angularVelocityVec ?: Vec3.ZERO; set(v) { ensureConstraint().angularVelocityVec = v }
+    var torqueVec: Vec3 get() = _constraint?.torqueVec ?: Vec3.ZERO; set(v) { ensureConstraint().torqueVec = v }
+    var forceVec: Vec3 get() = _constraint?.forceVec ?: Vec3.ZERO; set(v) { ensureConstraint().forceVec = v }
+    var relativeTo: String get() = _constraint?.relativeTo ?: "Attachment0"; set(v) { ensureConstraint().relativeTo = v }
+    var applyAtCenterOfMass: Boolean get() = _constraint?.applyAtCenterOfMass ?: true; set(v) { ensureConstraint().applyAtCenterOfMass = v }
+    var alignOneAttachment: Boolean get() = _constraint?.alignOneAttachment ?: true; set(v) { ensureConstraint().alignOneAttachment = v }
+    var rigidityEnabled: Boolean get() = _constraint?.rigidityEnabled ?: false; set(v) { ensureConstraint().rigidityEnabled = v }
+    var velocityConstraintMode: String get() = _constraint?.velocityConstraintMode ?: "Vector"; set(v) { ensureConstraint().velocityConstraintMode = v }
+    var lineDirection: Vec3 get() = _constraint?.lineDirection ?: ConstraintData.UNIT_X; set(v) { ensureConstraint().lineDirection = v }
+    var planeTangent: Vec3 get() = _constraint?.planeTangent ?: ConstraintData.UNIT_X; set(v) { ensureConstraint().planeTangent = v }
+    var planeBinormal: Vec3 get() = _constraint?.planeBinormal ?: ConstraintData.UNIT_Z; set(v) { ensureConstraint().planeBinormal = v }
+    var lineForceMagnitude: Float get() = _constraint?.lineForceMagnitude ?: 0f; set(v) { ensureConstraint().lineForceMagnitude = v }
+    var inverseSquareLaw: Boolean get() = _constraint?.inverseSquareLaw ?: false; set(v) { ensureConstraint().inverseSquareLaw = v }
+    var restAngle: Float get() = _constraint?.restAngle ?: 0f; set(v) { ensureConstraint().restAngle = v }
+    var torsionStiffness: Float get() = _constraint?.torsionStiffness ?: 100f; set(v) { ensureConstraint().torsionStiffness = v }
+    var torsionDamping: Float get() = _constraint?.torsionDamping ?: 10f; set(v) { ensureConstraint().torsionDamping = v }
+    var ikType: String get() = _constraint?.ikType ?: "Transform"; set(v) { ensureConstraint().ikType = v }
+    var ikEndEffector: RbxInstance? get() = _constraint?.ikEndEffector; set(v) { if (v != null || _constraint != null) ensureConstraint().ikEndEffector = v }
+    var ikChainRoot: RbxInstance? get() = _constraint?.ikChainRoot; set(v) { if (v != null || _constraint != null) ensureConstraint().ikChainRoot = v }
+    var ikTarget: RbxInstance? get() = _constraint?.ikTarget; set(v) { if (v != null || _constraint != null) ensureConstraint().ikTarget = v }
+    var ikPole: RbxInstance? get() = _constraint?.ikPole; set(v) { if (v != null || _constraint != null) ensureConstraint().ikPole = v }
+    var ikWeight: Float get() = _constraint?.ikWeight ?: 1f; set(v) { ensureConstraint().ikWeight = v }
+    var wrapOrder: Int get() = _constraint?.wrapOrder ?: 1; set(v) { ensureConstraint().wrapOrder = v }
+    var wrapPuffiness: Float get() = _constraint?.wrapPuffiness ?: 1f; set(v) { ensureConstraint().wrapPuffiness = v }
+    var throttleFloat: Float get() = _constraint?.throttleFloat ?: 0f; set(v) { ensureConstraint().throttleFloat = v }
+    var steerFloat: Float get() = _constraint?.steerFloat ?: 0f; set(v) { ensureConstraint().steerFloat = v }
+    var maxSpeed: Float get() = _constraint?.maxSpeed ?: 25f; set(v) { ensureConstraint().maxSpeed = v }
+    var torque: Float get() = _constraint?.torque ?: 10f; set(v) { ensureConstraint().torque = v }
+    var turnSpeed: Float get() = _constraint?.turnSpeed ?: 1f; set(v) { ensureConstraint().turnSpeed = v }
 
-    // Tool / Backpack properties
-    var gripPos: Vec3 = Vec3.ZERO
-    var toolTip: String = ""
-    var canBeDropped: Boolean = true
-    var requiresHandle: Boolean = true
+    // Mesh / Texture / Appearance / BodyColors / Accessory
+    var meshId: String get() = _meshTex?.meshId ?: ""; set(v) { if (v.isNotEmpty() || _meshTex != null) ensureMeshTex().meshId = v }
+    var textureId: String get() = _meshTex?.textureId ?: ""; set(v) { if (v.isNotEmpty() || _meshTex != null) ensureMeshTex().textureId = v }
+    var normalMapId: String get() = _meshTex?.normalMapId ?: ""; set(v) { if (v.isNotEmpty() || _meshTex != null) ensureMeshTex().normalMapId = v }
+    var roughnessMapId: String get() = _meshTex?.roughnessMapId ?: ""; set(v) { if (v.isNotEmpty() || _meshTex != null) ensureMeshTex().roughnessMapId = v }
+    var metalnessMapId: String get() = _meshTex?.metalnessMapId ?: ""; set(v) { if (v.isNotEmpty() || _meshTex != null) ensureMeshTex().metalnessMapId = v }
+    var meshDataBytes: ByteArray? get() = _meshTex?.meshDataBytes; set(v) { if (v != null || _meshTex != null) ensureMeshTex().meshDataBytes = v }
+    var childDataBytes: ByteArray? get() = _meshTex?.childDataBytes; set(v) { if (v != null || _meshTex != null) ensureMeshTex().childDataBytes = v }
+    var physicsDataBytes: ByteArray? get() = _meshTex?.physicsDataBytes; set(v) { if (v != null || _meshTex != null) ensureMeshTex().physicsDataBytes = v }
+    var meshType: String get() = _meshTex?.meshType ?: ""; set(v) { if (v.isNotEmpty() || _meshTex != null) ensureMeshTex().meshType = v }
+    var meshScale: Vec3 get() = _meshTex?.meshScale ?: Vec3.ONE; set(v) { if (v != Vec3.ONE || _meshTex != null) ensureMeshTex().meshScale = v }
+    var studsPerTileU: Float get() = _meshTex?.studsPerTileU ?: 2f; set(v) { ensureMeshTex().studsPerTileU = v }
+    var studsPerTileV: Float get() = _meshTex?.studsPerTileV ?: 2f; set(v) { ensureMeshTex().studsPerTileV = v }
+    var offsetStudsU: Float get() = _meshTex?.offsetStudsU ?: 0f; set(v) { ensureMeshTex().offsetStudsU = v }
+    var offsetStudsV: Float get() = _meshTex?.offsetStudsV ?: 0f; set(v) { ensureMeshTex().offsetStudsV = v }
+    var decalFace: NormalId get() = _meshTex?.decalFace ?: NormalId.Front; set(v) { ensureMeshTex().decalFace = v }
+    var isTiledTexture: Boolean get() = _meshTex?.isTiledTexture ?: false; set(v) { ensureMeshTex().isTiledTexture = v }
+    var attachmentPoint: CFrame get() = _meshTex?.attachmentPoint ?: CFrame.IDENTITY; set(v) { ensureMeshTex().attachmentPoint = v }
+    var characterMeshBodyPart: String get() = _meshTex?.characterMeshBodyPart ?: ""; set(v) { ensureMeshTex().characterMeshBodyPart = v }
+    var headColor3: Color3? get() = _meshTex?.headColor3; set(v) { if (v != null || _meshTex != null) ensureMeshTex().headColor3 = v }
+    var torsoColor3: Color3? get() = _meshTex?.torsoColor3; set(v) { if (v != null || _meshTex != null) ensureMeshTex().torsoColor3 = v }
+    var leftArmColor3: Color3? get() = _meshTex?.leftArmColor3; set(v) { if (v != null || _meshTex != null) ensureMeshTex().leftArmColor3 = v }
+    var rightArmColor3: Color3? get() = _meshTex?.rightArmColor3; set(v) { if (v != null || _meshTex != null) ensureMeshTex().rightArmColor3 = v }
+    var leftLegColor3: Color3? get() = _meshTex?.leftLegColor3; set(v) { if (v != null || _meshTex != null) ensureMeshTex().leftLegColor3 = v }
+    var rightLegColor3: Color3? get() = _meshTex?.rightLegColor3; set(v) { if (v != null || _meshTex != null) ensureMeshTex().rightLegColor3 = v }
 
-    // ProximityPrompt / ClickDetector properties
-    var promptEnabled: Boolean = true
-    var actionText: String = "Interact"
-    var objectText: String = ""
-    var holdDuration: Float = 0f
-    var maxActivationDistance: Float = 12f
-    var keyboardKeyCode: String = "E"
-    var clickMaxDistance: Float = 32f
+    // Lights / Particles / Beams / Trails / Highlight / PostFX / Sky
+    var lightEnabled: Boolean get() = _effect?.lightEnabled ?: true; set(v) { ensureEffect().lightEnabled = v }
+    var lightColor: Color3 get() = _effect?.lightColor ?: Color3.WHITE; set(v) { ensureEffect().lightColor = v }
+    var lightBrightness: Float get() = _effect?.lightBrightness ?: 1f; set(v) { ensureEffect().lightBrightness = v }
+    var lightRange: Float get() = _effect?.lightRange ?: 16f; set(v) { ensureEffect().lightRange = v }
+    var lightAngle: Float get() = _effect?.lightAngle ?: 90f; set(v) { ensureEffect().lightAngle = v }
+    var lightFace: NormalId get() = _effect?.lightFace ?: NormalId.Front; set(v) { ensureEffect().lightFace = v }
+    var emitterEnabled: Boolean get() = _effect?.emitterEnabled ?: true; set(v) { ensureEffect().emitterEnabled = v }
+    var particleRate: Float get() = _effect?.particleRate ?: 18f; set(v) { ensureEffect().particleRate = v }
+    var particleSpeed: Float get() = _effect?.particleSpeed ?: 5f; set(v) { ensureEffect().particleSpeed = v }
+    var particleLifetime: Float get() = _effect?.particleLifetime ?: 1.6f; set(v) { ensureEffect().particleLifetime = v }
+    var particleSize: Float get() = _effect?.particleSize ?: 1f; set(v) { ensureEffect().particleSize = v }
+    var particleColor: Color3 get() = _effect?.particleColor ?: Color3.WHITE; set(v) { ensureEffect().particleColor = v }
+    var particleLightEmission: Float get() = _effect?.particleLightEmission ?: 0.6f; set(v) { ensureEffect().particleLightEmission = v }
+    var particleSpreadDeg: Float get() = _effect?.particleSpreadDeg ?: 24f; set(v) { ensureEffect().particleSpreadDeg = v }
+    var beamWidth0: Float get() = _effect?.beamWidth0 ?: 1f; set(v) { ensureEffect().beamWidth0 = v }
+    var beamWidth1: Float get() = _effect?.beamWidth1 ?: 1f; set(v) { ensureEffect().beamWidth1 = v }
+    var beamCurveSize0: Float get() = _effect?.beamCurveSize0 ?: 0f; set(v) { ensureEffect().beamCurveSize0 = v }
+    var beamCurveSize1: Float get() = _effect?.beamCurveSize1 ?: 0f; set(v) { ensureEffect().beamCurveSize1 = v }
+    var beamTextureSpeed: Float get() = _effect?.beamTextureSpeed ?: 1f; set(v) { ensureEffect().beamTextureSpeed = v }
+    var trailMinLength: Float get() = _effect?.trailMinLength ?: 0.25f; set(v) { ensureEffect().trailMinLength = v }
+    var highlightFillColor: Color3 get() = _effect?.highlightFillColor ?: EffectData.DEFAULT_HIGHLIGHT_FILL; set(v) { ensureEffect().highlightFillColor = v }
+    var highlightOutlineColor: Color3 get() = _effect?.highlightOutlineColor ?: Color3.WHITE; set(v) { ensureEffect().highlightOutlineColor = v }
+    var highlightFillTransparency: Float get() = _effect?.highlightFillTransparency ?: 0.5f; set(v) { ensureEffect().highlightFillTransparency = v }
+    var highlightOutlineTransparency: Float get() = _effect?.highlightOutlineTransparency ?: 0f; set(v) { ensureEffect().highlightOutlineTransparency = v }
+    var highlightAlwaysOnTop: Boolean get() = _effect?.highlightAlwaysOnTop ?: true; set(v) { ensureEffect().highlightAlwaysOnTop = v }
+    var ccBrightness: Float get() = _effect?.ccBrightness ?: 0f; set(v) { ensureEffect().ccBrightness = v }
+    var ccContrast: Float get() = _effect?.ccContrast ?: 0f; set(v) { ensureEffect().ccContrast = v }
+    var ccSaturation: Float get() = _effect?.ccSaturation ?: 0f; set(v) { ensureEffect().ccSaturation = v }
+    var ccTintColor: Color3 get() = _effect?.ccTintColor ?: Color3.WHITE; set(v) { ensureEffect().ccTintColor = v }
+    var skyBk: String get() = _effect?.skyBk ?: ""; set(v) { ensureEffect().skyBk = v }
+    var skyDn: String get() = _effect?.skyDn ?: ""; set(v) { ensureEffect().skyDn = v }
+    var skyFt: String get() = _effect?.skyFt ?: ""; set(v) { ensureEffect().skyFt = v }
+    var skyLf: String get() = _effect?.skyLf ?: ""; set(v) { ensureEffect().skyLf = v }
+    var skyRt: String get() = _effect?.skyRt ?: ""; set(v) { ensureEffect().skyRt = v }
+    var skyUp: String get() = _effect?.skyUp ?: ""; set(v) { ensureEffect().skyUp = v }
+    var atmoDensity: Float get() = _effect?.atmoDensity ?: 0.3f; set(v) { ensureEffect().atmoDensity = v }
+    var atmoOffset: Float get() = _effect?.atmoOffset ?: 0.25f; set(v) { ensureEffect().atmoOffset = v }
+    var atmoColor: Color3 get() = _effect?.atmoColor ?: EffectData.DEFAULT_ATMO_COLOR; set(v) { ensureEffect().atmoColor = v }
+    var atmoDecay: Color3 get() = _effect?.atmoDecay ?: EffectData.DEFAULT_ATMO_DECAY; set(v) { ensureEffect().atmoDecay = v }
+    var atmoGlare: Float get() = _effect?.atmoGlare ?: 0f; set(v) { ensureEffect().atmoGlare = v }
+    var atmoHaze: Float get() = _effect?.atmoHaze ?: 0f; set(v) { ensureEffect().atmoHaze = v }
+    var cloudsEnabled: Boolean get() = _effect?.cloudsEnabled ?: true; set(v) { ensureEffect().cloudsEnabled = v }
+    var cloudsCover: Float get() = _effect?.cloudsCover ?: 0.5f; set(v) { ensureEffect().cloudsCover = v }
+    var cloudsDensity: Float get() = _effect?.cloudsDensity ?: 0.7f; set(v) { ensureEffect().cloudsDensity = v }
+    var cloudsColor: Color3 get() = _effect?.cloudsColor ?: Color3.WHITE; set(v) { ensureEffect().cloudsColor = v }
+    var blurSize: Float get() = _effect?.blurSize ?: 0f; set(v) { ensureEffect().blurSize = v }
+    var sunRaysIntensity: Float get() = _effect?.sunRaysIntensity ?: 0f; set(v) { ensureEffect().sunRaysIntensity = v }
+    var sunRaysSpread: Float get() = _effect?.sunRaysSpread ?: 0.4f; set(v) { ensureEffect().sunRaysSpread = v }
+    var dofFocusDistance: Float get() = _effect?.dofFocusDistance ?: 24f; set(v) { ensureEffect().dofFocusDistance = v }
+    var dofInFocusRadius: Float get() = _effect?.dofInFocusRadius ?: 16f; set(v) { ensureEffect().dofInFocusRadius = v }
+    var dofFarIntensity: Float get() = _effect?.dofFarIntensity ?: 0.25f; set(v) { ensureEffect().dofFarIntensity = v }
+    var dofNearIntensity: Float get() = _effect?.dofNearIntensity ?: 0.1f; set(v) { ensureEffect().dofNearIntensity = v }
 
-    // ParticleEmitter / Beam / Trail / Highlight properties
-    var emitterEnabled: Boolean = true
-    var particleRate: Float = 18f
-    var particleSpeed: Float = 5f
-    var particleLifetime: Float = 1.6f
-    var particleSize: Float = 1f
-    var particleColor: Color3 = Color3.WHITE
-    var particleLightEmission: Float = 0.6f
-    var particleSpreadDeg: Float = 24f
-    var beamWidth0: Float = 1f
-    var beamWidth1: Float = 1f
-    var beamCurveSize0: Float = 0f
-    var beamCurveSize1: Float = 0f
-    var beamTextureSpeed: Float = 1f
-    var trailMinLength: Float = 0.25f
-    var highlightFillColor: Color3 = DEFAULT_HIGHLIGHT_FILL
-    var highlightOutlineColor: Color3 = Color3.WHITE
-    var highlightFillTransparency: Float = 0.5f
-    var highlightOutlineTransparency: Float = 0f
-    var highlightAlwaysOnTop: Boolean = true
+    // GUI
+    var labelText: String get() = _gui?.labelText ?: ""; set(v) { ensureGui().labelText = v }
+    var placeholderText: String get() = _gui?.placeholderText ?: ""; set(v) { ensureGui().placeholderText = v }
+    var placeholderColor: Color3 get() = _gui?.placeholderColor ?: GuiData.DEFAULT_PLACEHOLDER_COLOR; set(v) { ensureGui().placeholderColor = v }
+    var clearTextOnFocus: Boolean get() = _gui?.clearTextOnFocus ?: true; set(v) { ensureGui().clearTextOnFocus = v }
+    var textEditable: Boolean get() = _gui?.textEditable ?: true; set(v) { ensureGui().textEditable = v }
+    var guiVisible: Boolean get() = _gui?.guiVisible ?: true; set(v) { ensureGui().guiVisible = v }
+    var guiEnabled: Boolean get() = _gui?.guiEnabled ?: true; set(v) { ensureGui().guiEnabled = v }
+    var ignoreGuiInset: Boolean get() = _gui?.ignoreGuiInset ?: false; set(v) { ensureGui().ignoreGuiInset = v }
+    var guiPosition: UDim2 get() = _gui?.guiPosition ?: UDim2.ZERO; set(v) { ensureGui().guiPosition = v }
+    var guiSize: UDim2 get() = _gui?.guiSize ?: GuiData.DEFAULT_GUI_SIZE; set(v) { ensureGui().guiSize = v }
+    var anchorPoint: Vec2 get() = _gui?.anchorPoint ?: Vec2.ZERO; set(v) { ensureGui().anchorPoint = v }
+    var backgroundColor: Color3 get() = _gui?.backgroundColor ?: Color3.WHITE; set(v) { ensureGui().backgroundColor = v }
+    var backgroundTransparency: Float get() = _gui?.backgroundTransparency ?: 0f; set(v) { ensureGui().backgroundTransparency = v }
+    var borderSizePixel: Int get() = _gui?.borderSizePixel ?: 1; set(v) { ensureGui().borderSizePixel = v }
+    var borderColor: Color3 get() = _gui?.borderColor ?: GuiData.DEFAULT_BORDER_COLOR; set(v) { ensureGui().borderColor = v }
+    var zIndex: Int get() = _gui?.zIndex ?: 1; set(v) { ensureGui().zIndex = v }
+    var clipsDescendants: Boolean get() = _gui?.clipsDescendants ?: false; set(v) { ensureGui().clipsDescendants = v }
+    var layoutOrder: Int get() = _gui?.layoutOrder ?: 0; set(v) { ensureGui().layoutOrder = v }
+    var textColor: Color3 get() = _gui?.textColor ?: Color3.BLACK; set(v) { ensureGui().textColor = v }
+    var textSize: Float get() = _gui?.textSize ?: 14f; set(v) { ensureGui().textSize = v }
+    var textTransparency: Float get() = _gui?.textTransparency ?: 0f; set(v) { ensureGui().textTransparency = v }
+    var textScaled: Boolean get() = _gui?.textScaled ?: false; set(v) { ensureGui().textScaled = v }
+    var textWrapped: Boolean get() = _gui?.textWrapped ?: false; set(v) { ensureGui().textWrapped = v }
+    var richText: Boolean get() = _gui?.richText ?: false; set(v) { ensureGui().richText = v }
+    var imageUrl: String get() = _gui?.imageUrl ?: ""; set(v) { ensureGui().imageUrl = v }
+    var imageColor: Color3 get() = _gui?.imageColor ?: Color3.WHITE; set(v) { ensureGui().imageColor = v }
+    var imageTransparency: Float get() = _gui?.imageTransparency ?: 0f; set(v) { ensureGui().imageTransparency = v }
+    var imageScaleType: String get() = _gui?.imageScaleType ?: "Stretch"; set(v) { ensureGui().imageScaleType = v }
+    var sliceCenter: RbxRect get() = _gui?.sliceCenter ?: GuiData.DEFAULT_SLICE_CENTER; set(v) { ensureGui().sliceCenter = v }
+    var sliceScale: Float get() = _gui?.sliceScale ?: 1f; set(v) { ensureGui().sliceScale = v }
+    var cornerRadius: UDim get() = _gui?.cornerRadius ?: UDim.ZERO; set(v) { ensureGui().cornerRadius = v }
+    var strokeThickness: Float get() = _gui?.strokeThickness ?: 1f; set(v) { ensureGui().strokeThickness = v }
+    var strokeColor: Color3 get() = _gui?.strokeColor ?: Color3.BLACK; set(v) { ensureGui().strokeColor = v }
+    var strokeTransparency: Float get() = _gui?.strokeTransparency ?: 0f; set(v) { ensureGui().strokeTransparency = v }
+    var applyStrokeMode: String get() = _gui?.applyStrokeMode ?: "Contextual"; set(v) { ensureGui().applyStrokeMode = v }
+    var guiRotation: Float get() = _gui?.guiRotation ?: 0f; set(v) { ensureGui().guiRotation = v }
+    var automaticCanvasSize: String get() = _gui?.automaticCanvasSize ?: "None"; set(v) { ensureGui().automaticCanvasSize = v }
+    var minSize: Vec2 get() = _gui?.minSize ?: Vec2.ZERO; set(v) { ensureGui().minSize = v }
+    var maxSize: Vec2 get() = _gui?.maxSize ?: GuiData.DEFAULT_MAX_SIZE; set(v) { ensureGui().maxSize = v }
+    var flexMode: String get() = _gui?.flexMode ?: "None"; set(v) { ensureGui().flexMode = v }
+    var growRatio: Float get() = _gui?.growRatio ?: 0f; set(v) { ensureGui().growRatio = v }
+    var shrinkRatio: Float get() = _gui?.shrinkRatio ?: 0f; set(v) { ensureGui().shrinkRatio = v }
+    var aspectType: String get() = _gui?.aspectType ?: "FitWithinMaxSize"; set(v) { ensureGui().aspectType = v }
+    var dominantAxis: String get() = _gui?.dominantAxis ?: "Width"; set(v) { ensureGui().dominantAxis = v }
+    var currentCamera: RbxInstance? get() = _gui?.currentCamera; set(v) { if (v != null || _gui != null) ensureGui().currentCamera = v }
+    var listPadding: UDim get() = _gui?.listPadding ?: UDim.ZERO; set(v) { ensureGui().listPadding = v }
+    var fillDirectionVertical: Boolean get() = _gui?.fillDirectionVertical ?: true; set(v) { ensureGui().fillDirectionVertical = v }
+    var horizontalAlignment: Int get() = _gui?.horizontalAlignment ?: 1; set(v) { ensureGui().horizontalAlignment = v }
+    var verticalAlignment: Int get() = _gui?.verticalAlignment ?: 1; set(v) { ensureGui().verticalAlignment = v }
+    var paddingTop: UDim get() = _gui?.paddingTop ?: UDim.ZERO; set(v) { ensureGui().paddingTop = v }
+    var paddingBottom: UDim get() = _gui?.paddingBottom ?: UDim.ZERO; set(v) { ensureGui().paddingBottom = v }
+    var paddingLeft: UDim get() = _gui?.paddingLeft ?: UDim.ZERO; set(v) { ensureGui().paddingLeft = v }
+    var paddingRight: UDim get() = _gui?.paddingRight ?: UDim.ZERO; set(v) { ensureGui().paddingRight = v }
+    var canvasSize: UDim2 get() = _gui?.canvasSize ?: GuiData.DEFAULT_CANVAS_SIZE; set(v) { ensureGui().canvasSize = v }
+    var canvasPosition: Vec2 get() = _gui?.canvasPosition ?: Vec2.ZERO; set(v) { ensureGui().canvasPosition = v }
+    var scrollingEnabled: Boolean get() = _gui?.scrollingEnabled ?: true; set(v) { ensureGui().scrollingEnabled = v }
+    var scrollBarThickness: Int get() = _gui?.scrollBarThickness ?: 8; set(v) { ensureGui().scrollBarThickness = v }
+    var cellSize: UDim2 get() = _gui?.cellSize ?: GuiData.DEFAULT_GUI_SIZE; set(v) { ensureGui().cellSize = v }
+    var cellPadding: UDim2 get() = _gui?.cellPadding ?: GuiData.DEFAULT_CELL_PADDING; set(v) { ensureGui().cellPadding = v }
+    var aspectRatio: Float get() = _gui?.aspectRatio ?: 1f; set(v) { ensureGui().aspectRatio = v }
+    var uiScale: Float get() = _gui?.uiScale ?: 1f; set(v) { ensureGui().uiScale = v }
+    var gradientColors: List<ColorSequenceKeypoint> get() = _gui?.gradientColors ?: emptyList(); set(v) { ensureGui().gradientColors = v }
+    var gradientRotation: Float get() = _gui?.gradientRotation ?: 0f; set(v) { ensureGui().gradientRotation = v }
+    var currentPageIndex: Int get() = _gui?.currentPageIndex ?: 0; set(v) { ensureGui().currentPageIndex = v }
+    var studsOffset: Vec3 get() = _gui?.studsOffset ?: Vec3.ZERO; set(v) { ensureGui().studsOffset = v }
+    var maxDistance: Float get() = _gui?.maxDistance ?: 120f; set(v) { ensureGui().maxDistance = v }
+    var adornee: RbxInstance? get() = _gui?.adornee; set(v) { if (v != null || _gui != null) ensureGui().adornee = v }
+    var surfaceFace: NormalId get() = _gui?.surfaceFace ?: NormalId.Front; set(v) { ensureGui().surfaceFace = v }
+    var surfaceCanvasSize: Vec2 get() = _gui?.surfaceCanvasSize ?: GuiData.DEFAULT_SURFACE_CANVAS; set(v) { ensureGui().surfaceCanvasSize = v }
+    var groupColor: Color3 get() = _gui?.groupColor ?: Color3.WHITE; set(v) { ensureGui().groupColor = v }
+    var groupTransparency: Float get() = _gui?.groupTransparency ?: 0f; set(v) { ensureGui().groupTransparency = v }
+    var listWraps: Boolean get() = _gui?.listWraps ?: false; set(v) { ensureGui().listWraps = v }
+    var dragEnabled: Boolean get() = _gui?.dragEnabled ?: true; set(v) { ensureGui().dragEnabled = v }
+    var dragStyle: String get() = _gui?.dragStyle ?: "TranslatePlane"; set(v) { ensureGui().dragStyle = v }
 
-    // Post-processing / Sky / Atmosphere properties
-    var ccBrightness: Float = 0f
-    var ccContrast: Float = 0f
-    var ccSaturation: Float = 0f
-    var ccTintColor: Color3 = Color3.WHITE
-    var skyBk: String = ""
-    var skyDn: String = ""
-    var skyFt: String = ""
-    var skyLf: String = ""
-    var skyRt: String = ""
-    var skyUp: String = ""
-    var atmoDensity: Float = 0.3f
-    var atmoOffset: Float = 0.25f
-    var atmoColor: Color3 = DEFAULT_ATMO_COLOR
-    var atmoDecay: Color3 = DEFAULT_ATMO_DECAY
-    var atmoGlare: Float = 0f
-    var atmoHaze: Float = 0f
-    var cloudsEnabled: Boolean = true
-    var cloudsCover: Float = 0.5f
-    var cloudsDensity: Float = 0.7f
-    var cloudsColor: Color3 = Color3.WHITE
-    var blurSize: Float = 0f
-    var sunRaysIntensity: Float = 0f
-    var sunRaysSpread: Float = 0.4f
-    var dofFocusDistance: Float = 24f
-    var dofInFocusRadius: Float = 16f
-    var dofFarIntensity: Float = 0.25f
-    var dofNearIntensity: Float = 0.1f
+    // Humanoid
+    var humanoidHealth: Float get() = _humanoid?.humanoidHealth ?: 100f; set(v) { ensureHumanoid().humanoidHealth = v }
+    var humanoidMaxHealth: Float get() = _humanoid?.humanoidMaxHealth ?: 100f; set(v) { ensureHumanoid().humanoidMaxHealth = v }
+    var humanoidWalkSpeed: Float get() = _humanoid?.humanoidWalkSpeed ?: 16f; set(v) { ensureHumanoid().humanoidWalkSpeed = v }
+    var humanoidJumpPower: Float get() = _humanoid?.humanoidJumpPower ?: 50f; set(v) { ensureHumanoid().humanoidJumpPower = v }
+    var humanoidJumpHeight: Float get() = _humanoid?.humanoidJumpHeight ?: 7.2f; set(v) { ensureHumanoid().humanoidJumpHeight = v }
+    var humanoidUseJumpPower: Boolean get() = _humanoid?.humanoidUseJumpPower ?: true; set(v) { ensureHumanoid().humanoidUseJumpPower = v }
+    var humanoidHipHeight: Float get() = _humanoid?.humanoidHipHeight ?: 0f; set(v) { ensureHumanoid().humanoidHipHeight = v }
+    var humanoidAutoRotate: Boolean get() = _humanoid?.humanoidAutoRotate ?: true; set(v) { ensureHumanoid().humanoidAutoRotate = v }
+    var humanoidRigType: AvatarRigType get() = _humanoid?.humanoidRigType ?: AvatarRigType.R6; set(v) { ensureHumanoid().humanoidRigType = v }
+    var humanoidPlatformStand: Boolean get() = _humanoid?.humanoidPlatformStand ?: false; set(v) { ensureHumanoid().humanoidPlatformStand = v }
+    var humanoidSit: Boolean get() = _humanoid?.humanoidSit ?: false; set(v) { ensureHumanoid().humanoidSit = v }
+    var humanoidSeatPart: RbxInstance? get() = _humanoid?.humanoidSeatPart; set(v) { if (v != null || _humanoid != null) ensureHumanoid().humanoidSeatPart = v }
+    var humanoidMoveDirection: Vec3 get() = _humanoid?.humanoidMoveDirection ?: Vec3.ZERO; set(v) { ensureHumanoid().humanoidMoveDirection = v }
+    var humanoidWalkToPoint: Vec3 get() = _humanoid?.humanoidWalkToPoint ?: Vec3.ZERO; set(v) { ensureHumanoid().humanoidWalkToPoint = v }
+    var humanoidWalkToPart: RbxInstance? get() = _humanoid?.humanoidWalkToPart; set(v) { if (v != null || _humanoid != null) ensureHumanoid().humanoidWalkToPart = v }
+    var humanoidScale: Float get() = _humanoid?.humanoidScale ?: 1f; set(v) { ensureHumanoid().humanoidScale = v }
 
-    // Sound / Audio / DSP properties
-    var soundId: String = ""
-    var soundVolume: Float = 0.5f
-    var soundLooped: Boolean = false
-    var soundPlaying: Boolean = false
-    var soundPlaybackSpeed: Float = 1f
-    var rollOffMaxDistance: Float = 120f
-    var soundGroup: RbxInstance? = null
-    var eqLowGain: Float = 0f
-    var eqMidGain: Float = 0f
-    var eqHighGain: Float = 0f
-    var reverbWetLevel: Float = -6f
-    var reverbDecayTime: Float = 1.2f
-    var compressorThreshold: Float = -18f
-    var compressorRatio: Float = 3f
-    var distortionLevel: Float = 0.5f
-    var echoDelay: Float = 0.5f
-    var echoFeedback: Float = 0.4f
-    var echoDryLevel: Float = 0f
-    var echoWetLevel: Float = -6f
-    var tremoloFrequency: Float = 5f
-    var tremoloDepth: Float = 0.5f
-    var pitchShiftOctave: Float = 1f
-    var audioWireSource: RbxInstance? = null
-    var audioWireTarget: RbxInstance? = null
+    // Audio & DSP
+    var soundId: String get() = _audio?.soundId ?: ""; set(v) { if (v.isNotEmpty() || _audio != null) ensureAudio().soundId = v }
+    var soundVolume: Float get() = _audio?.soundVolume ?: 0.5f; set(v) { ensureAudio().soundVolume = v }
+    var soundLooped: Boolean get() = _audio?.soundLooped ?: false; set(v) { ensureAudio().soundLooped = v }
+    var soundPlaying: Boolean get() = _audio?.soundPlaying ?: false; set(v) { ensureAudio().soundPlaying = v }
+    var soundPlaybackSpeed: Float get() = _audio?.soundPlaybackSpeed ?: 1f; set(v) { ensureAudio().soundPlaybackSpeed = v }
+    var rollOffMaxDistance: Float get() = _audio?.rollOffMaxDistance ?: 120f; set(v) { ensureAudio().rollOffMaxDistance = v }
+    var soundGroup: RbxInstance? get() = _audio?.soundGroup; set(v) { if (v != null || _audio != null) ensureAudio().soundGroup = v }
+    var eqLowGain: Float get() = _audio?.eqLowGain ?: 0f; set(v) { ensureAudio().eqLowGain = v }
+    var eqMidGain: Float get() = _audio?.eqMidGain ?: 0f; set(v) { ensureAudio().eqMidGain = v }
+    var eqHighGain: Float get() = _audio?.eqHighGain ?: 0f; set(v) { ensureAudio().eqHighGain = v }
+    var reverbWetLevel: Float get() = _audio?.reverbWetLevel ?: -6f; set(v) { ensureAudio().reverbWetLevel = v }
+    var reverbDecayTime: Float get() = _audio?.reverbDecayTime ?: 1.2f; set(v) { ensureAudio().reverbDecayTime = v }
+    var compressorThreshold: Float get() = _audio?.compressorThreshold ?: -18f; set(v) { ensureAudio().compressorThreshold = v }
+    var compressorRatio: Float get() = _audio?.compressorRatio ?: 3f; set(v) { ensureAudio().compressorRatio = v }
+    var distortionLevel: Float get() = _audio?.distortionLevel ?: 0.5f; set(v) { ensureAudio().distortionLevel = v }
+    var echoDelay: Float get() = _audio?.echoDelay ?: 0.5f; set(v) { ensureAudio().echoDelay = v }
+    var echoFeedback: Float get() = _audio?.echoFeedback ?: 0.4f; set(v) { ensureAudio().echoFeedback = v }
+    var echoDryLevel: Float get() = _audio?.echoDryLevel ?: 0f; set(v) { ensureAudio().echoDryLevel = v }
+    var echoWetLevel: Float get() = _audio?.echoWetLevel ?: -6f; set(v) { ensureAudio().echoWetLevel = v }
+    var tremoloFrequency: Float get() = _audio?.tremoloFrequency ?: 5f; set(v) { ensureAudio().tremoloFrequency = v }
+    var tremoloDepth: Float get() = _audio?.tremoloDepth ?: 0.5f; set(v) { ensureAudio().tremoloDepth = v }
+    var pitchShiftOctave: Float get() = _audio?.pitchShiftOctave ?: 1f; set(v) { ensureAudio().pitchShiftOctave = v }
+    var audioWireSource: RbxInstance? get() = _audio?.audioWireSource; set(v) { if (v != null || _audio != null) ensureAudio().audioWireSource = v }
+    var audioWireTarget: RbxInstance? get() = _audio?.audioWireTarget; set(v) { if (v != null || _audio != null) ensureAudio().audioWireTarget = v }
+
+    // Script / Animation / Model / Tool / Prompt / ValueBase
+    var scriptSource: String get() = _scriptAnim?.scriptSource ?: ""; set(v) { if (v.isNotEmpty() || _scriptAnim != null) ensureScriptAnim().scriptSource = v }
+    var scriptBytecode: ByteArray? get() = _scriptAnim?.scriptBytecode; set(v) { if (v != null || _scriptAnim != null) ensureScriptAnim().scriptBytecode = v }
+    var scriptDisabled: Boolean get() = _scriptAnim?.scriptDisabled ?: false; set(v) { ensureScriptAnim().scriptDisabled = v }
+    var runContext: Int get() = _scriptAnim?.runContext ?: 0; set(v) { ensureScriptAnim().runContext = v }
+    var animationId: String get() = _scriptAnim?.animationId ?: ""; set(v) { if (v.isNotEmpty() || _scriptAnim != null) ensureScriptAnim().animationId = v }
+    var animLoop: Boolean get() = _scriptAnim?.animLoop ?: true; set(v) { ensureScriptAnim().animLoop = v }
+    var animPriority: Int get() = _scriptAnim?.animPriority ?: 2; set(v) { ensureScriptAnim().animPriority = v }
+    var keyframeTime: Float get() = _scriptAnim?.keyframeTime ?: 0f; set(v) { ensureScriptAnim().keyframeTime = v }
+    var poseWeight: Float get() = _scriptAnim?.poseWeight ?: 1f; set(v) { ensureScriptAnim().poseWeight = v }
+    var poseEasingStyle: EasingStyle get() = _scriptAnim?.poseEasingStyle ?: EasingStyle.Linear; set(v) { ensureScriptAnim().poseEasingStyle = v }
+    var poseEasingDirection: EasingDirection get() = _scriptAnim?.poseEasingDirection ?: EasingDirection.Out; set(v) { ensureScriptAnim().poseEasingDirection = v }
+    var markerValue: String get() = _scriptAnim?.markerValue ?: ""; set(v) { if (v.isNotEmpty() || _scriptAnim != null) ensureScriptAnim().markerValue = v }
+    var primaryPart: RbxInstance? get() = _scriptAnim?.primaryPart; set(v) { if (v != null || _scriptAnim != null) ensureScriptAnim().primaryPart = v }
+    var worldPivot: CFrame? get() = _scriptAnim?.worldPivot; set(v) { if (v != null || _scriptAnim != null) ensureScriptAnim().worldPivot = v }
+    var pivotOffset: CFrame get() = _scriptAnim?.pivotOffset ?: CFrame.IDENTITY; set(v) { if (v != CFrame.IDENTITY || _scriptAnim != null) ensureScriptAnim().pivotOffset = v }
+    var modelScale: Float get() = _scriptAnim?.modelScale ?: 1f; set(v) { if (v != 1f || _scriptAnim != null) ensureScriptAnim().modelScale = v }
+    var gripPos: Vec3 get() = _scriptAnim?.gripPos ?: Vec3.ZERO; set(v) { ensureScriptAnim().gripPos = v }
+    var toolTip: String get() = _scriptAnim?.toolTip ?: ""; set(v) { ensureScriptAnim().toolTip = v }
+    var canBeDropped: Boolean get() = _scriptAnim?.canBeDropped ?: true; set(v) { ensureScriptAnim().canBeDropped = v }
+    var requiresHandle: Boolean get() = _scriptAnim?.requiresHandle ?: true; set(v) { ensureScriptAnim().requiresHandle = v }
+    var promptEnabled: Boolean get() = _scriptAnim?.promptEnabled ?: true; set(v) { ensureScriptAnim().promptEnabled = v }
+    var actionText: String get() = _scriptAnim?.actionText ?: "Interact"; set(v) { ensureScriptAnim().actionText = v }
+    var objectText: String get() = _scriptAnim?.objectText ?: ""; set(v) { ensureScriptAnim().objectText = v }
+    var holdDuration: Float get() = _scriptAnim?.holdDuration ?: 0f; set(v) { ensureScriptAnim().holdDuration = v }
+    var maxActivationDistance: Float get() = _scriptAnim?.maxActivationDistance ?: 12f; set(v) { ensureScriptAnim().maxActivationDistance = v }
+    var keyboardKeyCode: String get() = _scriptAnim?.keyboardKeyCode ?: "E"; set(v) { ensureScriptAnim().keyboardKeyCode = v }
+    var clickMaxDistance: Float get() = _scriptAnim?.clickMaxDistance ?: 32f; set(v) { ensureScriptAnim().clickMaxDistance = v }
+    var valueData: Any? get() = _scriptAnim?.valueData; set(v) { if (v != null || _scriptAnim != null) ensureScriptAnim().valueData = v }
+
+    // ------------------------------------------------------------------
+    // Schema-driven type & generic property helpers (Phase 5.2)
+    // ------------------------------------------------------------------
+
+    fun isA(targetClass: String): Boolean {
+        if (className.equals(targetClass, ignoreCase = true) || targetClass == "Instance") return true
+        if (targetClass == "BasePart" || targetClass == "PVInstance") {
+            if (isBasePart) return true
+        }
+        if (targetClass == "GuiObject" || targetClass == "GuiBase2d") {
+            if (isGuiElement) return true
+        }
+        return RbxApiSchema.isA(className, targetClass)
+    }
+
+    fun getDescriptorProperty(propName: String): Any? {
+        getRawProperty(propName)?.let { return it }
+        return RbxApiSchema.defaultPropertyValue(className, propName)
+    }
+
+    fun setDescriptorProperty(propName: String, value: Any?) {
+        setRawProperty(propName, value)
+    }
 
     fun addChild(child: RbxInstance) {
         child.parent?.children?.remove(child)
@@ -388,10 +471,14 @@ class RbxInstance(
     }
 
     private fun copyFieldsTo(copy: RbxInstance) {
-        copy.properties.putAll(properties)
+        _properties?.takeIf { it.isNotEmpty() }?.let { copy.properties.putAll(it) }
+        _partTags?.takeIf { it.isNotEmpty() }?.let { copy.partTags.addAll(it) }
+        _attributes?.takeIf { it.isNotEmpty() }?.let { copy.attributes.putAll(it) }
+
         copy.isBasePart = isBasePart
         copy.isSpawnLocation = isSpawnLocation
         copy.isSeat = isSeat
+        copy.isGuiElement = isGuiElement
         copy.cframe = cframe
         copy.size = size
         copy.initialSize = initialSize
@@ -412,294 +499,17 @@ class RbxInstance(
         copy.friction = friction
         copy.restitution = restitution
         copy.density = density
-        copy.partTags.addAll(partTags)
-        copy.attributes.putAll(attributes)
         copy.collisionGroup = collisionGroup
-        copy.part0 = part0
-        copy.part1 = part1
-        copy.attachment0 = attachment0
-        copy.attachment1 = attachment1
-        copy.c0 = c0
-        copy.c1 = c1
-        copy.motorTransform = motorTransform
-        copy.desiredAngle = desiredAngle
-        copy.currentAngle = currentAngle
-        copy.weldRelCFrame = weldRelCFrame
-        copy.constraintEnabled = constraintEnabled
-        copy.actuatorType = actuatorType
-        copy.angularVelocityScalar = angularVelocityScalar
-        copy.motorMaxTorque = motorMaxTorque
-        copy.ropeLength = ropeLength
-        copy.springStiffness = springStiffness
-        copy.springDamping = springDamping
-        copy.springFreeLength = springFreeLength
-        copy.maxForce = maxForce
-        copy.moverVelocity = moverVelocity
-        copy.moverForce = moverForce
-        copy.moverTargetPos = moverTargetPos
-        copy.moverTargetCFrame = moverTargetCFrame
-        copy.responsiveness = responsiveness
-        copy.limitsEnabled = limitsEnabled
-        copy.upperAngle = upperAngle
-        copy.lowerAngle = lowerAngle
-        copy.upperLimit = upperLimit
-        copy.lowerLimit = lowerLimit
-        copy.motorMaxAcceleration = motorMaxAcceleration
-        copy.targetPosition = targetPosition
-        copy.targetAngle = targetAngle
-        copy.servoMaxTorque = servoMaxTorque
-        copy.maxVelocity = maxVelocity
-        copy.maxAngularVelocity = maxAngularVelocity
-        copy.angularVelocityVec = angularVelocityVec
-        copy.torqueVec = torqueVec
-        copy.forceVec = forceVec
-        copy.relativeTo = relativeTo
-        copy.applyAtCenterOfMass = applyAtCenterOfMass
-        copy.alignOneAttachment = alignOneAttachment
-        copy.rigidityEnabled = rigidityEnabled
-        copy.velocityConstraintMode = velocityConstraintMode
-        copy.lineDirection = lineDirection
-        copy.planeTangent = planeTangent
-        copy.planeBinormal = planeBinormal
-        copy.lineForceMagnitude = lineForceMagnitude
-        copy.inverseSquareLaw = inverseSquareLaw
-        copy.restAngle = restAngle
-        copy.torsionStiffness = torsionStiffness
-        copy.torsionDamping = torsionDamping
         copy.enableFluidForces = enableFluidForces
-        copy.ikType = ikType
-        copy.ikEndEffector = ikEndEffector
-        copy.ikChainRoot = ikChainRoot
-        copy.ikTarget = ikTarget
-        copy.ikPole = ikPole
-        copy.ikWeight = ikWeight
-        copy.wrapOrder = wrapOrder
-        copy.wrapPuffiness = wrapPuffiness
-        copy.groupColor = groupColor
-        copy.groupTransparency = groupTransparency
-        copy.listWraps = listWraps
-        copy.dragEnabled = dragEnabled
-        copy.dragStyle = dragStyle
-        copy.throttleFloat = throttleFloat
-        copy.steerFloat = steerFloat
-        copy.maxSpeed = maxSpeed
-        copy.torque = torque
-        copy.turnSpeed = turnSpeed
-        copy.animationId = animationId
-        copy.animLoop = animLoop
-        copy.animPriority = animPriority
-        copy.keyframeTime = keyframeTime
-        copy.poseWeight = poseWeight
-        copy.poseEasingStyle = poseEasingStyle
-        copy.poseEasingDirection = poseEasingDirection
-        copy.markerValue = markerValue
-        copy.meshId = meshId
-        copy.textureId = textureId
-        copy.normalMapId = normalMapId
-        copy.roughnessMapId = roughnessMapId
-        copy.metalnessMapId = metalnessMapId
-        copy.meshDataBytes = meshDataBytes
-        copy.childDataBytes = childDataBytes
-        copy.physicsDataBytes = physicsDataBytes
-        copy.cachedPhysicsHulls = cachedPhysicsHulls
-        copy.meshType = meshType
-        copy.meshScale = meshScale
-        copy.studsPerTileU = studsPerTileU
-        copy.studsPerTileV = studsPerTileV
-        copy.offsetStudsU = offsetStudsU
-        copy.offsetStudsV = offsetStudsV
-        copy.decalFace = decalFace
-        copy.isTiledTexture = isTiledTexture
-        copy.lightEnabled = lightEnabled
-        copy.lightColor = lightColor
-        copy.lightBrightness = lightBrightness
-        copy.lightRange = lightRange
-        copy.lightAngle = lightAngle
-        copy.lightFace = lightFace
-        copy.scriptSource = scriptSource
-        copy.scriptBytecode = scriptBytecode
-        copy.scriptDisabled = scriptDisabled
-        copy.runContext = runContext
-        copy.primaryPart = primaryPart
-        copy.worldPivot = worldPivot
-        copy.pivotOffset = pivotOffset
-        copy.modelScale = modelScale
-        copy.humanoidHealth = humanoidHealth
-        copy.humanoidMaxHealth = humanoidMaxHealth
-        copy.humanoidWalkSpeed = humanoidWalkSpeed
-        copy.humanoidJumpPower = humanoidJumpPower
-        copy.humanoidJumpHeight = humanoidJumpHeight
-        copy.humanoidUseJumpPower = humanoidUseJumpPower
-        copy.humanoidHipHeight = humanoidHipHeight
-        copy.humanoidAutoRotate = humanoidAutoRotate
-        copy.humanoidRigType = humanoidRigType
-        copy.humanoidPlatformStand = humanoidPlatformStand
-        copy.humanoidSit = humanoidSit
-        copy.humanoidSeatPart = humanoidSeatPart
-        copy.humanoidMoveDirection = humanoidMoveDirection
-        copy.humanoidWalkToPoint = humanoidWalkToPoint
-        copy.humanoidWalkToPart = humanoidWalkToPart
-        copy.humanoidScale = humanoidScale
-        copy.attachmentPoint = attachmentPoint
-        copy.characterMeshBodyPart = characterMeshBodyPart
-        copy.headColor3 = headColor3
-        copy.torsoColor3 = torsoColor3
-        copy.leftArmColor3 = leftArmColor3
-        copy.rightArmColor3 = rightArmColor3
-        copy.leftLegColor3 = leftLegColor3
-        copy.rightLegColor3 = rightLegColor3
-        copy.valueData = valueData
-        copy.labelText = labelText
-        copy.placeholderText = placeholderText
-        copy.placeholderColor = placeholderColor
-        copy.clearTextOnFocus = clearTextOnFocus
-        copy.textEditable = textEditable
-        copy.isGuiElement = isGuiElement
-        copy.guiVisible = guiVisible
-        copy.guiEnabled = guiEnabled
-        copy.ignoreGuiInset = ignoreGuiInset
-        copy.guiPosition = guiPosition
-        copy.guiSize = guiSize
-        copy.anchorPoint = anchorPoint
-        copy.backgroundColor = backgroundColor
-        copy.backgroundTransparency = backgroundTransparency
-        copy.borderSizePixel = borderSizePixel
-        copy.borderColor = borderColor
-        copy.zIndex = zIndex
-        copy.clipsDescendants = clipsDescendants
-        copy.layoutOrder = layoutOrder
-        copy.textColor = textColor
-        copy.textSize = textSize
-        copy.textTransparency = textTransparency
-        copy.textScaled = textScaled
-        copy.textWrapped = textWrapped
-        copy.richText = richText
-        copy.imageUrl = imageUrl
-        copy.imageColor = imageColor
-        copy.imageTransparency = imageTransparency
-        copy.imageScaleType = imageScaleType
-        copy.sliceCenter = sliceCenter
-        copy.sliceScale = sliceScale
-        copy.cornerRadius = cornerRadius
-        copy.strokeThickness = strokeThickness
-        copy.strokeColor = strokeColor
-        copy.strokeTransparency = strokeTransparency
-        copy.applyStrokeMode = applyStrokeMode
-        copy.guiRotation = guiRotation
-        copy.automaticCanvasSize = automaticCanvasSize
-        copy.minSize = minSize
-        copy.maxSize = maxSize
-        copy.flexMode = flexMode
-        copy.growRatio = growRatio
-        copy.shrinkRatio = shrinkRatio
-        copy.aspectType = aspectType
-        copy.dominantAxis = dominantAxis
-        copy.currentCamera = currentCamera
-        copy.listPadding = listPadding
-        copy.fillDirectionVertical = fillDirectionVertical
-        copy.horizontalAlignment = horizontalAlignment
-        copy.verticalAlignment = verticalAlignment
-        copy.paddingTop = paddingTop
-        copy.paddingBottom = paddingBottom
-        copy.paddingLeft = paddingLeft
-        copy.paddingRight = paddingRight
-        copy.canvasSize = canvasSize
-        copy.canvasPosition = canvasPosition
-        copy.scrollingEnabled = scrollingEnabled
-        copy.scrollBarThickness = scrollBarThickness
-        copy.cellSize = cellSize
-        copy.cellPadding = cellPadding
-        copy.aspectRatio = aspectRatio
-        copy.uiScale = uiScale
-        copy.gradientColors = gradientColors
-        copy.gradientRotation = gradientRotation
-        copy.currentPageIndex = currentPageIndex
-        copy.studsOffset = studsOffset
-        copy.maxDistance = maxDistance
-        copy.adornee = adornee
-        copy.surfaceFace = surfaceFace
-        copy.surfaceCanvasSize = surfaceCanvasSize
-        copy.gripPos = gripPos
-        copy.toolTip = toolTip
-        copy.canBeDropped = canBeDropped
-        copy.requiresHandle = requiresHandle
-        copy.promptEnabled = promptEnabled
-        copy.actionText = actionText
-        copy.objectText = objectText
-        copy.holdDuration = holdDuration
-        copy.maxActivationDistance = maxActivationDistance
-        copy.keyboardKeyCode = keyboardKeyCode
-        copy.clickMaxDistance = clickMaxDistance
-        copy.emitterEnabled = emitterEnabled
-        copy.particleRate = particleRate
-        copy.particleSpeed = particleSpeed
-        copy.particleLifetime = particleLifetime
-        copy.particleSize = particleSize
-        copy.particleColor = particleColor
-        copy.particleLightEmission = particleLightEmission
-        copy.particleSpreadDeg = particleSpreadDeg
-        copy.beamWidth0 = beamWidth0
-        copy.beamWidth1 = beamWidth1
-        copy.beamCurveSize0 = beamCurveSize0
-        copy.beamCurveSize1 = beamCurveSize1
-        copy.beamTextureSpeed = beamTextureSpeed
-        copy.trailMinLength = trailMinLength
-        copy.highlightFillColor = highlightFillColor
-        copy.highlightOutlineColor = highlightOutlineColor
-        copy.highlightFillTransparency = highlightFillTransparency
-        copy.highlightOutlineTransparency = highlightOutlineTransparency
-        copy.highlightAlwaysOnTop = highlightAlwaysOnTop
-        copy.ccBrightness = ccBrightness
-        copy.ccContrast = ccContrast
-        copy.ccSaturation = ccSaturation
-        copy.ccTintColor = ccTintColor
-        copy.skyBk = skyBk
-        copy.skyDn = skyDn
-        copy.skyFt = skyFt
-        copy.skyLf = skyLf
-        copy.skyRt = skyRt
-        copy.skyUp = skyUp
-        copy.atmoDensity = atmoDensity
-        copy.atmoOffset = atmoOffset
-        copy.atmoColor = atmoColor
-        copy.atmoDecay = atmoDecay
-        copy.atmoGlare = atmoGlare
-        copy.atmoHaze = atmoHaze
-        copy.cloudsEnabled = cloudsEnabled
-        copy.cloudsCover = cloudsCover
-        copy.cloudsDensity = cloudsDensity
-        copy.cloudsColor = cloudsColor
-        copy.blurSize = blurSize
-        copy.sunRaysIntensity = sunRaysIntensity
-        copy.sunRaysSpread = sunRaysSpread
-        copy.dofFocusDistance = dofFocusDistance
-        copy.dofInFocusRadius = dofInFocusRadius
-        copy.dofFarIntensity = dofFarIntensity
-        copy.dofNearIntensity = dofNearIntensity
-        copy.soundId = soundId
-        copy.soundVolume = soundVolume
-        copy.soundLooped = soundLooped
-        copy.soundPlaying = soundPlaying
-        copy.soundPlaybackSpeed = soundPlaybackSpeed
-        copy.rollOffMaxDistance = rollOffMaxDistance
-        copy.soundGroup = soundGroup
-        copy.eqLowGain = eqLowGain
-        copy.eqMidGain = eqMidGain
-        copy.eqHighGain = eqHighGain
-        copy.reverbWetLevel = reverbWetLevel
-        copy.reverbDecayTime = reverbDecayTime
-        copy.compressorThreshold = compressorThreshold
-        copy.compressorRatio = compressorRatio
-        copy.distortionLevel = distortionLevel
-        copy.echoDelay = echoDelay
-        copy.echoFeedback = echoFeedback
-        copy.echoDryLevel = echoDryLevel
-        copy.echoWetLevel = echoWetLevel
-        copy.tremoloFrequency = tremoloFrequency
-        copy.tremoloDepth = tremoloDepth
-        copy.pitchShiftOctave = pitchShiftOctave
-        copy.audioWireSource = audioWireSource
-        copy.audioWireTarget = audioWireTarget
+        copy.cachedBoundingRadius = cachedBoundingRadius
+
+        _constraint?.copyInto(copy.ensureConstraint())
+        _meshTex?.copyInto(copy.ensureMeshTex())
+        _effect?.copyInto(copy.ensureEffect())
+        _gui?.copyInto(copy.ensureGui())
+        _humanoid?.copyInto(copy.ensureHumanoid())
+        _audio?.copyInto(copy.ensureAudio())
+        _scriptAnim?.copyInto(copy.ensureScriptAnim())
     }
 
     fun deepClone(idSuffix: String = "_CLONE"): RbxInstance {
@@ -718,18 +528,26 @@ class RbxInstance(
             }
         }
         cloneSubtree(this, copy)
-        // Remap internal references (Welds, Attachments, Adornees, PrimaryPart, ObjectValue) within the cloned hierarchy
-        for (cloned in listOf(copy) + copy.getDescendants()) {
-            cloned.part0 = cloned.part0?.let { cloneMap[it] ?: it }
-            cloned.part1 = cloned.part1?.let { cloneMap[it] ?: it }
-            cloned.attachment0 = cloned.attachment0?.let { cloneMap[it] ?: it }
-            cloned.attachment1 = cloned.attachment1?.let { cloneMap[it] ?: it }
-            cloned.adornee = cloned.adornee?.let { cloneMap[it] ?: it }
-            cloned.primaryPart = cloned.primaryPart?.let { cloneMap[it] ?: it }
-            if (cloned.valueData is RbxInstance) {
-                cloned.valueData = cloneMap[cloned.valueData as RbxInstance] ?: cloned.valueData
+        // Remap internal references only on components actually allocated
+        fun remap(cloned: RbxInstance) {
+            cloned._constraint?.let { c ->
+                c.part0 = c.part0?.let { cloneMap[it] ?: it }
+                c.part1 = c.part1?.let { cloneMap[it] ?: it }
+                c.attachment0 = c.attachment0?.let { cloneMap[it] ?: it }
+                c.attachment1 = c.attachment1?.let { cloneMap[it] ?: it }
             }
+            cloned._gui?.let { g ->
+                g.adornee = g.adornee?.let { cloneMap[it] ?: it }
+            }
+            cloned._scriptAnim?.let { sa ->
+                sa.primaryPart = sa.primaryPart?.let { cloneMap[it] ?: it }
+                if (sa.valueData is RbxInstance) {
+                    sa.valueData = cloneMap[sa.valueData as RbxInstance] ?: sa.valueData
+                }
+            }
+            for (ch in cloned.children) remap(ch)
         }
+        remap(copy)
         return copy
     }
 
@@ -805,15 +623,16 @@ class RbxInstance(
         val surfChild = children.firstOrNull {
             (it.className == "Texture" || it.className == "Decal") && it.textureId.isNotBlank()
         }
+        val selfTex = _meshTex?.textureId.orEmpty()
         cachedEffectiveTexId = when {
-            textureId.isNotBlank() -> textureId
+            selfTex.isNotBlank() -> selfTex
             cachedSurfaceApp?.textureId?.isNotBlank() == true -> cachedSurfaceApp!!.textureId
             cachedSpecialMesh?.textureId?.isNotBlank() == true -> cachedSpecialMesh!!.textureId
             surfChild != null -> surfChild.textureId
             else -> ""
         }
         cachedSurfaceTexInfo = when {
-            textureId.isNotBlank() -> SurfaceTexInfo(textureId, 0f, 0f, 0f, 0f, -1)
+            selfTex.isNotBlank() -> SurfaceTexInfo(selfTex, 0f, 0f, 0f, 0f, -1)
             cachedSurfaceApp?.textureId?.isNotBlank() == true ->
                 SurfaceTexInfo(cachedSurfaceApp!!.textureId, 0f, 0f, 0f, 0f, -1)
             cachedSpecialMesh?.textureId?.isNotBlank() == true ->
@@ -831,22 +650,24 @@ class RbxInstance(
     }
 
     fun resolvePhysicsHulls(): List<CsgConvexHull> {
-        cachedPhysicsHulls?.let { return it }
-        val bytes = physicsDataBytes
-        val decoded = if (bytes != null) DracoAndCsgDecoder.decodeCsgPhysicsData(bytes) else emptyList()
-        cachedPhysicsHulls = decoded
+        _meshTex?.cachedPhysicsHulls?.let { return it }
+        val bytes = _meshTex?.physicsDataBytes ?: return emptyList()
+        val decoded = DracoAndCsgDecoder.decodeCsgPhysicsData(bytes)
+        ensureMeshTex().cachedPhysicsHulls = decoded
         return decoded
     }
 
     fun resolveEffectiveMeshKey(): String? {
         ensureVisualCache()
-        if (className == "MeshPart" && meshId.isNotBlank()) return "url:$meshId"
-        if ((className == "UnionOperation" || className == "IntersectOperation") && meshDataBytes != null) {
+        val mid = _meshTex?.meshId.orEmpty()
+        val mbytes = _meshTex?.meshDataBytes
+        if (className == "MeshPart" && mid.isNotBlank()) return "url:$mid"
+        if ((className == "UnionOperation" || className == "IntersectOperation") && mbytes != null) {
             return "csg:$id"
         }
         val special = cachedSpecialMesh
         if (special != null && special.meshId.isNotBlank()) return "url:${special.meshId}"
-        if (className == "MeshPart" && meshDataBytes != null) return "mesh:$id"
+        if (className == "MeshPart" && mbytes != null) return "mesh:$id"
         return null
     }
 
@@ -876,43 +697,44 @@ class RbxInstance(
     }
 
     fun finalizeProperties(pruneConsumed: Boolean = false, preserveDirectFields: Boolean = false) {
-        isBasePart = className in BASE_PART_CLASSES
+        isBasePart = className in BASE_PART_CLASSES || RbxApiSchema.isA(className, "BasePart")
         isSpawnLocation = className == "SpawnLocation"
         isSeat = className == "Seat" || className == "VehicleSeat"
-        isGuiElement = className in GUI_CLASSES
-        (properties["Name"] as? String)?.takeIf { it.isNotEmpty() }?.let { name = it }
-        if (!preserveDirectFields && properties["Name"] == null) name = className
+        isGuiElement = className in GUI_CLASSES || RbxApiSchema.isA(className, "GuiObject") || RbxApiSchema.isA(className, "LayerCollector")
+        val props = _properties
+        (props?.get("Name") as? String)?.takeIf { it.isNotEmpty() }?.let { name = it }
+        if (!preserveDirectFields && props?.get("Name") == null) name = className
 
         // Parse Roblox Tags (BinaryString or null-separated String)
-        when (val rawTags = properties["Tags"]) {
+        when (val rawTags = props?.get("Tags")) {
             is ByteArray -> parseTagsBytes(rawTags)
             is String -> parseTagsString(rawTags)
         }
-        (properties["AttributesSerialize"] as? ByteArray)?.let { rawAttrs ->
+        (props?.get("AttributesSerialize") as? ByteArray)?.let { rawAttrs ->
             decodeAttributesBlob(rawAttrs)
         }
 
-        if (isBasePart) {
+        if (isBasePart && props != null) {
             if (!preserveDirectFields) {
-                cframe = (properties["CFrame"] as? CFrame) ?: CFrame.IDENTITY
-                size = (properties["size"] as? Vec3)
-                    ?: (properties["Size"] as? Vec3)
+                cframe = (props["CFrame"] as? CFrame) ?: CFrame.IDENTITY
+                size = (props["size"] as? Vec3)
+                    ?: (props["Size"] as? Vec3)
                     ?: when (className) {
                         "SpawnLocation" -> Vec3(12f, 1f, 12f)
                         else -> Vec3(4f, 1.2f, 2f)
                     }
                 cachedBoundingRadius = size.length() * 0.5f
-                initialSize = (properties["InitialSize"] as? Vec3) ?: Vec3.ZERO
+                initialSize = (props["InitialSize"] as? Vec3) ?: Vec3.ZERO
 
                 color = when {
-                    properties["Color3uint8"] is Color3 -> properties["Color3uint8"] as Color3
-                    properties["Color"] is Color3 -> properties["Color"] as Color3
-                    properties["BrickColor"] is Int -> BrickColors.colorFromId(properties["BrickColor"] as Int)
-                    properties["BrickColor"] is String -> BrickColors.colorFromName(properties["BrickColor"] as String)
+                    props["Color3uint8"] is Color3 -> props["Color3uint8"] as Color3
+                    props["Color"] is Color3 -> props["Color"] as Color3
+                    props["BrickColor"] is Int -> BrickColors.colorFromId(props["BrickColor"] as Int)
+                    props["BrickColor"] is String -> BrickColors.colorFromName(props["BrickColor"] as String)
                     else -> Color3.MEDIUM_STONE_GREY
                 }
 
-                material = when (val m = properties["Material"]) {
+                material = when (val m = props["Material"]) {
                     is Int -> RbxMaterial.fromEnumValue(m)
                     is String -> RbxMaterial.fromName(m)
                     else -> RbxMaterial.Plastic
@@ -921,118 +743,113 @@ class RbxInstance(
                 shape = when (className) {
                     "WedgePart" -> PartShape.Wedge
                     "CornerWedgePart" -> PartShape.CornerWedge
-                    else -> when (val s = properties["shape"] ?: properties["Shape"]) {
+                    else -> when (val s = props["shape"] ?: props["Shape"]) {
                         is Int -> PartShape.fromToken(s)
                         is String -> PartShape.fromString(s)
                         else -> PartShape.Block
                     }
                 }
 
-                transparency = (properties["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-                reflectance = (properties["Reflectance"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-                anchored = (properties["Anchored"] as? Boolean) ?: false
-                canCollide = (properties["CanCollide"] as? Boolean) ?: true
-                canTouch = (properties["CanTouch"] as? Boolean) ?: true
-                canQuery = (properties["CanQuery"] as? Boolean) ?: true
-                castShadow = (properties["CastShadow"] as? Boolean) ?: true
+                transparency = (props["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+                reflectance = (props["Reflectance"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+                anchored = (props["Anchored"] as? Boolean) ?: false
+                canCollide = (props["CanCollide"] as? Boolean) ?: true
+                canTouch = (props["CanTouch"] as? Boolean) ?: true
+                canQuery = (props["CanQuery"] as? Boolean) ?: true
+                castShadow = (props["CastShadow"] as? Boolean) ?: true
 
-                topSurface = when (val ts = properties["TopSurface"]) {
+                topSurface = when (val ts = props["TopSurface"]) {
                     is Int -> SurfaceType.fromToken(ts)
                     is String -> SurfaceType.fromString(ts)
                     else -> SurfaceType.Studs
                 }
-                bottomSurface = when (val bs = properties["BottomSurface"]) {
+                bottomSurface = when (val bs = props["BottomSurface"]) {
                     is Int -> SurfaceType.fromToken(bs)
                     is String -> SurfaceType.fromString(bs)
                     else -> SurfaceType.Inlet
                 }
 
-                meshId = (properties["MeshId"] as? String)
-                    ?: (properties["MeshContent"] as? String)
-                    ?: (properties["AssetId"] as? String)
-                    ?: ""
-                textureId = (properties["TextureID"] as? String)
-                    ?: (properties["TextureId"] as? String)
-                    ?: (properties["TextureContent"] as? String)
-                    ?: ""
-                pivotOffset = (properties["PivotOffset"] as? CFrame) ?: CFrame.IDENTITY
-                meshDataBytes = (properties["MeshData"] as? ByteArray)
-                    ?: (properties["MeshData2"] as? ByteArray)
-                childDataBytes = properties["ChildData"] as? ByteArray
-                physicsDataBytes = properties["PhysicsData"] as? ByteArray
-                cachedPhysicsHulls = null
-                collisionGroup = (properties["CollisionGroup"] as? String)?.ifBlank { "Default" } ?: "Default"
-                velocity = (properties["AssemblyLinearVelocity"] as? Vec3)
-                    ?: (properties["Velocity"] as? Vec3)
+                ((props["MeshId"] as? String) ?: (props["MeshContent"] as? String) ?: (props["AssetId"] as? String))
+                    ?.takeIf { it.isNotEmpty() }?.let { meshId = it }
+                ((props["TextureID"] as? String) ?: (props["TextureId"] as? String) ?: (props["TextureContent"] as? String))
+                    ?.takeIf { it.isNotEmpty() }?.let { textureId = it }
+                (props["PivotOffset"] as? CFrame)?.let { pivotOffset = it }
+                ((props["MeshData"] as? ByteArray) ?: (props["MeshData2"] as? ByteArray))?.let { meshDataBytes = it }
+                (props["ChildData"] as? ByteArray)?.let { childDataBytes = it }
+                (props["PhysicsData"] as? ByteArray)?.let { physicsDataBytes = it }
+                _meshTex?.cachedPhysicsHulls = null
+                collisionGroup = (props["CollisionGroup"] as? String)?.ifBlank { "Default" } ?: "Default"
+                velocity = (props["AssemblyLinearVelocity"] as? Vec3)
+                    ?: (props["Velocity"] as? Vec3)
                     ?: Vec3.ZERO
-                rotVelocity = (properties["AssemblyAngularVelocity"] as? Vec3)
-                    ?: (properties["RotVelocity"] as? Vec3)
+                rotVelocity = (props["AssemblyAngularVelocity"] as? Vec3)
+                    ?: (props["RotVelocity"] as? Vec3)
                     ?: Vec3.ZERO
-                friction = (properties["Friction"] as? Number)?.toFloat()?.coerceIn(0f, 2f) ?: 0.35f
-                restitution = (properties["Elasticity"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.25f
-                density = (properties["Density"] as? Number)?.toFloat()?.coerceIn(0.05f, 100f) ?: 1.0f
-                enableFluidForces = (properties["EnableFluidForces"] as? Boolean) ?: false
+                friction = (props["Friction"] as? Number)?.toFloat()?.coerceIn(0f, 2f) ?: 0.35f
+                restitution = (props["Elasticity"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.25f
+                density = (props["Density"] as? Number)?.toFloat()?.coerceIn(0.05f, 100f) ?: 1.0f
+                enableFluidForces = (props["EnableFluidForces"] as? Boolean) ?: false
             } else {
-                (properties["CFrame"] as? CFrame)?.let { cframe = it }
-                ((properties["size"] as? Vec3) ?: (properties["Size"] as? Vec3))?.let {
+                (props["CFrame"] as? CFrame)?.let { cframe = it }
+                ((props["size"] as? Vec3) ?: (props["Size"] as? Vec3))?.let {
                     size = it
                     cachedBoundingRadius = it.length() * 0.5f
                 }
-                (properties["InitialSize"] as? Vec3)?.let { initialSize = it }
-                (properties["MeshId"] as? String
-                    ?: properties["MeshContent"] as? String
-                    ?: properties["AssetId"] as? String)?.let { meshId = it }
-                (properties["TextureID"] as? String
-                    ?: properties["TextureId"] as? String
-                    ?: properties["TextureContent"] as? String)?.let { textureId = it }
-                (properties["MeshData"] as? ByteArray ?: properties["MeshData2"] as? ByteArray)?.let { meshDataBytes = it }
-                (properties["ChildData"] as? ByteArray)?.let { childDataBytes = it }
-                (properties["PhysicsData"] as? ByteArray)?.let { physicsDataBytes = it }
-                cachedPhysicsHulls = null
+                (props["InitialSize"] as? Vec3)?.let { initialSize = it }
+                ((props["MeshId"] as? String) ?: (props["MeshContent"] as? String) ?: (props["AssetId"] as? String))
+                    ?.takeIf { it.isNotEmpty() }?.let { meshId = it }
+                ((props["TextureID"] as? String) ?: (props["TextureId"] as? String) ?: (props["TextureContent"] as? String))
+                    ?.takeIf { it.isNotEmpty() }?.let { textureId = it }
+                ((props["MeshData"] as? ByteArray) ?: (props["MeshData2"] as? ByteArray))?.let { meshDataBytes = it }
+                (props["ChildData"] as? ByteArray)?.let { childDataBytes = it }
+                (props["PhysicsData"] as? ByteArray)?.let { physicsDataBytes = it }
+                _meshTex?.cachedPhysicsHulls = null
             }
             if (className == "VehicleSeat") {
-                throttleFloat = (properties["ThrottleFloat"] as? Number)?.toFloat()
-                    ?: (properties["Throttle"] as? Number)?.toFloat() ?: 0f
-                steerFloat = (properties["SteerFloat"] as? Number)?.toFloat()
-                    ?: (properties["Steer"] as? Number)?.toFloat() ?: 0f
-                maxSpeed = (properties["MaxSpeed"] as? Number)?.toFloat()?.coerceIn(1f, 300f) ?: 25f
-                torque = (properties["Torque"] as? Number)?.toFloat()?.coerceIn(0.1f, 500f) ?: 10f
-                turnSpeed = (properties["TurnSpeed"] as? Number)?.toFloat()?.coerceIn(0.1f, 20f) ?: 1f
+                throttleFloat = (props["ThrottleFloat"] as? Number)?.toFloat()
+                    ?: (props["Throttle"] as? Number)?.toFloat() ?: 0f
+                steerFloat = (props["SteerFloat"] as? Number)?.toFloat()
+                    ?: (props["Steer"] as? Number)?.toFloat() ?: 0f
+                maxSpeed = (props["MaxSpeed"] as? Number)?.toFloat()?.coerceIn(1f, 300f) ?: 25f
+                torque = (props["Torque"] as? Number)?.toFloat()?.coerceIn(0.1f, 500f) ?: 10f
+                turnSpeed = (props["TurnSpeed"] as? Number)?.toFloat()?.coerceIn(0.1f, 20f) ?: 1f
             }
         } else if (isGuiElement) {
-            guiVisible = (properties["Visible"] as? Boolean) ?: true
-            guiEnabled = (properties["Enabled"] as? Boolean) ?: true
-            ignoreGuiInset = (properties["IgnoreGuiInset"] as? Boolean) ?: false
-            guiPosition = (properties["Position"] as? UDim2) ?: UDim2.ZERO
-            guiSize = (properties["Size"] as? UDim2) ?: when (className) {
+            val g = ensureGui()
+            val p = props ?: emptyMap()
+            g.guiVisible = (p["Visible"] as? Boolean) ?: true
+            g.guiEnabled = (p["Enabled"] as? Boolean) ?: true
+            g.ignoreGuiInset = (p["IgnoreGuiInset"] as? Boolean) ?: false
+            g.guiPosition = (p["Position"] as? UDim2) ?: UDim2.ZERO
+            g.guiSize = (p["Size"] as? UDim2) ?: when (className) {
                 "BillboardGui" -> UDim2(0f, 160, 0f, 44)
                 else -> UDim2(0f, 100, 0f, 100)
             }
-            anchorPoint = (properties["AnchorPoint"] as? Vec2) ?: Vec2.ZERO
-            backgroundColor = (properties["BackgroundColor3"] as? Color3) ?: Color3.WHITE
-            backgroundTransparency = (properties["BackgroundTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f)
+            g.anchorPoint = (p["AnchorPoint"] as? Vec2) ?: Vec2.ZERO
+            g.backgroundColor = (p["BackgroundColor3"] as? Color3) ?: Color3.WHITE
+            g.backgroundTransparency = (p["BackgroundTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f)
                 ?: if (className == "ImageLabel" || className == "ImageButton") 1f else 0f
-            borderSizePixel = (properties["BorderSizePixel"] as? Number)?.toInt() ?: 1
-            borderColor = (properties["BorderColor3"] as? Color3) ?: Color3.fromRgb(27, 42, 53)
-            zIndex = (properties["ZIndex"] as? Number)?.toInt() ?: 1
-            clipsDescendants = (properties["ClipsDescendants"] as? Boolean) ?: false
-            layoutOrder = (properties["LayoutOrder"] as? Number)?.toInt() ?: 0
-            labelText = (properties["Text"] as? String)
+            g.borderSizePixel = (p["BorderSizePixel"] as? Number)?.toInt() ?: 1
+            g.borderColor = (p["BorderColor3"] as? Color3) ?: GuiData.DEFAULT_BORDER_COLOR
+            g.zIndex = (p["ZIndex"] as? Number)?.toInt() ?: 1
+            g.clipsDescendants = (p["ClipsDescendants"] as? Boolean) ?: false
+            g.layoutOrder = (p["LayoutOrder"] as? Number)?.toInt() ?: 0
+            g.labelText = (p["Text"] as? String)
                 ?: if (className == "TextLabel" || className == "TextButton") name else ""
-            placeholderText = (properties["PlaceholderText"] as? String) ?: ""
-            placeholderColor = (properties["PlaceholderColor3"] as? Color3) ?: Color3.fromRgb(178, 178, 178)
-            clearTextOnFocus = (properties["ClearTextOnFocus"] as? Boolean) ?: true
-            textEditable = (properties["TextEditable"] as? Boolean) ?: true
-            textColor = (properties["TextColor3"] as? Color3) ?: Color3.fromRgb(27, 42, 53)
-            textSize = (properties["TextSize"] as? Number)?.toFloat()?.coerceIn(6f, 96f) ?: 14f
-            textTransparency = (properties["TextTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-            textScaled = (properties["TextScaled"] as? Boolean) ?: false
-            textWrapped = (properties["TextWrapped"] as? Boolean) ?: false
-            richText = (properties["RichText"] as? Boolean) ?: false
-            imageUrl = (properties["Image"] as? String) ?: (properties["ImageContent"] as? String) ?: ""
-            imageColor = (properties["ImageColor3"] as? Color3) ?: Color3.WHITE
-            imageTransparency = (properties["ImageTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-            imageScaleType = when (val st = properties["ScaleType"]) {
+            g.placeholderText = (p["PlaceholderText"] as? String) ?: ""
+            g.placeholderColor = (p["PlaceholderColor3"] as? Color3) ?: GuiData.DEFAULT_PLACEHOLDER_COLOR
+            g.clearTextOnFocus = (p["ClearTextOnFocus"] as? Boolean) ?: true
+            g.textEditable = (p["TextEditable"] as? Boolean) ?: true
+            g.textColor = (p["TextColor3"] as? Color3) ?: Color3.fromRgb(27, 42, 53)
+            g.textSize = (p["TextSize"] as? Number)?.toFloat()?.coerceIn(6f, 96f) ?: 14f
+            g.textTransparency = (p["TextTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+            g.textScaled = (p["TextScaled"] as? Boolean) ?: false
+            g.textWrapped = (p["TextWrapped"] as? Boolean) ?: false
+            g.richText = (p["RichText"] as? Boolean) ?: false
+            g.imageUrl = (p["Image"] as? String) ?: (p["ImageContent"] as? String) ?: ""
+            g.imageColor = (p["ImageColor3"] as? Color3) ?: Color3.WHITE
+            g.imageTransparency = (p["ImageTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+            g.imageScaleType = when (val st = p["ScaleType"]) {
                 is Number -> when (st.toInt()) {
                     1 -> "Slice"
                     2 -> "Tile"
@@ -1043,21 +860,21 @@ class RbxInstance(
                 is String -> st.substringAfterLast('.').ifBlank { "Stretch" }
                 else -> "Stretch"
             }
-            sliceCenter = (properties["SliceCenter"] as? RbxRect) ?: RbxRect()
-            sliceScale = (properties["SliceScale"] as? Number)?.toFloat()?.coerceIn(0.05f, 10f) ?: 1f
-            cornerRadius = (properties["CornerRadius"] as? UDim) ?: UDim(0f, 8)
-            strokeThickness = (properties["Thickness"] as? Number)?.toFloat()?.coerceIn(0.5f, 12f) ?: 1f
-            strokeColor = (properties["Color"] as? Color3) ?: Color3.BLACK
-            strokeTransparency = (properties["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-            applyStrokeMode = (properties["ApplyStrokeMode"]?.toString()) ?: "Contextual"
-            listPadding = (properties["Padding"] as? UDim) ?: UDim.ZERO
-            val fillDir = properties["FillDirection"]
-            fillDirectionVertical = when (fillDir) {
+            g.sliceCenter = (p["SliceCenter"] as? RbxRect) ?: GuiData.DEFAULT_SLICE_CENTER
+            g.sliceScale = (p["SliceScale"] as? Number)?.toFloat()?.coerceIn(0.05f, 10f) ?: 1f
+            g.cornerRadius = (p["CornerRadius"] as? UDim) ?: UDim(0f, 8)
+            g.strokeThickness = (p["Thickness"] as? Number)?.toFloat()?.coerceIn(0.5f, 12f) ?: 1f
+            g.strokeColor = (p["Color"] as? Color3) ?: Color3.BLACK
+            g.strokeTransparency = (p["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+            g.applyStrokeMode = (p["ApplyStrokeMode"]?.toString()) ?: "Contextual"
+            g.listPadding = (p["Padding"] as? UDim) ?: UDim.ZERO
+            val fillDir = p["FillDirection"]
+            g.fillDirectionVertical = when (fillDir) {
                 is Int -> fillDir != 0
                 is String -> !fillDir.equals("Horizontal", ignoreCase = true)
                 else -> true
             }
-            horizontalAlignment = when (val ha = properties["HorizontalAlignment"]) {
+            g.horizontalAlignment = when (val ha = p["HorizontalAlignment"]) {
                 is Int -> ha
                 is String -> when {
                     ha.equals("Center", ignoreCase = true) -> 0
@@ -1066,7 +883,7 @@ class RbxInstance(
                 }
                 else -> 1
             }
-            verticalAlignment = when (val va = properties["VerticalAlignment"]) {
+            g.verticalAlignment = when (val va = p["VerticalAlignment"]) {
                 is Int -> va
                 is String -> when {
                     va.equals("Center", ignoreCase = true) -> 0
@@ -1075,205 +892,219 @@ class RbxInstance(
                 }
                 else -> 1
             }
-            paddingTop = (properties["PaddingTop"] as? UDim) ?: UDim.ZERO
-            paddingBottom = (properties["PaddingBottom"] as? UDim) ?: UDim.ZERO
-            paddingLeft = (properties["PaddingLeft"] as? UDim) ?: UDim.ZERO
-            paddingRight = (properties["PaddingRight"] as? UDim) ?: UDim.ZERO
-            canvasSize = (properties["CanvasSize"] as? UDim2) ?: UDim2(0f, 0, 2f, 0)
-            canvasPosition = (properties["CanvasPosition"] as? Vec2) ?: Vec2.ZERO
-            scrollingEnabled = (properties["ScrollingEnabled"] as? Boolean) ?: true
-            scrollBarThickness = (properties["ScrollBarThickness"] as? Number)?.toInt() ?: 8
-            automaticCanvasSize = when (val acs = properties["AutomaticCanvasSize"] ?: properties["AutomaticSize"]) {
+            g.paddingTop = (p["PaddingTop"] as? UDim) ?: UDim.ZERO
+            g.paddingBottom = (p["PaddingBottom"] as? UDim) ?: UDim.ZERO
+            g.paddingLeft = (p["PaddingLeft"] as? UDim) ?: UDim.ZERO
+            g.paddingRight = (p["PaddingRight"] as? UDim) ?: UDim.ZERO
+            g.canvasSize = (p["CanvasSize"] as? UDim2) ?: GuiData.DEFAULT_CANVAS_SIZE
+            g.canvasPosition = (p["CanvasPosition"] as? Vec2) ?: Vec2.ZERO
+            g.scrollingEnabled = (p["ScrollingEnabled"] as? Boolean) ?: true
+            g.scrollBarThickness = (p["ScrollBarThickness"] as? Number)?.toInt() ?: 8
+            g.automaticCanvasSize = when (val acs = p["AutomaticCanvasSize"] ?: p["AutomaticSize"]) {
                 is Int -> when (acs) { 1 -> "X"; 2 -> "Y"; 3 -> "XY"; else -> "None" }
                 is String -> acs.ifBlank { "None" }
                 else -> "None"
             }
-            minSize = (properties["MinSize"] as? Vec2) ?: Vec2.ZERO
-            maxSize = (properties["MaxSize"] as? Vec2) ?: Vec2(100000f, 100000f)
-            flexMode = when (val fm = properties["FlexMode"]) {
+            g.minSize = (p["MinSize"] as? Vec2) ?: Vec2.ZERO
+            g.maxSize = (p["MaxSize"] as? Vec2) ?: GuiData.DEFAULT_MAX_SIZE
+            g.flexMode = when (val fm = p["FlexMode"]) {
                 is Int -> when (fm) { 1 -> "Fill"; 2 -> "Custom"; 3 -> "Shrink"; else -> "None" }
                 is String -> fm.ifBlank { "None" }
                 else -> "None"
             }
-            growRatio = (properties["GrowRatio"] as? Number)?.toFloat()?.coerceIn(0f, 20f) ?: 0f
-            shrinkRatio = (properties["ShrinkRatio"] as? Number)?.toFloat()?.coerceIn(0f, 20f) ?: 0f
-            aspectType = (properties["AspectType"]?.toString()) ?: "FitWithinMaxSize"
-            dominantAxis = (properties["DominantAxis"]?.toString()) ?: "Width"
-            currentCamera = properties["CurrentCamera"] as? RbxInstance
-            cellSize = (properties["CellSize"] as? UDim2) ?: UDim2(0f, 100, 0f, 100)
-            cellPadding = (properties["CellPadding"] as? UDim2) ?: UDim2(0f, 5, 0f, 5)
-            aspectRatio = (properties["AspectRatio"] as? Number)?.toFloat()?.coerceIn(0.05f, 20f) ?: 1f
-            uiScale = (properties["Scale"] as? Number)?.toFloat()?.coerceIn(0.05f, 10f) ?: 1f
-            gradientColors = when (val col = properties["Color"]) {
+            g.growRatio = (p["GrowRatio"] as? Number)?.toFloat()?.coerceIn(0f, 20f) ?: 0f
+            g.shrinkRatio = (p["ShrinkRatio"] as? Number)?.toFloat()?.coerceIn(0f, 20f) ?: 0f
+            g.aspectType = (p["AspectType"]?.toString()) ?: "FitWithinMaxSize"
+            g.dominantAxis = (p["DominantAxis"]?.toString()) ?: "Width"
+            g.currentCamera = p["CurrentCamera"] as? RbxInstance
+            g.cellSize = (p["CellSize"] as? UDim2) ?: GuiData.DEFAULT_GUI_SIZE
+            g.cellPadding = (p["CellPadding"] as? UDim2) ?: GuiData.DEFAULT_CELL_PADDING
+            g.aspectRatio = (p["AspectRatio"] as? Number)?.toFloat()?.coerceIn(0.05f, 20f) ?: 1f
+            g.uiScale = (p["Scale"] as? Number)?.toFloat()?.coerceIn(0.05f, 10f) ?: 1f
+            g.gradientColors = when (val col = p["Color"]) {
                 is ColorSequence -> col.keypoints
                 is Color3 -> listOf(ColorSequenceKeypoint(0f, col), ColorSequenceKeypoint(1f, col))
                 else -> emptyList()
             }
             if (className == "UIGradient") {
-                gradientRotation = (properties["Rotation"] as? Number)?.toFloat() ?: 0f
+                g.gradientRotation = (p["Rotation"] as? Number)?.toFloat() ?: 0f
             } else {
-                guiRotation = (properties["Rotation"] as? Number)?.toFloat() ?: 0f
+                g.guiRotation = (p["Rotation"] as? Number)?.toFloat() ?: 0f
             }
-            studsOffset = (properties["StudsOffset"] as? Vec3)
-                ?: (properties["StudsOffsetWorldSpace"] as? Vec3)
+            g.studsOffset = (p["StudsOffset"] as? Vec3)
+                ?: (p["StudsOffsetWorldSpace"] as? Vec3)
                 ?: Vec3(0f, 2.5f, 0f)
-            maxDistance = ((properties["MaxDistance"] as? Number)?.toFloat() ?: 120f).let {
+            g.maxDistance = ((p["MaxDistance"] as? Number)?.toFloat() ?: 120f).let {
                 if (it <= 0f) 1000f else it
             }
-            adornee = properties["Adornee"] as? RbxInstance
-            surfaceFace = NormalId.fromAny(properties["Face"])
-            surfaceCanvasSize = (properties["CanvasSize"] as? Vec2) ?: Vec2(800f, 600f)
-            groupColor = (properties["GroupColor3"] as? Color3) ?: Color3.WHITE
-            groupTransparency = (properties["GroupTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-            listWraps = (properties["Wraps"] as? Boolean) ?: false
-            dragEnabled = (properties["Enabled"] as? Boolean) ?: true
-            dragStyle = (properties["DragStyle"]?.toString()) ?: "TranslatePlane"
-        } else {
+            g.adornee = p["Adornee"] as? RbxInstance
+            g.surfaceFace = NormalId.fromAny(p["Face"])
+            g.surfaceCanvasSize = (p["CanvasSize"] as? Vec2) ?: GuiData.DEFAULT_SURFACE_CANVAS
+            g.groupColor = (p["GroupColor3"] as? Color3) ?: Color3.WHITE
+            g.groupTransparency = (p["GroupTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+            g.listWraps = (p["Wraps"] as? Boolean) ?: false
+            g.dragEnabled = (p["Enabled"] as? Boolean) ?: true
+            g.dragStyle = (p["DragStyle"]?.toString()) ?: "TranslatePlane"
+        } else if (props != null) {
             when (className) {
                 "Tool" -> {
-                    gripPos = (properties["GripPos"] as? Vec3)
-                        ?: (properties["Grip"] as? CFrame)?.position
+                    val sa = ensureScriptAnim()
+                    sa.gripPos = (props["GripPos"] as? Vec3)
+                        ?: (props["Grip"] as? CFrame)?.position
                         ?: Vec3.ZERO
-                    toolTip = (properties["ToolTip"] as? String) ?: ""
-                    canBeDropped = (properties["CanBeDropped"] as? Boolean) ?: true
-                    requiresHandle = (properties["RequiresHandle"] as? Boolean) ?: true
-                    textureId = (properties["TextureId"] as? String) ?: ""
+                    sa.toolTip = (props["ToolTip"] as? String) ?: ""
+                    sa.canBeDropped = (props["CanBeDropped"] as? Boolean) ?: true
+                    sa.requiresHandle = (props["RequiresHandle"] as? Boolean) ?: true
+                    (props["TextureId"] as? String)?.takeIf { it.isNotEmpty() }?.let { textureId = it }
                 }
                 "ProximityPrompt" -> {
-                    promptEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    actionText = (properties["ActionText"] as? String)?.ifBlank { "Interact" } ?: "Interact"
-                    objectText = (properties["ObjectText"] as? String) ?: ""
-                    holdDuration = (properties["HoldDuration"] as? Number)?.toFloat()?.coerceIn(0f, 10f) ?: 0f
-                    maxActivationDistance = (properties["MaxActivationDistance"] as? Number)?.toFloat()?.coerceIn(2f, 48f) ?: 12f
-                    keyboardKeyCode = (properties["KeyboardKeyCode"]?.toString()) ?: "E"
+                    val sa = ensureScriptAnim()
+                    sa.promptEnabled = (props["Enabled"] as? Boolean) ?: true
+                    sa.actionText = (props["ActionText"] as? String)?.ifBlank { "Interact" } ?: "Interact"
+                    sa.objectText = (props["ObjectText"] as? String) ?: ""
+                    sa.holdDuration = (props["HoldDuration"] as? Number)?.toFloat()?.coerceIn(0f, 10f) ?: 0f
+                    sa.maxActivationDistance = (props["MaxActivationDistance"] as? Number)?.toFloat()?.coerceIn(2f, 48f) ?: 12f
+                    sa.keyboardKeyCode = (props["KeyboardKeyCode"]?.toString()) ?: "E"
                 }
                 "ClickDetector" -> {
-                    clickMaxDistance = (properties["MaxActivationDistance"] as? Number)?.toFloat()?.coerceIn(2f, 128f) ?: 32f
+                    clickMaxDistance = (props["MaxActivationDistance"] as? Number)?.toFloat()?.coerceIn(2f, 128f) ?: 32f
                 }
                 "ParticleEmitter" -> {
-                    emitterEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    particleRate = (properties["Rate"] as? Number)?.toFloat()?.coerceIn(0f, 120f) ?: 18f
-                    particleSpeed = (properties["Speed"] as? NumberRange)?.mid()?.coerceIn(0f, 80f)
-                        ?: (properties["Speed"] as? Number)?.toFloat()?.coerceIn(0f, 80f)
+                    val ef = ensureEffect()
+                    ef.emitterEnabled = (props["Enabled"] as? Boolean) ?: true
+                    ef.particleRate = (props["Rate"] as? Number)?.toFloat()?.coerceIn(0f, 120f) ?: 18f
+                    ef.particleSpeed = (props["Speed"] as? NumberRange)?.mid()?.coerceIn(0f, 80f)
+                        ?: (props["Speed"] as? Number)?.toFloat()?.coerceIn(0f, 80f)
                         ?: 5f
-                    particleLifetime = (properties["Lifetime"] as? NumberRange)?.mid()?.coerceIn(0.1f, 15f)
-                        ?: (properties["Lifetime"] as? Number)?.toFloat()?.coerceIn(0.1f, 15f)
+                    ef.particleLifetime = (props["Lifetime"] as? NumberRange)?.mid()?.coerceIn(0.1f, 15f)
+                        ?: (props["Lifetime"] as? Number)?.toFloat()?.coerceIn(0.1f, 15f)
                         ?: 1.6f
-                    particleSize = (properties["Size"] as? NumberSequence)?.firstValue()?.coerceIn(0.1f, 12f)
-                        ?: (properties["Size"] as? Number)?.toFloat()?.coerceIn(0.1f, 12f)
+                    ef.particleSize = (props["Size"] as? NumberSequence)?.firstValue()?.coerceIn(0.1f, 12f)
+                        ?: (props["Size"] as? Number)?.toFloat()?.coerceIn(0.1f, 12f)
                         ?: 1f
-                    particleColor = (properties["Color"] as? ColorSequence)?.firstColor()
-                        ?: (properties["Color"] as? Color3)
+                    ef.particleColor = (props["Color"] as? ColorSequence)?.firstColor()
+                        ?: (props["Color"] as? Color3)
                         ?: Color3.WHITE
-                    particleLightEmission = (properties["LightEmission"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.6f
-                    particleSpreadDeg = (properties["SpreadAngle"] as? Vec2)?.x
-                        ?: (properties["SpreadAngle"] as? Number)?.toFloat()
+                    ef.particleLightEmission = (props["LightEmission"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.6f
+                    ef.particleSpreadDeg = (props["SpreadAngle"] as? Vec2)?.x
+                        ?: (props["SpreadAngle"] as? Number)?.toFloat()
                         ?: 24f
-                    textureId = (properties["Texture"] as? String) ?: ""
+                    (props["Texture"] as? String)?.takeIf { it.isNotEmpty() }?.let { textureId = it }
                 }
                 "ColorCorrectionEffect" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    ccBrightness = (properties["Brightness"] as? Number)?.toFloat()?.coerceIn(-1f, 1f) ?: 0f
-                    ccContrast = (properties["Contrast"] as? Number)?.toFloat()?.coerceIn(-1f, 1f) ?: 0f
-                    ccSaturation = (properties["Saturation"] as? Number)?.toFloat()?.coerceIn(-1f, 1f) ?: 0f
-                    ccTintColor = (properties["TintColor"] as? Color3) ?: Color3.WHITE
+                    val ef = ensureEffect()
+                    ef.lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    ef.ccBrightness = (props["Brightness"] as? Number)?.toFloat()?.coerceIn(-1f, 1f) ?: 0f
+                    ef.ccContrast = (props["Contrast"] as? Number)?.toFloat()?.coerceIn(-1f, 1f) ?: 0f
+                    ef.ccSaturation = (props["Saturation"] as? Number)?.toFloat()?.coerceIn(-1f, 1f) ?: 0f
+                    ef.ccTintColor = (props["TintColor"] as? Color3) ?: Color3.WHITE
                 }
                 "BloomEffect" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    lightBrightness = (properties["Intensity"] as? Number)?.toFloat()?.coerceIn(0f, 2f) ?: 0.4f
+                    val ef = ensureEffect()
+                    ef.lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    ef.lightBrightness = (props["Intensity"] as? Number)?.toFloat()?.coerceIn(0f, 2f) ?: 0.4f
                 }
                 "BlurEffect" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    blurSize = (properties["Size"] as? Number)?.toFloat()?.coerceIn(0f, 32f) ?: 8f
+                    val ef = ensureEffect()
+                    ef.lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    ef.blurSize = (props["Size"] as? Number)?.toFloat()?.coerceIn(0f, 32f) ?: 8f
                 }
                 "SunRaysEffect" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    sunRaysIntensity = (properties["Intensity"] as? Number)?.toFloat()?.coerceIn(0f, 2f) ?: 0.25f
-                    sunRaysSpread = (properties["Spread"] as? Number)?.toFloat()?.coerceIn(0.05f, 1f) ?: 0.5f
+                    val ef = ensureEffect()
+                    ef.lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    ef.sunRaysIntensity = (props["Intensity"] as? Number)?.toFloat()?.coerceIn(0f, 2f) ?: 0.25f
+                    ef.sunRaysSpread = (props["Spread"] as? Number)?.toFloat()?.coerceIn(0.05f, 1f) ?: 0.5f
                 }
                 "Sky" -> {
-                    skyBk = (properties["SkyboxBk"] as? String) ?: ""
-                    skyDn = (properties["SkyboxDn"] as? String) ?: ""
-                    skyFt = (properties["SkyboxFt"] as? String) ?: ""
-                    skyLf = (properties["SkyboxLf"] as? String) ?: ""
-                    skyRt = (properties["SkyboxRt"] as? String) ?: ""
-                    skyUp = (properties["SkyboxUp"] as? String) ?: ""
+                    val ef = ensureEffect()
+                    ef.skyBk = (props["SkyboxBk"] as? String) ?: ""
+                    ef.skyDn = (props["SkyboxDn"] as? String) ?: ""
+                    ef.skyFt = (props["SkyboxFt"] as? String) ?: ""
+                    ef.skyLf = (props["SkyboxLf"] as? String) ?: ""
+                    ef.skyRt = (props["SkyboxRt"] as? String) ?: ""
+                    ef.skyUp = (props["SkyboxUp"] as? String) ?: ""
                 }
                 "Atmosphere" -> {
-                    atmoDensity = (properties["Density"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.3f
-                    atmoOffset = (properties["Offset"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.25f
-                    atmoColor = (properties["Color"] as? Color3) ?: Color3.fromRgb(199, 199, 199)
-                    atmoDecay = (properties["Decay"] as? Color3) ?: Color3.fromRgb(106, 112, 125)
-                    atmoGlare = (properties["Glare"] as? Number)?.toFloat()?.coerceIn(0f, 10f) ?: 0f
-                    atmoHaze = (properties["Haze"] as? Number)?.toFloat()?.coerceIn(0f, 10f) ?: 0f
+                    val ef = ensureEffect()
+                    ef.atmoDensity = (props["Density"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.3f
+                    ef.atmoOffset = (props["Offset"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.25f
+                    ef.atmoColor = (props["Color"] as? Color3) ?: EffectData.DEFAULT_ATMO_COLOR
+                    ef.atmoDecay = (props["Decay"] as? Color3) ?: EffectData.DEFAULT_ATMO_DECAY
+                    ef.atmoGlare = (props["Glare"] as? Number)?.toFloat()?.coerceIn(0f, 10f) ?: 0f
+                    ef.atmoHaze = (props["Haze"] as? Number)?.toFloat()?.coerceIn(0f, 10f) ?: 0f
                 }
                 "Clouds" -> {
-                    cloudsEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    cloudsCover = (properties["Cover"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
-                    cloudsDensity = (properties["Density"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.7f
-                    cloudsColor = (properties["Color"] as? Color3) ?: Color3.WHITE
+                    val ef = ensureEffect()
+                    ef.cloudsEnabled = (props["Enabled"] as? Boolean) ?: true
+                    ef.cloudsCover = (props["Cover"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
+                    ef.cloudsDensity = (props["Density"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.7f
+                    ef.cloudsColor = (props["Color"] as? Color3) ?: Color3.WHITE
                 }
                 "PointLight", "SpotLight", "SurfaceLight" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    lightColor = (properties["Color"] as? Color3) ?: Color3(1f, 1f, 1f)
-                    lightBrightness = (properties["Brightness"] as? Number)?.toFloat() ?: 1f
-                    lightRange = (properties["Range"] as? Number)?.toFloat() ?: 16f
-                    lightAngle = (properties["Angle"] as? Number)?.toFloat() ?: 90f
-                    lightFace = NormalId.fromAny(properties["Face"])
+                    val ef = ensureEffect()
+                    ef.lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    ef.lightColor = (props["Color"] as? Color3) ?: Color3.WHITE
+                    ef.lightBrightness = (props["Brightness"] as? Number)?.toFloat() ?: 1f
+                    ef.lightRange = (props["Range"] as? Number)?.toFloat() ?: 16f
+                    ef.lightAngle = (props["Angle"] as? Number)?.toFloat() ?: 90f
+                    ef.lightFace = NormalId.fromAny(props["Face"])
                 }
                 "Beam" -> {
-                    emitterEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    attachment0 = properties["Attachment0"] as? RbxInstance
-                    attachment1 = properties["Attachment1"] as? RbxInstance
-                    beamWidth0 = (properties["Width0"] as? Number)?.toFloat()?.coerceIn(0.05f, 32f) ?: 1f
-                    beamWidth1 = (properties["Width1"] as? Number)?.toFloat()?.coerceIn(0.05f, 32f) ?: 1f
-                    beamCurveSize0 = (properties["CurveSize0"] as? Number)?.toFloat() ?: 0f
-                    beamCurveSize1 = (properties["CurveSize1"] as? Number)?.toFloat() ?: 0f
-                    beamTextureSpeed = (properties["TextureSpeed"] as? Number)?.toFloat() ?: 1f
-                    particleColor = (properties["Color"] as? ColorSequence)?.firstColor()
-                        ?: (properties["Color"] as? Color3) ?: Color3.WHITE
-                    particleLightEmission = (properties["LightEmission"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.6f
-                    transparency = (properties["Transparency"] as? NumberSequence)?.firstValue()?.coerceIn(0f, 1f)
-                        ?: (properties["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-                    textureId = (properties["Texture"] as? String) ?: ""
+                    val ef = ensureEffect()
+                    ef.emitterEnabled = (props["Enabled"] as? Boolean) ?: true
+                    attachment0 = props["Attachment0"] as? RbxInstance
+                    attachment1 = props["Attachment1"] as? RbxInstance
+                    ef.beamWidth0 = (props["Width0"] as? Number)?.toFloat()?.coerceIn(0.05f, 32f) ?: 1f
+                    ef.beamWidth1 = (props["Width1"] as? Number)?.toFloat()?.coerceIn(0.05f, 32f) ?: 1f
+                    ef.beamCurveSize0 = (props["CurveSize0"] as? Number)?.toFloat() ?: 0f
+                    ef.beamCurveSize1 = (props["CurveSize1"] as? Number)?.toFloat() ?: 0f
+                    ef.beamTextureSpeed = (props["TextureSpeed"] as? Number)?.toFloat() ?: 1f
+                    ef.particleColor = (props["Color"] as? ColorSequence)?.firstColor()
+                        ?: (props["Color"] as? Color3) ?: Color3.WHITE
+                    ef.particleLightEmission = (props["LightEmission"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.6f
+                    transparency = (props["Transparency"] as? NumberSequence)?.firstValue()?.coerceIn(0f, 1f)
+                        ?: (props["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+                    (props["Texture"] as? String)?.takeIf { it.isNotEmpty() }?.let { textureId = it }
                 }
                 "Trail" -> {
-                    emitterEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    attachment0 = properties["Attachment0"] as? RbxInstance
-                    attachment1 = properties["Attachment1"] as? RbxInstance
-                    particleLifetime = (properties["Lifetime"] as? NumberRange)?.mid()?.coerceIn(0.05f, 10f)
-                        ?: (properties["Lifetime"] as? Number)?.toFloat()?.coerceIn(0.05f, 10f) ?: 1.2f
-                    trailMinLength = (properties["MinLength"] as? Number)?.toFloat()?.coerceIn(0.05f, 5f) ?: 0.2f
-                    particleColor = (properties["Color"] as? ColorSequence)?.firstColor()
-                        ?: (properties["Color"] as? Color3) ?: Color3.WHITE
-                    particleLightEmission = (properties["LightEmission"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
-                    transparency = (properties["Transparency"] as? NumberSequence)?.firstValue()?.coerceIn(0f, 1f)
-                        ?: (properties["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-                    textureId = (properties["Texture"] as? String) ?: ""
+                    val ef = ensureEffect()
+                    ef.emitterEnabled = (props["Enabled"] as? Boolean) ?: true
+                    attachment0 = props["Attachment0"] as? RbxInstance
+                    attachment1 = props["Attachment1"] as? RbxInstance
+                    ef.particleLifetime = (props["Lifetime"] as? NumberRange)?.mid()?.coerceIn(0.05f, 10f)
+                        ?: (props["Lifetime"] as? Number)?.toFloat()?.coerceIn(0.05f, 10f) ?: 1.2f
+                    ef.trailMinLength = (props["MinLength"] as? Number)?.toFloat()?.coerceIn(0.05f, 5f) ?: 0.2f
+                    ef.particleColor = (props["Color"] as? ColorSequence)?.firstColor()
+                        ?: (props["Color"] as? Color3) ?: Color3.WHITE
+                    ef.particleLightEmission = (props["LightEmission"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
+                    transparency = (props["Transparency"] as? NumberSequence)?.firstValue()?.coerceIn(0f, 1f)
+                        ?: (props["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+                    (props["Texture"] as? String)?.takeIf { it.isNotEmpty() }?.let { textureId = it }
                 }
                 "Highlight" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    adornee = properties["Adornee"] as? RbxInstance
-                    highlightFillColor = (properties["FillColor"] as? Color3) ?: Color3(1f, 0f, 0f)
-                    highlightOutlineColor = (properties["OutlineColor"] as? Color3) ?: Color3.WHITE
-                    highlightFillTransparency = (properties["FillTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
-                    highlightOutlineTransparency = (properties["OutlineTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-                    val dm = properties["DepthMode"]
-                    highlightAlwaysOnTop = when (dm) {
+                    val ef = ensureEffect()
+                    ef.lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    (props["Adornee"] as? RbxInstance)?.let { adornee = it }
+                    ef.highlightFillColor = (props["FillColor"] as? Color3) ?: EffectData.DEFAULT_HIGHLIGHT_FILL
+                    ef.highlightOutlineColor = (props["OutlineColor"] as? Color3) ?: Color3.WHITE
+                    ef.highlightFillTransparency = (props["FillTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
+                    ef.highlightOutlineTransparency = (props["OutlineTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+                    val dm = props["DepthMode"]
+                    ef.highlightAlwaysOnTop = when (dm) {
                         is Number -> dm.toInt() != 1
                         is String -> !dm.contains("Occluded", ignoreCase = true)
                         else -> true
                     }
                 }
                 "Attachment", "Bone" -> {
-                    cframe = (properties["CFrame"] as? CFrame)
-                        ?: (properties["Position"] as? Vec3)?.let { CFrame.fromTranslation(it.x, it.y, it.z) }
+                    cframe = (props["CFrame"] as? CFrame)
+                        ?: (props["Position"] as? Vec3)?.let { CFrame.fromTranslation(it.x, it.y, it.z) }
                         ?: CFrame.IDENTITY
-                    motorTransform = (properties["Transform"] as? CFrame) ?: CFrame.IDENTITY
+                    (props["Transform"] as? CFrame)?.let { motorTransform = it }
                 }
                 "Camera" -> {
-                    cframe = (properties["CFrame"] as? CFrame) ?: CFrame.IDENTITY
-                    lightAngle = (properties["FieldOfView"] as? Number)?.toFloat()?.coerceIn(10f, 120f) ?: 70f
+                    cframe = (props["CFrame"] as? CFrame) ?: CFrame.IDENTITY
+                    lightAngle = (props["FieldOfView"] as? Number)?.toFloat()?.coerceIn(10f, 120f) ?: 70f
                 }
                 "WeldConstraint", "Weld", "ManualWeld", "Glue", "Snap", "Motor6D", "Rotate", "HingeConstraint", "RopeConstraint", "SpringConstraint",
                 "BallSocketConstraint", "PrismaticConstraint", "CylindricalConstraint",
@@ -1282,200 +1113,220 @@ class RbxInstance(
                 "AlignPosition", "AlignOrientation", "LinearVelocity", "BodyVelocity", "BodyForce",
                 "BodyGyro", "BodyPosition", "BodyAngularVelocity",
                 "VectorForce", "Torque", "AngularVelocity" -> {
-                    constraintEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    part0 = properties["Part0"] as? RbxInstance
-                    part1 = properties["Part1"] as? RbxInstance
-                    attachment0 = properties["Attachment0"] as? RbxInstance
-                    attachment1 = properties["Attachment1"] as? RbxInstance
-                    c0 = (properties["C0"] as? CFrame) ?: CFrame.IDENTITY
-                    c1 = (properties["C1"] as? CFrame) ?: CFrame.IDENTITY
-                    motorTransform = (properties["Transform"] as? CFrame) ?: CFrame.IDENTITY
-                    desiredAngle = (properties["DesiredAngle"] as? Number)?.toFloat() ?: 0f
-                    currentAngle = (properties["CurrentAngle"] as? Number)?.toFloat() ?: 0f
-                    actuatorType = (properties["ActuatorType"]?.toString()) ?: "None"
-                    angularVelocityScalar = (properties["AngularVelocity"] as? Number)?.toFloat() ?: 0f
-                    angularVelocityVec = (properties["AngularVelocity"] as? Vec3) ?: Vec3.ZERO
-                    motorMaxTorque = (properties["MotorMaxTorque"] as? Number)?.toFloat()
-                        ?: (properties["MaxTorque"] as? Number)?.toFloat() ?: 10000f
-                    ropeLength = (properties["Length"] as? Number)?.toFloat()?.coerceAtLeast(0.1f) ?: 10f
-                    springStiffness = (properties["P"] as? Number)?.toFloat()
-                        ?: (properties["Stiffness"] as? Number)?.toFloat()
+                    val c = ensureConstraint()
+                    c.constraintEnabled = (props["Enabled"] as? Boolean) ?: true
+                    c.part0 = props["Part0"] as? RbxInstance
+                    c.part1 = props["Part1"] as? RbxInstance
+                    c.attachment0 = props["Attachment0"] as? RbxInstance
+                    c.attachment1 = props["Attachment1"] as? RbxInstance
+                    c.c0 = (props["C0"] as? CFrame) ?: CFrame.IDENTITY
+                    c.c1 = (props["C1"] as? CFrame) ?: CFrame.IDENTITY
+                    c.motorTransform = (props["Transform"] as? CFrame) ?: CFrame.IDENTITY
+                    c.desiredAngle = (props["DesiredAngle"] as? Number)?.toFloat() ?: 0f
+                    c.currentAngle = (props["CurrentAngle"] as? Number)?.toFloat() ?: 0f
+                    c.actuatorType = (props["ActuatorType"]?.toString()) ?: "None"
+                    c.angularVelocityScalar = (props["AngularVelocity"] as? Number)?.toFloat() ?: 0f
+                    c.angularVelocityVec = (props["AngularVelocity"] as? Vec3) ?: Vec3.ZERO
+                    c.motorMaxTorque = (props["MotorMaxTorque"] as? Number)?.toFloat()
+                        ?: (props["MaxTorque"] as? Number)?.toFloat() ?: 10000f
+                    c.ropeLength = (props["Length"] as? Number)?.toFloat()?.coerceAtLeast(0.1f) ?: 10f
+                    c.springStiffness = (props["P"] as? Number)?.toFloat()
+                        ?: (props["Stiffness"] as? Number)?.toFloat()
                         ?: when (className) {
                             "BodyGyro" -> 3000f
                             "BodyPosition" -> 10000f
                             "BodyAngularVelocity" -> 1250f
                             else -> 180f
                         }
-                    springDamping = (properties["D"] as? Number)?.toFloat()
-                        ?: (properties["Damping"] as? Number)?.toFloat()
+                    c.springDamping = (props["D"] as? Number)?.toFloat()
+                        ?: (props["Damping"] as? Number)?.toFloat()
                         ?: when (className) {
                             "BodyGyro" -> 500f
                             "BodyPosition" -> 1250f
                             else -> 14f
                         }
-                    springFreeLength = (properties["FreeLength"] as? Number)?.toFloat()?.coerceAtLeast(0.1f) ?: 6f
-                    maxForce = if (className == "BodyGyro" || className == "BodyAngularVelocity") {
-                        (properties["MaxTorque"] as? Vec3)
-                            ?: (properties["maxTorque"] as? Vec3)
-                            ?: (properties["MaxTorque"] as? Number)?.toFloat()?.let { Vec3(it, it, it) }
-                            ?: if (className == "BodyGyro") Vec3(400000f, 0f, 400000f) else Vec3(4000f, 4000f, 4000f)
+                    c.springFreeLength = (props["FreeLength"] as? Number)?.toFloat()?.coerceAtLeast(0.1f) ?: 6f
+                    c.maxForce = if (className == "BodyGyro" || className == "BodyAngularVelocity") {
+                        (props["MaxTorque"] as? Vec3)
+                            ?: (props["maxTorque"] as? Vec3)
+                            ?: (props["MaxTorque"] as? Number)?.toFloat()?.let { Vec3(it, it, it) }
+                            ?: if (className == "BodyGyro") Vec3(400000f, 0f, 400000f) else ConstraintData.DEFAULT_MAX_FORCE
                     } else {
-                        (properties["MaxForce"] as? Vec3)
-                            ?: (properties["maxForce"] as? Vec3)
-                            ?: (properties["MaxForce"] as? Number)?.toFloat()?.let { Vec3(it, it, it) }
-                            ?: Vec3(4000f, 4000f, 4000f)
+                        (props["MaxForce"] as? Vec3)
+                            ?: (props["maxForce"] as? Vec3)
+                            ?: (props["MaxForce"] as? Number)?.toFloat()?.let { Vec3(it, it, it) }
+                            ?: ConstraintData.DEFAULT_MAX_FORCE
                     }
-                    moverVelocity = (properties["VectorVelocity"] as? Vec3)
-                        ?: (properties["Velocity"] as? Vec3)
-                        ?: (properties["velocity"] as? Vec3)
+                    c.moverVelocity = (props["VectorVelocity"] as? Vec3)
+                        ?: (props["Velocity"] as? Vec3)
+                        ?: (props["velocity"] as? Vec3)
                         ?: Vec3.ZERO
-                    moverForce = (properties["Force"] as? Vec3) ?: (properties["force"] as? Vec3) ?: Vec3.ZERO
-                    forceVec = (properties["Force"] as? Vec3) ?: Vec3.ZERO
-                    torqueVec = (properties["Torque"] as? Vec3) ?: Vec3.ZERO
-                    moverTargetPos = (properties["Position"] as? Vec3) ?: (properties["position"] as? Vec3) ?: Vec3.ZERO
-                    moverTargetCFrame = (properties["CFrame"] as? CFrame) ?: (properties["cframe"] as? CFrame) ?: CFrame.IDENTITY
-                    responsiveness = (properties["Responsiveness"] as? Number)?.toFloat()?.coerceIn(1f, 200f) ?: 10f
-                    limitsEnabled = (properties["LimitsEnabled"] as? Boolean) ?: false
-                    upperAngle = (properties["UpperAngle"] as? Number)?.toFloat() ?: 45f
-                    lowerAngle = (properties["LowerAngle"] as? Number)?.toFloat() ?: -45f
-                    upperLimit = (properties["UpperLimit"] as? Number)?.toFloat() ?: 10f
-                    lowerLimit = (properties["LowerLimit"] as? Number)?.toFloat() ?: -10f
-                    motorMaxAcceleration = (properties["MotorMaxAcceleration"] as? Number)?.toFloat() ?: 100f
-                    targetPosition = (properties["TargetPosition"] as? Number)?.toFloat() ?: 0f
-                    targetAngle = (properties["TargetAngle"] as? Number)?.toFloat() ?: 0f
-                    servoMaxTorque = (properties["ServoMaxTorque"] as? Number)?.toFloat() ?: 10000f
-                    maxVelocity = (properties["MaxVelocity"] as? Number)?.toFloat()
+                    c.moverForce = (props["Force"] as? Vec3) ?: (props["force"] as? Vec3) ?: Vec3.ZERO
+                    c.forceVec = (props["Force"] as? Vec3) ?: Vec3.ZERO
+                    c.torqueVec = (props["Torque"] as? Vec3) ?: Vec3.ZERO
+                    c.moverTargetPos = (props["Position"] as? Vec3) ?: (props["position"] as? Vec3) ?: Vec3.ZERO
+                    c.moverTargetCFrame = (props["CFrame"] as? CFrame) ?: (props["cframe"] as? CFrame) ?: CFrame.IDENTITY
+                    c.responsiveness = (props["Responsiveness"] as? Number)?.toFloat()?.coerceIn(1f, 200f) ?: 10f
+                    c.limitsEnabled = (props["LimitsEnabled"] as? Boolean) ?: false
+                    c.upperAngle = (props["UpperAngle"] as? Number)?.toFloat() ?: 45f
+                    c.lowerAngle = (props["LowerAngle"] as? Number)?.toFloat() ?: -45f
+                    c.upperLimit = (props["UpperLimit"] as? Number)?.toFloat() ?: 10f
+                    c.lowerLimit = (props["LowerLimit"] as? Number)?.toFloat() ?: -10f
+                    c.motorMaxAcceleration = (props["MotorMaxAcceleration"] as? Number)?.toFloat() ?: 100f
+                    c.targetPosition = (props["TargetPosition"] as? Number)?.toFloat() ?: 0f
+                    c.targetAngle = (props["TargetAngle"] as? Number)?.toFloat() ?: 0f
+                    c.servoMaxTorque = (props["ServoMaxTorque"] as? Number)?.toFloat() ?: 10000f
+                    c.maxVelocity = (props["MaxVelocity"] as? Number)?.toFloat()
                         ?: if (className == "Motor6D" || className == "Rotate") 0.1f else 100f
-                    maxAngularVelocity = (properties["MaxAngularVelocity"] as? Number)?.toFloat() ?: 50f
-                    relativeTo = (properties["RelativeTo"]?.toString()) ?: "Attachment0"
-                    applyAtCenterOfMass = (properties["ApplyAtCenterOfMass"] as? Boolean) ?: true
-                    alignOneAttachment = (properties["Mode"]?.toString()?.equals("TwoAttachment", ignoreCase = true) != true) &&
-                        (properties["Mode"] != 1)
-                    rigidityEnabled = (properties["RigidityEnabled"] as? Boolean) ?: false
-                    velocityConstraintMode = (properties["VelocityConstraintMode"]?.toString()) ?: "Vector"
-                    lineDirection = (properties["LineDirection"] as? Vec3) ?: Vec3(1f, 0f, 0f)
-                    planeTangent = (properties["PrimaryTangentAxis"] as? Vec3) ?: Vec3(1f, 0f, 0f)
-                    planeBinormal = (properties["SecondaryTangentAxis"] as? Vec3) ?: Vec3(0f, 0f, 1f)
-                    lineForceMagnitude = (properties["Magnitude"] as? Number)?.toFloat() ?: 0f
-                    inverseSquareLaw = (properties["InverseSquareLaw"] as? Boolean) ?: false
-                    restAngle = (properties["RestAngle"] as? Number)?.toFloat() ?: 0f
-                    torsionStiffness = (properties["Stiffness"] as? Number)?.toFloat() ?: 100f
-                    torsionDamping = (properties["Damping"] as? Number)?.toFloat() ?: 10f
+                    c.maxAngularVelocity = (props["MaxAngularVelocity"] as? Number)?.toFloat() ?: 50f
+                    c.relativeTo = (props["RelativeTo"]?.toString()) ?: "Attachment0"
+                    c.applyAtCenterOfMass = (props["ApplyAtCenterOfMass"] as? Boolean) ?: true
+                    c.alignOneAttachment = (props["Mode"]?.toString()?.equals("TwoAttachment", ignoreCase = true) != true) &&
+                        (props["Mode"] != 1)
+                    c.rigidityEnabled = (props["RigidityEnabled"] as? Boolean) ?: false
+                    c.velocityConstraintMode = (props["VelocityConstraintMode"]?.toString()) ?: "Vector"
+                    c.lineDirection = (props["LineDirection"] as? Vec3) ?: ConstraintData.UNIT_X
+                    c.planeTangent = (props["PrimaryTangentAxis"] as? Vec3) ?: ConstraintData.UNIT_X
+                    c.planeBinormal = (props["SecondaryTangentAxis"] as? Vec3) ?: ConstraintData.UNIT_Z
+                    c.lineForceMagnitude = (props["Magnitude"] as? Number)?.toFloat() ?: 0f
+                    c.inverseSquareLaw = (props["InverseSquareLaw"] as? Boolean) ?: false
+                    c.restAngle = (props["RestAngle"] as? Number)?.toFloat() ?: 0f
+                    c.torsionStiffness = (props["Stiffness"] as? Number)?.toFloat() ?: 100f
+                    c.torsionDamping = (props["Damping"] as? Number)?.toFloat() ?: 10f
                 }
                 "Explosion" -> {
-                    moverTargetPos = (properties["Position"] as? Vec3) ?: Vec3.ZERO
-                    lightRange = (properties["BlastRadius"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 4f
-                    motorMaxTorque = (properties["BlastPressure"] as? Number)?.toFloat() ?: 500000f
-                    guiVisible = (properties["Visible"] as? Boolean) ?: true
+                    moverTargetPos = (props["Position"] as? Vec3) ?: Vec3.ZERO
+                    lightRange = (props["BlastRadius"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 4f
+                    motorMaxTorque = (props["BlastPressure"] as? Number)?.toFloat() ?: 500000f
+                    guiVisible = (props["Visible"] as? Boolean) ?: true
                 }
                 "Smoke" -> {
-                    emitterEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    particleColor = (properties["Color"] as? Color3) ?: Color3.WHITE
-                    particleSize = (properties["Size"] as? Number)?.toFloat()?.coerceIn(0.1f, 100f) ?: 1f
+                    val ef = ensureEffect()
+                    ef.emitterEnabled = (props["Enabled"] as? Boolean) ?: true
+                    ef.particleColor = (props["Color"] as? Color3) ?: Color3.WHITE
+                    ef.particleSize = (props["Size"] as? Number)?.toFloat()?.coerceIn(0.1f, 100f) ?: 1f
                 }
                 "IKControl" -> {
-                    constraintEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    ikType = (properties["Type"]?.toString()) ?: "Transform"
-                    ikEndEffector = properties["EndEffector"] as? RbxInstance
-                    ikChainRoot = properties["ChainRoot"] as? RbxInstance
-                    ikTarget = properties["Target"] as? RbxInstance
-                    ikPole = properties["Pole"] as? RbxInstance
-                    ikWeight = (properties["Weight"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 1f
+                    val c = ensureConstraint()
+                    c.constraintEnabled = (props["Enabled"] as? Boolean) ?: true
+                    c.ikType = (props["Type"]?.toString()) ?: "Transform"
+                    c.ikEndEffector = props["EndEffector"] as? RbxInstance
+                    c.ikChainRoot = props["ChainRoot"] as? RbxInstance
+                    c.ikTarget = props["Target"] as? RbxInstance
+                    c.ikPole = props["Pole"] as? RbxInstance
+                    c.ikWeight = (props["Weight"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 1f
                 }
                 "WrapLayer", "WrapTarget" -> {
-                    wrapOrder = (properties["Order"] as? Number)?.toInt() ?: 1
-                    wrapPuffiness = (properties["Puffiness"] as? Number)?.toFloat()?.coerceIn(0.5f, 3f) ?: 1f
+                    val c = ensureConstraint()
+                    c.wrapOrder = (props["Order"] as? Number)?.toInt() ?: 1
+                    c.wrapPuffiness = (props["Puffiness"] as? Number)?.toFloat()?.coerceIn(0.5f, 3f) ?: 1f
                 }
                 "Animation" -> {
-                    animationId = (properties["AnimationId"] as? String) ?: ""
+                    (props["AnimationId"] as? String)?.takeIf { it.isNotEmpty() }?.let { animationId = it }
                 }
                 "KeyframeSequence" -> {
-                    animLoop = (properties["Loop"] as? Boolean) ?: true
-                    animPriority = (properties["Priority"] as? Number)?.toInt() ?: 2
+                    val sa = ensureScriptAnim()
+                    sa.animLoop = (props["Loop"] as? Boolean) ?: true
+                    sa.animPriority = (props["Priority"] as? Number)?.toInt() ?: 2
                 }
                 "Keyframe" -> {
-                    keyframeTime = (properties["Time"] as? Number)?.toFloat()?.coerceAtLeast(0f) ?: 0f
+                    (props["Time"] as? Number)?.toFloat()?.coerceAtLeast(0f)?.let { if (it != 0f) keyframeTime = it }
                 }
                 "Pose" -> {
-                    cframe = (properties["CFrame"] as? CFrame) ?: CFrame.IDENTITY
-                    poseWeight = (properties["Weight"] as? Number)?.toFloat()?.coerceIn(0f, 10f) ?: 1f
-                    poseEasingStyle = EasingStyle.fromAny(properties["EasingStyle"])
-                    poseEasingDirection = EasingDirection.fromAny(properties["EasingDirection"])
+                    cframe = (props["CFrame"] as? CFrame) ?: CFrame.IDENTITY
+                    val w = (props["Weight"] as? Number)?.toFloat()?.coerceIn(0f, 10f) ?: 1f
+                    val es = EasingStyle.fromAny(props["EasingStyle"])
+                    val ed = EasingDirection.fromAny(props["EasingDirection"])
+                    if (w != 1f || es != EasingStyle.Linear || ed != EasingDirection.Out) {
+                        val sa = ensureScriptAnim()
+                        sa.poseWeight = w
+                        sa.poseEasingStyle = es
+                        sa.poseEasingDirection = ed
+                    }
                 }
                 "NumberPose" -> {
-                    valueData = (properties["Value"] as? Number)?.toFloat() ?: 0f
+                    valueData = (props["Value"] as? Number)?.toFloat() ?: 0f
                 }
                 "KeyframeMarker" -> {
-                    markerValue = (properties["Value"] as? String) ?: ""
+                    (props["Value"] as? String)?.takeIf { it.isNotEmpty() }?.let { markerValue = it }
                 }
                 "DepthOfFieldEffect" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    dofFocusDistance = (properties["FocusDistance"] as? Number)?.toFloat()?.coerceAtLeast(1f) ?: 24f
-                    dofInFocusRadius = (properties["InFocusRadius"] as? Number)?.toFloat()?.coerceAtLeast(1f) ?: 16f
-                    dofFarIntensity = (properties["FarIntensity"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.25f
-                    dofNearIntensity = (properties["NearIntensity"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.1f
+                    val ef = ensureEffect()
+                    ef.lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    ef.dofFocusDistance = (props["FocusDistance"] as? Number)?.toFloat()?.coerceAtLeast(1f) ?: 24f
+                    ef.dofInFocusRadius = (props["InFocusRadius"] as? Number)?.toFloat()?.coerceAtLeast(1f) ?: 16f
+                    ef.dofFarIntensity = (props["FarIntensity"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.25f
+                    ef.dofNearIntensity = (props["NearIntensity"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.1f
                 }
                 "Sound", "AudioPlayer", "AudioDeviceInput" -> {
-                    soundId = (properties["SoundId"] as? String)
-                        ?: (properties["AssetId"] as? String)
-                        ?: (properties["AudioContent"] as? String)
+                    val au = ensureAudio()
+                    au.soundId = (props["SoundId"] as? String)
+                        ?: (props["AssetId"] as? String)
+                        ?: (props["AudioContent"] as? String)
                         ?: ""
-                    soundVolume = (properties["Volume"] as? Number)?.toFloat()?.coerceIn(0f, 4f) ?: 0.5f
-                    soundLooped = (properties["Looped"] as? Boolean) ?: (properties["Looping"] as? Boolean) ?: false
-                    soundPlaying = (properties["Playing"] as? Boolean) ?: (properties["IsPlaying"] as? Boolean) ?: false
-                    soundPlaybackSpeed = (properties["PlaybackSpeed"] as? Number)?.toFloat()?.coerceIn(0.25f, 4f) ?: 1f
-                    rollOffMaxDistance = (properties["RollOffMaxDistance"] as? Number)?.toFloat()?.coerceAtLeast(5f) ?: 120f
-                    soundGroup = properties["SoundGroup"] as? RbxInstance
+                    au.soundVolume = (props["Volume"] as? Number)?.toFloat()?.coerceIn(0f, 4f) ?: 0.5f
+                    au.soundLooped = (props["Looped"] as? Boolean) ?: (props["Looping"] as? Boolean) ?: false
+                    au.soundPlaying = (props["Playing"] as? Boolean) ?: (props["IsPlaying"] as? Boolean) ?: false
+                    au.soundPlaybackSpeed = (props["PlaybackSpeed"] as? Number)?.toFloat()?.coerceIn(0.25f, 4f) ?: 1f
+                    au.rollOffMaxDistance = (props["RollOffMaxDistance"] as? Number)?.toFloat()?.coerceAtLeast(5f) ?: 120f
+                    au.soundGroup = props["SoundGroup"] as? RbxInstance
                 }
                 "SoundGroup" -> {
-                    soundVolume = (properties["Volume"] as? Number)?.toFloat()?.coerceIn(0f, 4f) ?: 1f
+                    soundVolume = (props["Volume"] as? Number)?.toFloat()?.coerceIn(0f, 4f) ?: 1f
                 }
                 "EqualizerSoundEffect", "AudioEqualizer" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    eqLowGain = (properties["LowGain"] as? Number)?.toFloat()?.coerceIn(-30f, 12f) ?: 0f
-                    eqMidGain = (properties["MidGain"] as? Number)?.toFloat()?.coerceIn(-30f, 12f) ?: 0f
-                    eqHighGain = (properties["HighGain"] as? Number)?.toFloat()?.coerceIn(-30f, 12f) ?: 0f
+                    lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    val au = ensureAudio()
+                    au.eqLowGain = (props["LowGain"] as? Number)?.toFloat()?.coerceIn(-30f, 12f) ?: 0f
+                    au.eqMidGain = (props["MidGain"] as? Number)?.toFloat()?.coerceIn(-30f, 12f) ?: 0f
+                    au.eqHighGain = (props["HighGain"] as? Number)?.toFloat()?.coerceIn(-30f, 12f) ?: 0f
                 }
                 "ReverbSoundEffect", "AudioReverb" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    reverbWetLevel = (properties["WetLevel"] as? Number)?.toFloat()?.coerceIn(-80f, 0f) ?: -6f
-                    reverbDecayTime = (properties["DecayTime"] as? Number)?.toFloat()?.coerceIn(0.1f, 8f) ?: 1.2f
+                    lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    val au = ensureAudio()
+                    au.reverbWetLevel = (props["WetLevel"] as? Number)?.toFloat()?.coerceIn(-80f, 0f) ?: -6f
+                    au.reverbDecayTime = (props["DecayTime"] as? Number)?.toFloat()?.coerceIn(0.1f, 8f) ?: 1.2f
                 }
                 "CompressorSoundEffect", "AudioCompressor" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    compressorThreshold = (properties["Threshold"] as? Number)?.toFloat()?.coerceIn(-60f, 0f) ?: -18f
-                    compressorRatio = (properties["Ratio"] as? Number)?.toFloat()?.coerceIn(1f, 20f) ?: 3f
+                    lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    val au = ensureAudio()
+                    au.compressorThreshold = (props["Threshold"] as? Number)?.toFloat()?.coerceIn(-60f, 0f) ?: -18f
+                    au.compressorRatio = (props["Ratio"] as? Number)?.toFloat()?.coerceIn(1f, 20f) ?: 3f
                 }
                 "DistortionSoundEffect", "AudioDistortion" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    distortionLevel = (properties["Level"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
+                    lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    distortionLevel = (props["Level"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
                 }
                 "EchoSoundEffect", "AudioEcho" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    echoDelay = (properties["Delay"] as? Number)?.toFloat()?.coerceIn(0.01f, 5f) ?: 0.5f
-                    echoFeedback = (properties["Feedback"] as? Number)?.toFloat()?.coerceIn(0f, 0.95f) ?: 0.4f
-                    echoDryLevel = (properties["DryLevel"] as? Number)?.toFloat()?.coerceIn(-80f, 10f) ?: 0f
-                    echoWetLevel = (properties["WetLevel"] as? Number)?.toFloat()?.coerceIn(-80f, 10f) ?: -6f
+                    lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    val au = ensureAudio()
+                    au.echoDelay = (props["Delay"] as? Number)?.toFloat()?.coerceIn(0.01f, 5f) ?: 0.5f
+                    au.echoFeedback = (props["Feedback"] as? Number)?.toFloat()?.coerceIn(0f, 0.95f) ?: 0.4f
+                    au.echoDryLevel = (props["DryLevel"] as? Number)?.toFloat()?.coerceIn(-80f, 10f) ?: 0f
+                    au.echoWetLevel = (props["WetLevel"] as? Number)?.toFloat()?.coerceIn(-80f, 10f) ?: -6f
                 }
                 "TremoloSoundEffect" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    tremoloFrequency = (properties["Frequency"] as? Number)?.toFloat()?.coerceIn(0.1f, 20f) ?: 5f
-                    tremoloDepth = (properties["Depth"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
+                    lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    val au = ensureAudio()
+                    au.tremoloFrequency = (props["Frequency"] as? Number)?.toFloat()?.coerceIn(0.1f, 20f) ?: 5f
+                    au.tremoloDepth = (props["Depth"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0.5f
                 }
                 "PitchShiftSoundEffect", "AudioPitchShifter" -> {
-                    lightEnabled = (properties["Enabled"] as? Boolean) ?: true
-                    pitchShiftOctave = (properties["Octave"] as? Number)?.toFloat()?.coerceIn(0.5f, 2f) ?: 1f
+                    lightEnabled = (props["Enabled"] as? Boolean) ?: true
+                    pitchShiftOctave = (props["Octave"] as? Number)?.toFloat()?.coerceIn(0.5f, 2f) ?: 1f
                 }
                 "Wire" -> {
-                    audioWireSource = properties["SourceInstance"] as? RbxInstance
-                    audioWireTarget = properties["TargetInstance"] as? RbxInstance
+                    val au = ensureAudio()
+                    au.audioWireSource = props["SourceInstance"] as? RbxInstance
+                    au.audioWireTarget = props["TargetInstance"] as? RbxInstance
                 }
                 "Script", "LocalScript", "ModuleScript" -> {
-                    scriptSource = (properties["Source"] as? String) ?: ""
-                    scriptBytecode = properties["Bytecode"] as? ByteArray
-                        ?: properties["ScriptBytecode"] as? ByteArray
-                    scriptDisabled = (properties["Disabled"] as? Boolean) ?: false
-                    runContext = when (val rc = properties["RunContext"]) {
+                    val sa = ensureScriptAnim()
+                    sa.scriptSource = (props["Source"] as? String) ?: ""
+                    sa.scriptBytecode = (props["Bytecode"] as? ByteArray)
+                        ?: (props["ScriptBytecode"] as? ByteArray)
+                    sa.scriptDisabled = (props["Disabled"] as? Boolean) ?: false
+                    sa.runContext = when (val rc = props["RunContext"]) {
                         is Number -> rc.toInt()
                         is String -> when (rc.trim().lowercase()) {
                             "server", "1" -> 1
@@ -1487,45 +1338,54 @@ class RbxInstance(
                     }
                 }
                 "Model" -> {
-                    primaryPart = properties["PrimaryPart"] as? RbxInstance
-                    worldPivot = properties["WorldPivot"] as? CFrame
+                    val pp = props["PrimaryPart"] as? RbxInstance
+                    val wp = props["WorldPivot"] as? CFrame
+                    if (pp != null || wp != null) {
+                        val sa = ensureScriptAnim()
+                        sa.primaryPart = pp
+                        sa.worldPivot = wp
+                    }
                 }
                 "SpecialMesh", "CylinderMesh", "BlockMesh" -> {
-                    meshType = (properties["MeshType"] as? String) ?: (properties["MeshType"]?.toString() ?: "")
-                    meshScale = (properties["Scale"] as? Vec3) ?: Vec3.ONE
-                    meshId = (properties["MeshId"] as? String) ?: ""
-                    textureId = (properties["TextureId"] as? String) ?: ""
+                    val mt = ensureMeshTex()
+                    mt.meshType = (props["MeshType"] as? String) ?: (props["MeshType"]?.toString() ?: "")
+                    mt.meshScale = (props["Scale"] as? Vec3) ?: Vec3.ONE
+                    mt.meshId = (props["MeshId"] as? String) ?: ""
+                    mt.textureId = (props["TextureId"] as? String) ?: ""
                 }
                 "Decal", "Texture" -> {
-                    textureId = (properties["Texture"] as? String)
-                        ?: (properties["ColorMapContent"] as? String)
-                        ?: (properties["TextureContent"] as? String)
+                    val mt = ensureMeshTex()
+                    mt.textureId = (props["Texture"] as? String)
+                        ?: (props["ColorMapContent"] as? String)
+                        ?: (props["TextureContent"] as? String)
                         ?: ""
-                    transparency = (properties["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
-                    isTiledTexture = (className == "Texture")
-                    studsPerTileU = (properties["StudsPerTileU"] as? Number)?.toFloat()?.coerceAtLeast(0.05f) ?: 2f
-                    studsPerTileV = (properties["StudsPerTileV"] as? Number)?.toFloat()?.coerceAtLeast(0.05f) ?: 2f
-                    offsetStudsU = (properties["OffsetStudsU"] as? Number)?.toFloat() ?: 0f
-                    offsetStudsV = (properties["OffsetStudsV"] as? Number)?.toFloat() ?: 0f
-                    decalFace = NormalId.fromAny(properties["Face"])
+                    transparency = (props["Transparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f
+                    mt.isTiledTexture = (className == "Texture")
+                    mt.studsPerTileU = (props["StudsPerTileU"] as? Number)?.toFloat()?.coerceAtLeast(0.05f) ?: 2f
+                    mt.studsPerTileV = (props["StudsPerTileV"] as? Number)?.toFloat()?.coerceAtLeast(0.05f) ?: 2f
+                    mt.offsetStudsU = (props["OffsetStudsU"] as? Number)?.toFloat() ?: 0f
+                    mt.offsetStudsV = (props["OffsetStudsV"] as? Number)?.toFloat() ?: 0f
+                    mt.decalFace = NormalId.fromAny(props["Face"])
                 }
                 "SurfaceAppearance" -> {
-                    textureId = (properties["ColorMap"] as? String) ?: (properties["ColorMapContent"] as? String) ?: ""
-                    normalMapId = (properties["NormalMap"] as? String) ?: (properties["NormalMapContent"] as? String) ?: ""
-                    roughnessMapId = (properties["RoughnessMap"] as? String) ?: (properties["RoughnessMapContent"] as? String) ?: ""
-                    metalnessMapId = (properties["MetalnessMap"] as? String) ?: (properties["MetalnessMapContent"] as? String) ?: ""
+                    val mt = ensureMeshTex()
+                    mt.textureId = (props["ColorMap"] as? String) ?: (props["ColorMapContent"] as? String) ?: ""
+                    mt.normalMapId = (props["NormalMap"] as? String) ?: (props["NormalMapContent"] as? String) ?: ""
+                    mt.roughnessMapId = (props["RoughnessMap"] as? String) ?: (props["RoughnessMapContent"] as? String) ?: ""
+                    mt.metalnessMapId = (props["MetalnessMap"] as? String) ?: (props["MetalnessMapContent"] as? String) ?: ""
                 }
                 "Shirt" -> {
-                    textureId = (properties["ShirtTemplate"] as? String) ?: ""
+                    (props["ShirtTemplate"] as? String)?.takeIf { it.isNotEmpty() }?.let { textureId = it }
                 }
                 "Pants" -> {
-                    textureId = (properties["PantsTemplate"] as? String) ?: ""
+                    (props["PantsTemplate"] as? String)?.takeIf { it.isNotEmpty() }?.let { textureId = it }
                 }
                 "ShirtGraphic" -> {
-                    textureId = (properties["Graphic"] as? String) ?: ""
+                    (props["Graphic"] as? String)?.takeIf { it.isNotEmpty() }?.let { textureId = it }
                 }
                 "CharacterMesh" -> {
-                    characterMeshBodyPart = when (val bp = properties["BodyPart"]) {
+                    val mt = ensureMeshTex()
+                    mt.characterMeshBodyPart = when (val bp = props["BodyPart"]) {
                         is Number -> when (bp.toInt()) {
                             0 -> "Head"
                             1 -> "Torso"
@@ -1538,14 +1398,14 @@ class RbxInstance(
                         is String -> bp.substringAfterLast('.').ifBlank { "Torso" }
                         else -> "Torso"
                     }
-                    val mid = properties["MeshId"]
-                    meshId = when (mid) {
+                    val mid = props["MeshId"]
+                    mt.meshId = when (mid) {
                         is Number -> if (mid.toLong() > 0L) "rbxassetid://${mid.toLong()}" else ""
                         is String -> mid
                         else -> ""
                     }
-                    val otid = properties["OverlayTextureId"] ?: properties["BaseTextureId"]
-                    textureId = when (otid) {
+                    val otid = props["OverlayTextureId"] ?: props["BaseTextureId"]
+                    mt.textureId = when (otid) {
                         is Number -> if (otid.toLong() > 0L) "rbxassetid://${otid.toLong()}" else ""
                         is String -> otid
                         else -> ""
@@ -1553,27 +1413,28 @@ class RbxInstance(
                 }
                 "BodyColors" -> {
                     fun pickColor(c3Key: String, bcKey: String): Color3? {
-                        (properties[c3Key] as? Color3)?.let { return it }
-                        return when (val bc = properties[bcKey]) {
+                        (props[c3Key] as? Color3)?.let { return it }
+                        return when (val bc = props[bcKey]) {
                             is Int -> BrickColors.colorFromId(bc)
                             is Number -> BrickColors.colorFromId(bc.toInt())
                             is String -> BrickColors.colorFromName(bc)
                             else -> null
                         }
                     }
-                    headColor3 = pickColor("HeadColor3", "HeadColor")
-                    torsoColor3 = pickColor("TorsoColor3", "TorsoColor")
-                    leftArmColor3 = pickColor("LeftArmColor3", "LeftArmColor")
-                    rightArmColor3 = pickColor("RightArmColor3", "RightArmColor")
-                    leftLegColor3 = pickColor("LeftLegColor3", "LeftLegColor")
-                    rightLegColor3 = pickColor("RightLegColor3", "RightLegColor")
+                    val mt = ensureMeshTex()
+                    mt.headColor3 = pickColor("HeadColor3", "HeadColor")
+                    mt.torsoColor3 = pickColor("TorsoColor3", "TorsoColor")
+                    mt.leftArmColor3 = pickColor("LeftArmColor3", "LeftArmColor")
+                    mt.rightArmColor3 = pickColor("RightArmColor3", "RightArmColor")
+                    mt.leftLegColor3 = pickColor("LeftLegColor3", "LeftLegColor")
+                    mt.rightLegColor3 = pickColor("RightLegColor3", "RightLegColor")
                 }
                 "Accessory", "Hat" -> {
-                    attachmentPoint = (properties["AttachmentPoint"] as? CFrame) ?: run {
-                        val pos = (properties["AttachmentPos"] as? Vec3) ?: Vec3.ZERO
-                        val fwd = (properties["AttachmentForward"] as? Vec3)
-                        val up = (properties["AttachmentUp"] as? Vec3)
-                        val right = (properties["AttachmentRight"] as? Vec3)
+                    attachmentPoint = (props["AttachmentPoint"] as? CFrame) ?: run {
+                        val pos = (props["AttachmentPos"] as? Vec3) ?: Vec3.ZERO
+                        val fwd = (props["AttachmentForward"] as? Vec3)
+                        val up = (props["AttachmentUp"] as? Vec3)
+                        val right = (props["AttachmentRight"] as? Vec3)
                         if (fwd != null && up != null && right != null) {
                             CFrame(
                                 position = pos,
@@ -1587,44 +1448,46 @@ class RbxInstance(
                     }
                 }
                 "Humanoid" -> {
-                    humanoidMaxHealth = ((properties["MaxHealth"] as? Number)?.toFloat() ?: 100f).coerceAtLeast(1f)
-                    humanoidHealth = ((properties["Health"] as? Number)?.toFloat() ?: humanoidMaxHealth).coerceIn(0f, humanoidMaxHealth)
-                    humanoidWalkSpeed = (properties["WalkSpeed"] as? Number)?.toFloat() ?: 16f
-                    humanoidJumpPower = (properties["JumpPower"] as? Number)?.toFloat() ?: 50f
-                    humanoidJumpHeight = (properties["JumpHeight"] as? Number)?.toFloat() ?: 7.2f
-                    humanoidUseJumpPower = (properties["UseJumpPower"] as? Boolean) ?: true
-                    humanoidRigType = when (val rt = properties["RigType"]) {
+                    val hu = ensureHumanoid()
+                    hu.humanoidMaxHealth = ((props["MaxHealth"] as? Number)?.toFloat() ?: 100f).coerceAtLeast(1f)
+                    hu.humanoidHealth = ((props["Health"] as? Number)?.toFloat() ?: hu.humanoidMaxHealth).coerceIn(0f, hu.humanoidMaxHealth)
+                    hu.humanoidWalkSpeed = (props["WalkSpeed"] as? Number)?.toFloat() ?: 16f
+                    hu.humanoidJumpPower = (props["JumpPower"] as? Number)?.toFloat() ?: 50f
+                    hu.humanoidJumpHeight = (props["JumpHeight"] as? Number)?.toFloat() ?: 7.2f
+                    hu.humanoidUseJumpPower = (props["UseJumpPower"] as? Boolean) ?: true
+                    hu.humanoidRigType = when (val rt = props["RigType"]) {
                         is AvatarRigType -> rt
                         is Number -> if (rt.toInt() == 1) AvatarRigType.R15 else AvatarRigType.R6
                         is String -> if (rt.contains("15", ignoreCase = true)) AvatarRigType.R15 else AvatarRigType.R6
                         else -> AvatarRigType.R6
                     }
-                    humanoidHipHeight = (properties["HipHeight"] as? Number)?.toFloat()
-                        ?: if (humanoidRigType == AvatarRigType.R15) 2.0f else 0f
-                    humanoidAutoRotate = (properties["AutoRotate"] as? Boolean) ?: true
-                    humanoidPlatformStand = (properties["PlatformStand"] as? Boolean) ?: false
-                    humanoidSit = (properties["Sit"] as? Boolean) ?: false
-                    humanoidSeatPart = properties["SeatPart"] as? RbxInstance
+                    hu.humanoidHipHeight = (props["HipHeight"] as? Number)?.toFloat()
+                        ?: if (hu.humanoidRigType == AvatarRigType.R15) 2.0f else 0f
+                    hu.humanoidAutoRotate = (props["AutoRotate"] as? Boolean) ?: true
+                    hu.humanoidPlatformStand = (props["PlatformStand"] as? Boolean) ?: false
+                    hu.humanoidSit = (props["Sit"] as? Boolean) ?: false
+                    hu.humanoidSeatPart = props["SeatPart"] as? RbxInstance
                 }
                 "IntValue", "NumberValue", "StringValue", "BoolValue",
                 "ObjectValue", "Color3Value", "Vector3Value", "CFrameValue",
                 "BrickColorValue", "Int64Value", "RayValue" -> {
-                    valueData = properties["Value"]
+                    props["Value"]?.let { valueData = it }
                 }
             }
         }
-        if (pruneConsumed && properties.isNotEmpty()) {
+        if (pruneConsumed && _properties != null && _properties!!.isNotEmpty()) {
+            val map = _properties!!
             if (isBasePart) {
                 for (k in CONSUMED_BASE_PART_PROPS) {
-                    properties.remove(k)
+                    map.remove(k)
                 }
             } else {
-                properties.remove("Name")
-                properties.remove("Tags")
-                properties.remove("AttributesSerialize")
+                map.remove("Name")
+                map.remove("Tags")
+                map.remove("AttributesSerialize")
             }
-            if (properties.isEmpty()) {
-                properties = HashMap(0)
+            if (map.isEmpty()) {
+                _properties = null
             }
         }
     }
@@ -1679,7 +1542,7 @@ class RbxInstance(
                     0x0E -> if (buf.remaining() >= 12) Color3(buf.float, buf.float, buf.float) else return
                     0x10 -> if (buf.remaining() >= 12) Vec3(buf.float, buf.float, buf.float) else return
                     0x11 -> if (buf.remaining() >= 8) Vec2(buf.float, buf.float) else return
-                    0x12 -> { // CFrame (3 floats pos + 1 byte orientId + optional 9 rotation floats)
+                    0x12 -> {
                         if (buf.remaining() < 13) return
                         val pos = Vec3(buf.float, buf.float, buf.float)
                         val oid = buf.get().toInt() and 0xFF
@@ -1711,7 +1574,7 @@ class RbxInstance(
                             if (buf.remaining() < 20) return
                             val t = buf.float
                             val r = buf.float; val g = buf.float; val b = buf.float
-                            buf.float // envelope
+                            buf.float
                             kps.add(ColorSequenceKeypoint(t, Color3(r, g, b)))
                         }
                         ColorSequence(kps)
@@ -1719,7 +1582,7 @@ class RbxInstance(
                     0x1A -> if (buf.remaining() >= 16) {
                         RbxRect(Vec2(buf.float, buf.float), Vec2(buf.float, buf.float))
                     } else return
-                    0x1B -> { // Font (len+family, weight uint16, style uint8, len+cachedFaceId)
+                    0x1B -> {
                         if (buf.remaining() < 4) return
                         val famLen = buf.int
                         if (famLen < 0 || famLen > buf.remaining()) return
@@ -1740,26 +1603,13 @@ class RbxInstance(
                     }
                     else -> return
                 }
-                attributes[attrName] = parsedVal
+                setAttributeValue(attrName, parsedVal)
             }
         }
     }
 
     companion object {
         private val DEFAULT_PART_SIZE = Vec3(4f, 1.2f, 2f)
-        private val DEFAULT_MAX_FORCE = Vec3(4000f, 4000f, 4000f)
-        private val UNIT_X = Vec3(1f, 0f, 0f)
-        private val UNIT_Z = Vec3(0f, 0f, 1f)
-        private val DEFAULT_PLACEHOLDER_COLOR = Color3.fromRgb(178, 178, 178)
-        private val DEFAULT_GUI_SIZE = UDim2(0f, 100, 0f, 100)
-        private val DEFAULT_BORDER_COLOR = Color3.fromRgb(27, 42, 53)
-        private val DEFAULT_SLICE_CENTER = RbxRect()
-        private val DEFAULT_MAX_SIZE = Vec2(100000f, 100000f)
-        private val DEFAULT_CANVAS_SIZE = UDim2(0f, 0, 2f, 0)
-        private val DEFAULT_CELL_PADDING = UDim2(0f, 5, 0f, 5)
-        private val DEFAULT_HIGHLIGHT_FILL = Color3(1f, 0f, 0f)
-        private val DEFAULT_ATMO_COLOR = Color3.fromRgb(199, 199, 199)
-        private val DEFAULT_ATMO_DECAY = Color3.fromRgb(106, 112, 125)
 
         val BASE_PART_CLASSES = setOf(
             "Part", "WedgePart", "CornerWedgePart", "TrussPart",
@@ -1789,125 +1639,5 @@ class RbxInstance(
             "Elasticity", "Density", "EnableFluidForces",
             "Tags", "AttributesSerialize"
         )
-    }
-}
-
-data class LightingSettings(
-    var clockTime: Float = 14.0f,
-    var geographicLatitude: Float = 41.73f,
-    var brightness: Float = 2.0f,
-    var ambient: Color3 = Color3.fromRgb(70, 70, 70),
-    var outdoorAmbient: Color3 = Color3.fromRgb(128, 128, 128),
-    var fogColor: Color3 = Color3.fromRgb(192, 192, 192),
-    var fogStart: Float = 180f,
-    var fogEnd: Float = 1200f,
-    var exposureCompensation: Float = 0f,
-    var environmentSpecularScale: Float = 1.0f,
-    var globalShadows: Boolean = true,
-    var tintColor: Color3 = Color3.WHITE,
-    var saturation: Float = 0f,
-    var contrast: Float = 0f,
-    var colorBrightness: Float = 0f,
-    var bloomIntensity: Float = 0f,
-    var blurSize: Float = 0f,
-    var dofEnabled: Boolean = false,
-    var dofFocusDistance: Float = 24f,
-    var dofInFocusRadius: Float = 16f,
-    var dofFarIntensity: Float = 0f,
-    var dofNearIntensity: Float = 0f,
-    var sunRaysIntensity: Float = 0f,
-    var sunRaysSpread: Float = 0.4f,
-    var atmoDensity: Float = 0f,
-    var atmoOffset: Float = 0.25f,
-    var atmoColor: Color3 = Color3.fromRgb(199, 199, 199),
-    var atmoDecay: Color3 = Color3.fromRgb(106, 112, 125),
-    var atmoGlare: Float = 0f,
-    var atmoHaze: Float = 0f,
-    var cloudsEnabled: Boolean = false,
-    var cloudsCover: Float = 0.5f,
-    var cloudsDensity: Float = 0.7f,
-    var cloudsColor: Color3 = Color3.WHITE,
-    var skyBk: String = "",
-    var skyDn: String = "",
-    var skyFt: String = "",
-    var skyLf: String = "",
-    var skyRt: String = "",
-    var skyUp: String = ""
-)
-
-data class RbxPlace(
-    val id: String,
-    val title: String,
-    val format: String, // "RBXL" or "RBXLX"
-    val root: RbxInstance,
-    val workspace: RbxInstance,
-    val lightingInstance: RbxInstance,
-    val lighting: LightingSettings,
-    val allParts: MutableList<RbxInstance>,
-    val scripts: List<RbxInstance>,
-    val spawnLocations: List<RbxInstance>,
-    val sounds: MutableList<RbxInstance> = mutableListOf(),
-    val starterGui: RbxInstance? = null,
-    val starterPack: RbxInstance? = null,
-    val starterPlayer: RbxInstance? = null,
-    val starterCharacter: RbxInstance? = null,
-    val proximityPrompts: List<RbxInstance> = emptyList(),
-    val particleEmitters: List<RbxInstance> = emptyList(),
-    val constraints: MutableList<RbxInstance> = mutableListOf(),
-    val beamsAndTrails: MutableList<RbxInstance> = mutableListOf(),
-    val highlights: MutableList<RbxInstance> = mutableListOf(),
-    val surfaceGuis: MutableList<RbxInstance> = mutableListOf(),
-    val billboardGuis: MutableList<RbxInstance> = mutableListOf(),
-    val audioListeners: MutableList<RbxInstance> = mutableListOf(),
-    val audioEmitters: MutableList<RbxInstance> = mutableListOf(),
-    val audioWires: MutableList<RbxInstance> = mutableListOf(),
-    @Volatile var staticPhysicsRevision: Int = 1,
-    @Volatile var staticVisualRevision: Int = 1,
-    @Volatile var lightsRevision: Int = 1,
-    @Volatile var highlightRevision: Int = 1,
-    val avatarRigType: AvatarRigType = AvatarRigType.R6,
-    val referencedAssetUrls: Set<String> = emptySet(),
-    var gravity: Float = 196.2f,
-    var fallenPartsDestroyHeight: Float = -500f,
-    val terrainVoxelEngine: TerrainVoxelEngine = TerrainVoxelEngine(),
-    val spatialIndex: com.example.rbx.engine.SpatialPartIndex = com.example.rbx.engine.SpatialPartIndex(),
-    val registeredCollisionGroups: MutableSet<String> = Collections.synchronizedSet(linkedSetOf("Default")),
-    val nonCollidableGroupPairs: MutableSet<String> = Collections.synchronizedSet(HashSet()),
-    val warnings: List<String> = emptyList()
-) {
-    fun collisionPairKey(g1: String, g2: String): String =
-        if (g1 <= g2) "$g1\u0000$g2" else "$g2\u0000$g1"
-
-    fun registerCollisionGroup(name: String) {
-        val clean = name.trim().ifBlank { return }
-        registeredCollisionGroups.add(clean)
-    }
-
-    fun unregisterCollisionGroup(name: String) {
-        val clean = name.trim()
-        if (clean.isBlank() || clean == "Default") return
-        registeredCollisionGroups.remove(clean)
-        nonCollidableGroupPairs.removeAll { key ->
-            val parts = key.split('\u0000')
-            parts.size == 2 && (parts[0] == clean || parts[1] == clean)
-        }
-    }
-
-    fun isCollisionGroupRegistered(name: String): Boolean =
-        name.trim() in registeredCollisionGroups
-
-    fun getRegisteredCollisionGroups(): List<String> =
-        registeredCollisionGroups.toList()
-
-    fun areCollisionGroupsCollidable(g1: String, g2: String): Boolean =
-        collisionPairKey(g1.ifBlank { "Default" }, g2.ifBlank { "Default" }) !in nonCollidableGroupPairs
-
-    fun setCollisionGroupsCollidable(g1: String, g2: String, collidable: Boolean) {
-        val a = g1.ifBlank { "Default" }
-        val b = g2.ifBlank { "Default" }
-        registeredCollisionGroups.add(a)
-        registeredCollisionGroups.add(b)
-        val k = collisionPairKey(a, b)
-        if (collidable) nonCollidableGroupPairs.remove(k) else nonCollidableGroupPairs.add(k)
     }
 }

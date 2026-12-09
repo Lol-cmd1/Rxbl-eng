@@ -141,8 +141,8 @@ object RbxPlaceLoader {
 
         val rigType = detectAvatarRigType(root, starterPlayer, starterCharacter)
 
-        val gravity = (workspace.properties["Gravity"] as? Number)?.toFloat() ?: 196.2f
-        val fallenHeight = (workspace.properties["FallenPartsDestroyHeight"] as? Number)?.toFloat() ?: -500f
+        val gravity = (workspace.getRawProperty("Gravity") as? Number)?.toFloat() ?: 196.2f
+        val fallenHeight = (workspace.getRawProperty("FallenPartsDestroyHeight") as? Number)?.toFloat() ?: -500f
 
         val place = RbxPlace(
             id = id,
@@ -179,10 +179,10 @@ object RbxPlaceLoader {
 
         val terrainNode = workspace.findFirstChildOfClass("Terrain") ?: workspace.findFirstChild("Terrain")
         if (terrainNode != null) {
-            (terrainNode.properties["MaterialColors"] as? ByteArray)?.let {
+            (terrainNode.getRawProperty("MaterialColors") as? ByteArray)?.let {
                 place.terrainVoxelEngine.parseMaterialColors(it)
             }
-            (terrainNode.properties["SmoothGrid"] as? ByteArray)?.let {
+            (terrainNode.getRawProperty("SmoothGrid") as? ByteArray)?.let {
                 place.terrainVoxelEngine.loadSmoothGrid(it)
             }
             terrainNode.findFirstChildOfClass("Clouds")?.let { c ->
@@ -209,7 +209,7 @@ object RbxPlaceLoader {
                 return AvatarRigType.R15
             }
             val hum = starterCharacter.findFirstChildOfClass("Humanoid")
-            val rigProp = hum?.properties?.get("RigType")
+            val rigProp = hum?.getRawProperty("RigType")
             if (rigProp == 1 || rigProp?.toString()?.equals("R15", ignoreCase = true) == true) {
                 return AvatarRigType.R15
             }
@@ -220,18 +220,20 @@ object RbxPlaceLoader {
 
         // 2. StarterPlayer properties (AvatarType / GameAvatarType / RigType)
         if (starterPlayer != null) {
-            val spProps = starterPlayer.properties
-            val candidates = listOf(spProps["GameAvatarType"], spProps["AvatarType"], spProps["RigType"])
-            for (c in candidates) {
-                if (c == 1 || c?.toString()?.contains("R15", ignoreCase = true) == true) {
-                    return AvatarRigType.R15
-                }
-                if (c == 0 || c?.toString()?.equals("R6", ignoreCase = true) == true) {
-                    return AvatarRigType.R6
+            val spProps = starterPlayer.propertiesOrNull
+            if (spProps != null) {
+                val candidates = listOf(spProps["GameAvatarType"], spProps["AvatarType"], spProps["RigType"])
+                for (c in candidates) {
+                    if (c == 1 || c?.toString()?.contains("R15", ignoreCase = true) == true) {
+                        return AvatarRigType.R15
+                    }
+                    if (c == 0 || c?.toString()?.equals("R6", ignoreCase = true) == true) {
+                        return AvatarRigType.R6
+                    }
                 }
             }
             for (desc in starterPlayer.getDescendants()) {
-                val r = desc.properties["RigType"]
+                val r = desc.getRawProperty("RigType")
                 if (r == 1 || r?.toString()?.equals("R15", ignoreCase = true) == true) return AvatarRigType.R15
                 if (r == 0 || r?.toString()?.equals("R6", ignoreCase = true) == true) return AvatarRigType.R6
             }
@@ -240,7 +242,7 @@ object RbxPlaceLoader {
         // 3. Fallback heuristic: R15 NPCs/StarterPlayer hints vs classic R6
         val hasR15Model = root.getDescendants().any {
             it.className == "Humanoid" &&
-                (it.properties["RigType"] == 1 || it.properties["RigType"]?.toString()?.equals("R15", ignoreCase = true) == true)
+                (it.getRawProperty("RigType") == 1 || it.getRawProperty("RigType")?.toString()?.equals("R15", ignoreCase = true) == true)
         }
         return if (hasR15Model) AvatarRigType.R15 else AvatarRigType.R6
     }

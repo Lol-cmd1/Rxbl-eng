@@ -5,6 +5,7 @@ import com.example.rbx.model.RbxInstance
 import com.example.rbx.model.RbxMaterial
 import com.example.rbx.model.RbxPlace
 import com.example.rbx.model.Vec3
+import java.util.Collections
 import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.max
@@ -50,12 +51,16 @@ class SpatialPartIndex {
         private set
 
     // Static anchored parts & flat primitive bounding arrays (zero allocation during traversal)
+    @Volatile
     var staticParts: Array<RbxInstance> = emptyArray()
         private set
+    @Volatile
     var dynamicParts: Array<RbxInstance> = emptyArray()
         private set
-    var partChunkIds: HashMap<String, Int> = HashMap()
+    @Volatile
+    var partChunkIds: Map<String, Int> = emptyMap()
         private set
+    @Volatile
     var staticChunks: List<StaticRenderChunk> = emptyList()
         private set
 
@@ -394,8 +399,8 @@ class SpatialPartIndex {
                 subIdx++
             }
         }
-        staticChunks = chunks
-        partChunkIds = idMap
+        staticChunks = Collections.unmodifiableList(chunks)
+        partChunkIds = Collections.unmodifiableMap(idMap)
     }
 
     /**

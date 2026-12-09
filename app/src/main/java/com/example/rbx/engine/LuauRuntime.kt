@@ -325,6 +325,9 @@ class LuauRuntime(
     internal val playerScriptsFolder = RbxInstance("PLAYER_SCRIPTS_1", "PlayerScripts", "PlayerScripts").also {
         localPlayerInstance.addChild(it)
     }
+    init {
+        place.registerSubtree(localPlayerInstance)
+    }
     val playerGui: RbxInstance get() = playerGuiFolder
     val backpack: RbxInstance get() = backpackFolder
     val ownedTools = mutableListOf<RbxInstance>()
@@ -352,6 +355,7 @@ class LuauRuntime(
     internal val localCharacterModel = RbxInstance("CHAR_LOCAL", "Model", "Builder")
     internal val localCharHumanoid = RbxInstance("CHAR_HUM", "Humanoid", "Humanoid").also { hum ->
         hum.addChild(localAvatarAnimatorInstance)
+        place.registerSubtree(hum)
     }
     private val fallbackCharHrp = RbxInstance("CHAR_HRP", "Part", "HumanoidRootPart").apply {
         isBasePart = true
@@ -550,6 +554,7 @@ class LuauRuntime(
         val targetRigType = rigOverride ?: physics.rigType
         val rootCf = CFrame.fromTranslation(physics.avatarPos.x, physics.avatarPos.y, physics.avatarPos.z) *
             CFrame.fromAnglesXYZ(0f, physics.avatarYawRad, 0f)
+        place.unregisterSubtree(localCharacterModel)
         val rig = CharacterRigBuilder.buildOrCloneRig(
             place = place,
             rigType = targetRigType,
@@ -564,6 +569,7 @@ class LuauRuntime(
         if (localCharacterModel.parent !== place.workspace) {
             place.workspace.addChild(localCharacterModel)
         }
+        place.registerSubtree(localCharacterModel)
         physics.attachLocalCharacterRig(rig)
         CharacterRigBuilder.applyAppearanceToRig(rig)
     }
@@ -1174,13 +1180,13 @@ class LuauRuntime(
     }
 
     private fun findInstanceById(id: String): RbxInstance? {
+        place.findInstanceById(id)?.let { return it }
         if (localAvatarAnimatorInstance.id == id) return localAvatarAnimatorInstance
         if (localCharacterModel.id == id) return localCharacterModel
         localCharacterModel.getDescendants().firstOrNull { it.id == id }?.let { return it }
         playerGuiFolder.getDescendants().firstOrNull { it.id == id }?.let { return it }
         backpackFolder.getDescendants().firstOrNull { it.id == id }?.let { return it }
-        localPlayerInstance.getDescendants().firstOrNull { it.id == id }?.let { return it }
-        return place.root.getDescendants().firstOrNull { it.id == id }
+        return localPlayerInstance.getDescendants().firstOrNull { it.id == id }
     }
 
     fun fireGuiButtonClick(guiId: String) {
@@ -1889,9 +1895,11 @@ class LuauRuntime(
             }
         }
         parent.addChild(inst)
+        place.registerSubtree(inst)
         val inLocalChar = parent === localCharacterModel || isDescendantOf(parent, localCharacterModel)
         val inWorkspace = parent === place.workspace || isDescendantOf(parent, place.workspace)
         fun registerSubtree(node: RbxInstance) {
+            place.registerInstance(node)
             if (inLocalChar) {
                 if (node.isBasePart) {
                     place.allParts.remove(node)

@@ -150,20 +150,20 @@ internal suspend fun LuauRuntime.getRbxInstanceProperty(obj: RbxInstance, k: Str
         "ShirtTemplate", "PantsTemplate", "Graphic" -> obj.textureId
         "MeshId" -> obj.meshId
         "OverlayTextureId", "BaseTextureId" -> obj.textureId
-        "BodyPart" -> if (obj.className == "CharacterMesh") obj.characterMeshBodyPart else (obj.properties[k] ?: obj.findFirstChild(k))
+        "BodyPart" -> if (obj.className == "CharacterMesh") obj.characterMeshBodyPart else (obj.getRawProperty(k) ?: obj.findFirstChild(k))
         "AttachmentPoint" -> obj.attachmentPoint
-        "HeadColor3" -> obj.headColor3 ?: (obj.properties["HeadColor3"] as? Color3) ?: BrickColors.colorFromId(24)
-        "TorsoColor3" -> obj.torsoColor3 ?: (obj.properties["TorsoColor3"] as? Color3) ?: BrickColors.colorFromId(23)
-        "LeftArmColor3" -> obj.leftArmColor3 ?: (obj.properties["LeftArmColor3"] as? Color3) ?: BrickColors.colorFromId(24)
-        "RightArmColor3" -> obj.rightArmColor3 ?: (obj.properties["RightArmColor3"] as? Color3) ?: BrickColors.colorFromId(24)
-        "LeftLegColor3" -> obj.leftLegColor3 ?: (obj.properties["LeftLegColor3"] as? Color3) ?: BrickColors.colorFromId(119)
-        "RightLegColor3" -> obj.rightLegColor3 ?: (obj.properties["RightLegColor3"] as? Color3) ?: BrickColors.colorFromId(119)
-        "HeadColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.headColor3 ?: BrickColors.colorFromId(24)) else (obj.properties[k] ?: obj.findFirstChild(k))
-        "TorsoColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.torsoColor3 ?: BrickColors.colorFromId(23)) else (obj.properties[k] ?: obj.findFirstChild(k))
-        "LeftArmColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.leftArmColor3 ?: BrickColors.colorFromId(24)) else (obj.properties[k] ?: obj.findFirstChild(k))
-        "RightArmColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.rightArmColor3 ?: BrickColors.colorFromId(24)) else (obj.properties[k] ?: obj.findFirstChild(k))
-        "LeftLegColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.leftLegColor3 ?: BrickColors.colorFromId(119)) else (obj.properties[k] ?: obj.findFirstChild(k))
-        "RightLegColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.rightLegColor3 ?: BrickColors.colorFromId(119)) else (obj.properties[k] ?: obj.findFirstChild(k))
+        "HeadColor3" -> obj.headColor3 ?: (obj.getRawProperty("HeadColor3") as? Color3) ?: BrickColors.colorFromId(24)
+        "TorsoColor3" -> obj.torsoColor3 ?: (obj.getRawProperty("TorsoColor3") as? Color3) ?: BrickColors.colorFromId(23)
+        "LeftArmColor3" -> obj.leftArmColor3 ?: (obj.getRawProperty("LeftArmColor3") as? Color3) ?: BrickColors.colorFromId(24)
+        "RightArmColor3" -> obj.rightArmColor3 ?: (obj.getRawProperty("RightArmColor3") as? Color3) ?: BrickColors.colorFromId(24)
+        "LeftLegColor3" -> obj.leftLegColor3 ?: (obj.getRawProperty("LeftLegColor3") as? Color3) ?: BrickColors.colorFromId(119)
+        "RightLegColor3" -> obj.rightLegColor3 ?: (obj.getRawProperty("RightLegColor3") as? Color3) ?: BrickColors.colorFromId(119)
+        "HeadColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.headColor3 ?: BrickColors.colorFromId(24)) else (obj.getRawProperty(k) ?: obj.findFirstChild(k))
+        "TorsoColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.torsoColor3 ?: BrickColors.colorFromId(23)) else (obj.getRawProperty(k) ?: obj.findFirstChild(k))
+        "LeftArmColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.leftArmColor3 ?: BrickColors.colorFromId(24)) else (obj.getRawProperty(k) ?: obj.findFirstChild(k))
+        "RightArmColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.rightArmColor3 ?: BrickColors.colorFromId(24)) else (obj.getRawProperty(k) ?: obj.findFirstChild(k))
+        "LeftLegColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.leftLegColor3 ?: BrickColors.colorFromId(119)) else (obj.getRawProperty(k) ?: obj.findFirstChild(k))
+        "RightLegColor" -> if (obj.className == "BodyColors") RbxBrickColor.fromColor3(obj.rightLegColor3 ?: BrickColors.colorFromId(119)) else (obj.getRawProperty(k) ?: obj.findFirstChild(k))
         "Value" -> obj.valueData ?: when (obj.className) {
             "IntValue", "NumberValue", "Int64Value", "NumberPose" -> 0.0
             "BoolValue" -> false
@@ -199,9 +199,9 @@ internal suspend fun LuauRuntime.getRbxInstanceProperty(obj: RbxInstance, k: Str
         "D" -> obj.springDamping.toDouble()
         "BlastRadius" -> obj.lightRange.toDouble()
         "BlastPressure" -> obj.motorMaxTorque.toDouble()
-        "DestroyJointRadiusPercent" -> (obj.properties["DestroyJointRadiusPercent"] as? Number)?.toDouble() ?: 1.0
-        "Opacity" -> (obj.properties["Opacity"] as? Number)?.toDouble() ?: 0.5
-        "RiseVelocity" -> (obj.properties["RiseVelocity"] as? Number)?.toDouble() ?: 1.0
+        "DestroyJointRadiusPercent" -> (obj.getRawProperty("DestroyJointRadiusPercent") as? Number)?.toDouble() ?: 1.0
+        "Opacity" -> (obj.getRawProperty("Opacity") as? Number)?.toDouble() ?: 0.5
+        "RiseVelocity" -> (obj.getRawProperty("RiseVelocity") as? Number)?.toDouble() ?: 1.0
         "LoadAnimation" -> NativeFn { args ->
             val anim = args.firstOrNull() as? RbxInstance
             val isAvatar = obj === localAvatarAnimatorInstance
@@ -239,7 +239,7 @@ internal suspend fun LuauRuntime.getRbxInstanceProperty(obj: RbxInstance, k: Str
         "Angle" -> obj.lightAngle.toDouble()
         "Face" -> when (obj.className) {
             "SurfaceGui" -> obj.surfaceFace
-            "HumanoidDescription" -> obj.properties["Face"] ?: 0.0
+            "HumanoidDescription" -> obj.getRawProperty("Face") ?: 0.0
             else -> obj.lightFace
         }
         "Density" -> when (obj.className) {
@@ -263,7 +263,7 @@ internal suspend fun LuauRuntime.getRbxInstanceProperty(obj: RbxInstance, k: Str
             "ParticleEmitter", "Beam", "Trail" -> obj.particleColor
             "Atmosphere" -> obj.atmoColor
             "Clouds" -> obj.cloudsColor
-            "BodyPartDescription" -> obj.properties["Color"] ?: obj.color
+            "BodyPartDescription" -> obj.getRawProperty("Color") ?: obj.color
             else -> obj.color
         }
         "BrickColor" -> RbxBrickColor.fromColor3(obj.color)
@@ -732,18 +732,18 @@ internal suspend fun LuauRuntime.getRbxInstanceProperty(obj: RbxInstance, k: Str
         }
         "GetAttribute" -> NativeFn { args ->
             val attr = args.firstOrNull()?.toString() ?: ""
-            obj.attributes[attr]
+            obj.getAttributeValue(attr)
         }
         "SetAttribute" -> NativeFn { args ->
             val attr = args.getOrNull(0)?.toString() ?: return@NativeFn null
             val v = args.getOrNull(1)
-            if (v == null) obj.attributes.remove(attr) else obj.attributes[attr] = v
+            obj.setAttributeValue(attr, v)
             dispatchSignalList(attrChangedListeners["${obj.id}:$attr"], emptyList(), obj.name)
             null
         }
         "GetAttributes" -> NativeFn {
             val tbl = mutableMapOf<Any?, Any?>()
-            obj.attributes.forEach { (ak, av) -> tbl[ak] = av }
+            obj.attributesOrNull?.forEach { (ak, av) -> tbl[ak] = av }
             tbl
         }
         "GetAttributeChangedSignal" -> NativeFn { args ->
@@ -905,18 +905,18 @@ internal suspend fun LuauRuntime.getRbxInstanceProperty(obj: RbxInstance, k: Str
             }
         } else obj.findFirstChild("GetTeams")
         "WaterColor" -> if (obj.className == "Terrain") {
-            (obj.attributes["WaterColor"] as? Color3) ?: Color3.fromRgb(12, 84, 92)
+            (obj.getAttributeValue("WaterColor") as? Color3) ?: Color3.fromRgb(12, 84, 92)
         } else obj.findFirstChild("WaterColor")
         "WaterTransparency" -> if (obj.className == "Terrain") {
-            (obj.attributes["WaterTransparency"] as? Double) ?: 0.35
+            (obj.getAttributeValue("WaterTransparency") as? Double) ?: 0.35
         } else obj.findFirstChild("WaterTransparency")
         "WaterWaveSize" -> if (obj.className == "Terrain") {
-            (obj.attributes["WaterWaveSize"] as? Double) ?: 0.15
+            (obj.getAttributeValue("WaterWaveSize") as? Double) ?: 0.15
         } else obj.findFirstChild("WaterWaveSize")
         "Clear" -> if (obj.className == "Terrain") {
             NativeFn {
                 place.terrainVoxelEngine.clear()
-                obj.children.filter { "TerrainVoxel" in it.partTags }.forEach { destroyRbxInstance(it) }
+                obj.children.filter { it.hasTag("TerrainVoxel") }.forEach { destroyRbxInstance(it) }
                 null
             }
         } else obj.findFirstChild("Clear")
@@ -1035,7 +1035,7 @@ internal suspend fun LuauRuntime.getRbxInstanceProperty(obj: RbxInstance, k: Str
                 }
             }
         }
-        "FindFirstChildOfClass", "FindFirstChildWhichIsA" -> NativeFn { args ->
+        "FindFirstChildOfClass" -> NativeFn { args ->
             val targetCls = args.firstOrNull()?.toString() ?: ""
             val rec = args.getOrNull(1) as? Boolean ?: false
             if (obj === place.root &&
@@ -1045,11 +1045,19 @@ internal suspend fun LuauRuntime.getRbxInstanceProperty(obj: RbxInstance, k: Str
                 return@NativeFn null
             }
             val pool = if (rec) obj.getDescendants() else obj.children
-            pool.firstOrNull {
-                it.className.equals(targetCls, ignoreCase = true) ||
-                    (targetCls == "BasePart" && it.isBasePart) ||
-                    (targetCls == "GuiObject" && it.isGuiElement)
+            pool.firstOrNull { it.className.equals(targetCls, ignoreCase = true) }
+        }
+        "FindFirstChildWhichIsA" -> NativeFn { args ->
+            val targetCls = args.firstOrNull()?.toString() ?: ""
+            val rec = args.getOrNull(1) as? Boolean ?: false
+            if (obj === place.root &&
+                (targetCls == "ServerStorage" || targetCls == "ServerScriptService") &&
+                currentRunContext() == ScriptRunContext.Client
+            ) {
+                return@NativeFn null
             }
+            val pool = if (rec) obj.getDescendants() else obj.children
+            pool.firstOrNull { it.isA(targetCls) }
         }
         "FindFirstAncestor" -> NativeFn { args ->
             obj.findFirstAncestor(args.firstOrNull()?.toString() ?: "")
@@ -1065,16 +1073,7 @@ internal suspend fun LuauRuntime.getRbxInstanceProperty(obj: RbxInstance, k: Str
         }
         "IsA" -> NativeFn { args ->
             val targetCls = args.firstOrNull()?.toString() ?: ""
-            obj.className.equals(targetCls, ignoreCase = true) ||
-                (targetCls == "BasePart" && obj.isBasePart) ||
-                (targetCls == "GuiObject" && obj.isGuiElement) ||
-                (targetCls == "PVInstance" && (obj.isBasePart || obj.className == "Model")) ||
-                (targetCls == "ValueBase" && obj.className in setOf(
-                    "IntValue", "NumberValue", "StringValue", "BoolValue",
-                    "ObjectValue", "Color3Value", "Vector3Value", "CFrameValue",
-                    "BrickColorValue", "Int64Value", "RayValue"
-                )) ||
-                (targetCls == "Instance")
+            obj.isA(targetCls)
         }
         "GetChildren" -> NativeFn {
             val tbl = mutableMapOf<Any?, Any?>()
@@ -1103,10 +1102,16 @@ internal suspend fun LuauRuntime.getRbxInstanceProperty(obj: RbxInstance, k: Str
                 onConsoleLog(ConsoleEntry.Level.ERROR, sName, "Client scripts cannot access $k")
                 null
             } else {
-                (if (obj === place.root && k in KNOWN_ROBLOX_STUB_SERVICES) resolveRobloxService(k) else null)
-                    ?: obj.findFirstChild(k)
-                    ?: obj.properties[k]
-                    ?: unimplemented(obj.className, k)
+                val resolvedServiceOrChild =
+                    (if (obj === place.root && k in KNOWN_ROBLOX_STUB_SERVICES) resolveRobloxService(k) else null)
+                        ?: obj.findFirstChild(k)
+                        ?: obj.getRawProperty(k)
+                if (resolvedServiceOrChild != null) {
+                    resolvedServiceOrChild
+                } else {
+                    val schemaProp = com.example.rbx.model.RbxApiSchema.getPropertyDescriptor(obj.className, k)
+                    if (schemaProp != null) schemaProp.defaultValue else unimplemented(obj.className, k)
+                }
             }
         }
     }

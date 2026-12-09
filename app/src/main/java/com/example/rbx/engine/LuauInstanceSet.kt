@@ -20,6 +20,7 @@ internal fun LuauRuntime.destroyRbxInstance(obj: RbxInstance) {
     val oldParent = obj.parent
     oldParent?.children?.remove(obj)
     obj.parent = null
+    place.unregisterSubtree(obj)
     if (place.allParts.remove(obj)) {
         place.staticPhysicsRevision++
         if (place.highlights.isNotEmpty()) place.highlightRevision++
@@ -152,11 +153,7 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
         }
         is RbxInstance -> {
             if (obj.className == "Humanoid" && handleHumanoidSet(obj, k, value)) {
-                val propKey = "${obj.id}:$k"
-                if (propChangedListeners.containsKey(propKey)) {
-                    dispatchSignalList(propChangedListeners[propKey], emptyList(), obj.name)
-                }
-                dispatchSignalList(instanceChangedListeners[obj.id], listOf(k), obj.name)
+                dispatchPropertyChanged(obj, k)
                 return
             }
             when (k) {
@@ -213,6 +210,7 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                         val oldParent = obj.parent
                         oldParent?.children?.remove(obj)
                         obj.parent = null
+                        place.unregisterSubtree(obj)
                         if (place.allParts.remove(obj)) {
                             place.staticPhysicsRevision++
                             if (place.highlights.isNotEmpty()) place.highlightRevision++
@@ -1022,24 +1020,30 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                     obj.attributes["WaterWaveSize"] = value.toDouble().coerceIn(0.0, 2.0)
                 }
                 else -> {
-                    if (obj.className in setOf("HumanoidDescription", "BodyPartDescription", "AccessoryDescription")) {
-                        obj.properties[k] = value
+                    if (obj.className in setOf("HumanoidDescription", "BodyPartDescription", "AccessoryDescription") ||
+                        com.example.rbx.model.RbxApiSchema.getPropertyDescriptor(obj.className, k) != null
+                    ) {
+                        obj.setDescriptorProperty(k, value)
                     }
                 }
             }
-            val propKey = "${obj.id}:$k"
-            if (propChangedListeners.containsKey(propKey)) {
-                dispatchSignalList(propChangedListeners[propKey], emptyList(), obj.name)
-            }
-            if (instanceChangedListeners.containsKey(obj.id)) {
-                val changedArg: Any? = if (k == "Value" && obj.className in setOf(
-                        "IntValue", "NumberValue", "StringValue", "BoolValue",
-                        "ObjectValue", "Color3Value", "Vector3Value", "CFrameValue",
-                        "BrickColorValue", "Int64Value", "RayValue"
-                    )
-                ) obj.valueData else k
-                dispatchSignalList(instanceChangedListeners[obj.id], listOf(changedArg), obj.name)
-            }
+            dispatchPropertyChanged(obj, k)
         }
+    }
+}
+
+internal suspend fun LuauRuntime.dispatchPropertyChanged(obj: RbxInstance, k: String) {
+    val propKey = "${obj.id}:$k"
+    if (propChangedListeners.containsKey(propKey)) {
+        dispatchSignalList(propChangedListeners[propKey], emptyList(), obj.name)
+    }
+    if (instanceChangedListeners.containsKey(obj.id)) {
+        val changedArg: Any? = if (k == "Value" && obj.className in setOf(
+                "IntValue", "NumberValue", "StringValue", "BoolValue",
+                "ObjectValue", "Color3Value", "Vector3Value", "CFrameValue",
+                "BrickColorValue", "Int64Value", "RayValue"
+            )
+        ) obj.valueData else k
+        dispatchSignalList(instanceChangedListeners[obj.id], listOf(changedArg), obj.name)
     }
 }

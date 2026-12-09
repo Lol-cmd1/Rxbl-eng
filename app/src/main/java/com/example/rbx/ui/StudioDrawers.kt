@@ -348,7 +348,7 @@ fun ExplorerPropertiesDrawer(
                         }
                     } else {
                         Text(
-                            text = "Children: ${sel.children.size} | Properties: ${sel.properties.size}",
+                            text = "Children: ${sel.children.size} | Properties: ${sel.propertiesOrNull?.size ?: 0}",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

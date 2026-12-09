@@ -1,0 +1,539 @@
+{
+  "version": "1.0.0",
+  "enums": {
+    "Material": { "Plastic": 256, "Wood": 512, "Slate": 800, "Concrete": 816, "CorrodedMetal": 1040, "DiamondPlate": 1056, "Foil": 1072, "Grass": 1280, "Ice": 1536, "Marble": 784, "Granite": 832, "Brick": 848, "Pebble": 864, "Sand": 1296, "Fabric": 1312, "SmoothPlastic": 272, "Metal": 1088, "WoodPlanks": 528, "Cobblestone": 880, "Air": 1792, "Water": 2048, "Rock": 896, "Glacier": 1552, "Snow": 1568, "Sandstone": 912, "Mud": 1328, "Basalt": 788, "Ground": 1344, "CrackedLava": 804, "Neon": 288, "Glass": 1568, "Asphalt": 1360, "LeafyGrass": 1284, "Salt": 1376, "Limestone": 820, "Pavement": 1392, "ForceField": 1584 },
+    "PartType": { "Ball": 0, "Block": 1, "Cylinder": 2, "Wedge": 3, "CornerWedge": 4 },
+    "NormalId": { "Right": 0, "Top": 1, "Back": 2, "Left": 3, "Bottom": 4, "Front": 5 },
+    "HumanoidRigType": { "R6": 0, "R15": 1 },
+    "HumanoidStateType": { "FallingDown": 0, "Ragdoll": 1, "GettingUp": 2, "Jumping": 3, "Swimming": 4, "Freefall": 5, "Flying": 6, "Landed": 7, "Running": 8, "RunningNoPhysics": 10, "StrafingNoPhysics": 11, "Climbing": 12, "Seated": 13, "PlatformStanding": 14, "Dead": 15, "Physics": 16, "None": 18 },
+    "ScaleType": { "Stretch": 0, "Slice": 1, "Tile": 2, "Fit": 3, "Crop": 4 },
+    "HighlightDepthMode": { "AlwaysOnTop": 0, "Occluded": 1 },
+    "RunContext": { "Legacy": 0, "Server": 1, "Client": 2, "Plugin": 3 },
+    "EasingStyle": { "Linear": 0, "Sine": 1, "Back": 2, "Quad": 3, "Quart": 4, "Quint": 5, "Bounce": 6, "Elastic": 7, "Exponential": 8, "Circular": 9, "Cubic": 10 },
+    "EasingDirection": { "In": 0, "Out": 1, "InOut": 2 }
+  },
+  "classes": [
+    {
+      "name": "Instance",
+      "superclass": "",
+      "properties": [
+        { "name": "Name", "type": "string", "default": "Instance" },
+        { "name": "Parent", "type": "Object", "default": null },
+        { "name": "Archivable", "type": "bool", "default": true }
+      ]
+    },
+    {
+      "name": "PVInstance",
+      "superclass": "Instance",
+      "properties": [
+        { "name": "Origin", "type": "CFrame", "default": "identity" },
+        { "name": "PivotOffset", "type": "CFrame", "default": "identity" }
+      ]
+    },
+    {
+      "name": "BasePart",
+      "superclass": "PVInstance",
+      "properties": [
+        { "name": "CFrame", "type": "CFrame", "default": "identity" },
+        { "name": "Position", "type": "Vector3", "default": [0, 0, 0] },
+        { "name": "Size", "type": "Vector3", "default": [4, 1.2, 2] },
+        { "name": "Color", "type": "Color3", "default": [0.639, 0.635, 0.647] },
+        { "name": "Material", "type": "Material", "default": "Plastic" },
+        { "name": "Transparency", "type": "float", "default": 0.0 },
+        { "name": "Reflectance", "type": "float", "default": 0.0 },
+        { "name": "Anchored", "type": "bool", "default": false },
+        { "name": "CanCollide", "type": "bool", "default": true },
+        { "name": "CanTouch", "type": "bool", "default": true },
+        { "name": "CanQuery", "type": "bool", "default": true },
+        { "name": "CastShadow", "type": "bool", "default": true },
+        { "name": "Massless", "type": "bool", "default": false },
+        { "name": "CollisionGroup", "type": "string", "default": "Default" },
+        { "name": "AssemblyLinearVelocity", "type": "Vector3", "default": [0, 0, 0] },
+        { "name": "AssemblyAngularVelocity", "type": "Vector3", "default": [0, 0, 0] }
+      ]
+    },
+    { "name": "FormFactorPart", "superclass": "BasePart", "properties": [] },
+    {
+      "name": "Part",
+      "superclass": "FormFactorPart",
+      "properties": [
+        { "name": "Shape", "type": "PartType", "default": "Block" }
+      ]
+    },
+    { "name": "WedgePart", "superclass": "FormFactorPart", "properties": [] },
+    { "name": "CornerWedgePart", "superclass": "BasePart", "properties": [] },
+    { "name": "TrussPart", "superclass": "BasePart", "properties": [] },
+    {
+      "name": "MeshPart",
+      "superclass": "BasePart",
+      "properties": [
+        { "name": "MeshId", "type": "Content", "default": "" },
+        { "name": "TextureID", "type": "Content", "default": "" },
+        { "name": "DoubleSided", "type": "bool", "default": false },
+        { "name": "RenderFidelity", "type": "string", "default": "Automatic" }
+      ]
+    },
+    {
+      "name": "PartOperation",
+      "superclass": "BasePart",
+      "properties": [
+        { "name": "UsePartColor", "type": "bool", "default": true }
+      ]
+    },
+    { "name": "UnionOperation", "superclass": "PartOperation", "properties": [] },
+    { "name": "IntersectOperation", "superclass": "PartOperation", "properties": [] },
+    { "name": "NegateOperation", "superclass": "PartOperation", "properties": [] },
+    {
+      "name": "SpawnLocation",
+      "superclass": "Part",
+      "properties": [
+        { "name": "Size", "type": "Vector3", "default": [12, 1, 12] },
+        { "name": "Enabled", "type": "bool", "default": true },
+        { "name": "Duration", "type": "int", "default": 10 },
+        { "name": "AllowTeamChangeOnTouch", "type": "bool", "default": false },
+        { "name": "Neutral", "type": "bool", "default": true }
+      ]
+    },
+    {
+      "name": "Seat",
+      "superclass": "Part",
+      "properties": [
+        { "name": "Disabled", "type": "bool", "default": false }
+      ]
+    },
+    {
+      "name": "VehicleSeat",
+      "superclass": "BasePart",
+      "properties": [
+        { "name": "Disabled", "type": "bool", "default": false },
+        { "name": "HeadsUpDisplay", "type": "bool", "default": true },
+        { "name": "MaxSpeed", "type": "float", "default": 25.0 },
+        { "name": "Steer", "type": "int", "default": 0 },
+        { "name": "SteerFloat", "type": "float", "default": 0.0 },
+        { "name": "Throttle", "type": "int", "default": 0 },
+        { "name": "ThrottleFloat", "type": "float", "default": 0.0 },
+        { "name": "Torque", "type": "float", "default": 10.0 },
+        { "name": "TurnSpeed", "type": "float", "default": 1.0 }
+      ]
+    },
+    {
+      "name": "Terrain",
+      "superclass": "BasePart",
+      "properties": [
+        { "name": "WaterColor", "type": "Color3", "default": [0.047, 0.329, 0.361] },
+        { "name": "WaterReflectance", "type": "float", "default": 1.0 },
+        { "name": "WaterTransparency", "type": "float", "default": 0.3 },
+        { "name": "WaterWaveSize", "type": "float", "default": 0.15 },
+        { "name": "WaterWaveSpeed", "type": "float", "default": 10.0 }
+      ]
+    },
+    {
+      "name": "Model",
+      "superclass": "PVInstance",
+      "properties": [
+        { "name": "PrimaryPart", "type": "Object", "default": null },
+        { "name": "WorldPivot", "type": "CFrame", "default": "identity" },
+        { "name": "Scale", "type": "float", "default": 1.0 }
+      ]
+    },
+    {
+      "name": "WorldRoot",
+      "superclass": "Model",
+      "properties": []
+    },
+    {
+      "name": "Workspace",
+      "superclass": "WorldRoot",
+      "properties": [
+        { "name": "Gravity", "type": "float", "default": 196.2 },
+        { "name": "FallenPartsDestroyHeight", "type": "float", "default": -500.0 },
+        { "name": "StreamingEnabled", "type": "bool", "default": false }
+      ]
+    },
+    { "name": "WorldModel", "superclass": "WorldRoot", "properties": [] },
+    { "name": "Folder", "superclass": "Instance", "properties": [] },
+    { "name": "Configuration", "superclass": "Instance", "properties": [] },
+    { "name": "Actor", "superclass": "Model", "properties": [] },
+    {
+      "name": "Camera",
+      "superclass": "Instance",
+      "properties": [
+        { "name": "CFrame", "type": "CFrame", "default": "identity" },
+        { "name": "FieldOfView", "type": "float", "default": 70.0 },
+        { "name": "CameraType", "type": "string", "default": "Custom" }
+      ]
+    },
+    {
+      "name": "Attachment",
+      "superclass": "Instance",
+      "properties": [
+        { "name": "CFrame", "type": "CFrame", "default": "identity" },
+        { "name": "Visible", "type": "bool", "default": false }
+      ]
+    },
+    {
+      "name": "Bone",
+      "superclass": "Attachment",
+      "properties": [
+        { "name": "Transform", "type": "CFrame", "default": "identity" }
+      ]
+    },
+    {
+      "name": "JointInstance",
+      "superclass": "Instance",
+      "properties": [
+        { "name": "C0", "type": "CFrame", "default": "identity" },
+        { "name": "C1", "type": "CFrame", "default": "identity" },
+        { "name": "Enabled", "type": "bool", "default": true },
+        { "name": "Part0", "type": "Object", "default": null },
+        { "name": "Part1", "type": "Object", "default": null }
+      ]
+    },
+    { "name": "Weld", "superclass": "JointInstance", "properties": [] },
+    { "name": "ManualWeld", "superclass": "JointInstance", "properties": [] },
+    { "name": "Glue", "superclass": "JointInstance", "properties": [] },
+    { "name": "Snap", "superclass": "JointInstance", "properties": [] },
+    { "name": "Rotate", "superclass": "JointInstance", "properties": [] },
+    {
+      "name": "Motor",
+      "superclass": "JointInstance",
+      "properties": [
+        { "name": "CurrentAngle", "type": "float", "default": 0.0 },
+        { "name": "DesiredAngle", "type": "float", "default": 0.0 },
+        { "name": "MaxVelocity", "type": "float", "default": 0.1 }
+      ]
+    },
+    {
+      "name": "Motor6D",
+      "superclass": "Motor",
+      "properties": [
+        { "name": "Transform", "type": "CFrame", "default": "identity" }
+      ]
+    },
+    {
+      "name": "WeldConstraint",
+      "superclass": "Instance",
+      "properties": [
+        { "name": "Enabled", "type": "bool", "default": true },
+        { "name": "Part0", "type": "Object", "default": null },
+        { "name": "Part1", "type": "Object", "default": null }
+      ]
+    },
+    {
+      "name": "Constraint",
+      "superclass": "Instance",
+      "properties": [
+        { "name": "Attachment0", "type": "Object", "default": null },
+        { "name": "Attachment1", "type": "Object", "default": null },
+        { "name": "Enabled", "type": "bool", "default": true },
+        { "name": "Visible", "type": "bool", "default": false }
+      ]
+    },
+    {
+      "name": "HingeConstraint",
+      "superclass": "Constraint",
+      "properties": [
+        { "name": "ActuatorType", "type": "string", "default": "None" },
+        { "name": "AngularVelocity", "type": "float", "default": 0.0 },
+        { "name": "MotorMaxTorque", "type": "float", "default": 10000.0 },
+        { "name": "LimitsEnabled", "type": "bool", "default": false },
+        { "name": "LowerAngle", "type": "float", "default": -45.0 },
+        { "name": "UpperAngle", "type": "float", "default": 45.0 }
+      ]
+    },
+    {
+      "name": "RopeConstraint",
+      "superclass": "Constraint",
+      "properties": [
+        { "name": "Length", "type": "float", "default": 10.0 },
+        { "name": "Restitution", "type": "float", "default": 0.0 }
+      ]
+    },
+    {
+      "name": "SpringConstraint",
+      "superclass": "Constraint",
+      "properties": [
+        { "name": "Stiffness", "type": "float", "default": 180.0 },
+        { "name": "Damping", "type": "float", "default": 14.0 },
+        { "name": "FreeLength", "type": "float", "default": 6.0 }
+      ]
+    },
+    { "name": "BallSocketConstraint", "superclass": "Constraint", "properties": [] },
+    { "name": "PrismaticConstraint", "superclass": "Constraint", "properties": [] },
+    { "name": "CylindricalConstraint", "superclass": "Constraint", "properties": [] },
+    { "name": "PlaneConstraint", "superclass": "Constraint", "properties": [] },
+    { "name": "RigidConstraint", "superclass": "Constraint", "properties": [] },
+    { "name": "RodConstraint", "superclass": "Constraint", "properties": [] },
+    { "name": "TorsionSpringConstraint", "superclass": "Constraint", "properties": [] },
+    { "name": "UniversalConstraint", "superclass": "Constraint", "properties": [] },
+    { "name": "LineForce", "superclass": "Constraint", "properties": [] },
+    { "name": "NoCollisionConstraint", "superclass": "Constraint", "properties": [] },
+    { "name": "AlignPosition", "superclass": "Constraint", "properties": [] },
+    { "name": "AlignOrientation", "superclass": "Constraint", "properties": [] },
+    { "name": "LinearVelocity", "superclass": "Constraint", "properties": [] },
+    { "name": "AngularVelocity", "superclass": "Constraint", "properties": [] },
+    { "name": "VectorForce", "superclass": "Constraint", "properties": [] },
+    { "name": "Torque", "superclass": "Constraint", "properties": [] },
+    { "name": "BodyMover", "superclass": "Instance", "properties": [] },
+    {
+      "name": "BodyVelocity",
+      "superclass": "BodyMover",
+      "properties": [
+        { "name": "Velocity", "type": "Vector3", "default": [0, 0, 0] },
+        { "name": "MaxForce", "type": "Vector3", "default": [4000, 4000, 4000] },
+        { "name": "P", "type": "float", "default": 1250.0 }
+      ]
+    },
+    {
+      "name": "BodyForce",
+      "superclass": "BodyMover",
+      "properties": [
+        { "name": "Force", "type": "Vector3", "default": [0, 0, 0] }
+      ]
+    },
+    {
+      "name": "BodyGyro",
+      "superclass": "BodyMover",
+      "properties": [
+        { "name": "CFrame", "type": "CFrame", "default": "identity" },
+        { "name": "MaxTorque", "type": "Vector3", "default": [400000, 0, 400000] },
+        { "name": "P", "type": "float", "default": 3000.0 },
+        { "name": "D", "type": "float", "default": 500.0 }
+      ]
+    },
+    {
+      "name": "BodyPosition",
+      "superclass": "BodyMover",
+      "properties": [
+        { "name": "Position", "type": "Vector3", "default": [0, 0, 0] },
+        { "name": "MaxForce", "type": "Vector3", "default": [4000, 4000, 4000] },
+        { "name": "P", "type": "float", "default": 10000.0 },
+        { "name": "D", "type": "float", "default": 1250.0 }
+      ]
+    },
+    {
+      "name": "BodyAngularVelocity",
+      "superclass": "BodyMover",
+      "properties": [
+        { "name": "AngularVelocity", "type": "Vector3", "default": [0, 0, 0] },
+        { "name": "MaxTorque", "type": "Vector3", "default": [4000, 4000, 4000] },
+        { "name": "P", "type": "float", "default": 1250.0 }
+      ]
+    },
+    {
+      "name": "Light",
+      "superclass": "Instance",
+      "properties": [
+        { "name": "Brightness", "type": "float", "default": 1.0 },
+        { "name": "Color", "type": "Color3", "default": [1, 1, 1] },
+        { "name": "Enabled", "type": "bool", "default": true },
+        { "name": "Shadows", "type": "bool", "default": false }
+      ]
+    },
+    {
+      "name": "PointLight",
+      "superclass": "Light",
+      "properties": [
+        { "name": "Range", "type": "float", "default": 16.0 }
+      ]
+    },
+    {
+      "name": "SpotLight",
+      "superclass": "Light",
+      "properties": [
+        { "name": "Range", "type": "float", "default": 16.0 },
+        { "name": "Angle", "type": "float", "default": 90.0 },
+        { "name": "Face", "type": "NormalId", "default": "Front" }
+      ]
+    },
+    {
+      "name": "SurfaceLight",
+      "superclass": "Light",
+      "properties": [
+        { "name": "Range", "type": "float", "default": 16.0 },
+        { "name": "Angle", "type": "float", "default": 90.0 },
+        { "name": "Face", "type": "NormalId", "default": "Front" }
+      ]
+    },
+    {
+      "name": "Humanoid",
+      "superclass": "Instance",
+      "properties": [
+        { "name": "Health", "type": "float", "default": 100.0 },
+        { "name": "MaxHealth", "type": "float", "default": 100.0 },
+        { "name": "WalkSpeed", "type": "float", "default": 16.0 },
+        { "name": "JumpPower", "type": "float", "default": 50.0 },
+        { "name": "JumpHeight", "type": "float", "default": 7.2 },
+        { "name": "UseJumpPower", "type": "bool", "default": true },
+        { "name": "HipHeight", "type": "float", "default": 0.0 },
+        { "name": "AutoRotate", "type": "bool", "default": true },
+        { "name": "RigType", "type": "HumanoidRigType", "default": "R6" },
+        { "name": "PlatformStand", "type": "bool", "default": false },
+        { "name": "Sit", "type": "bool", "default": false }
+      ]
+    },
+    { "name": "HumanoidDescription", "superclass": "Instance", "properties": [ { "name": "HeadScale", "type": "float", "default": 1.0 }, { "name": "DepthScale", "type": "float", "default": 1.0 }, { "name": "HeightScale", "type": "float", "default": 1.0 }, { "name": "WidthScale", "type": "float", "default": 1.0 } ] },
+    { "name": "BodyPartDescription", "superclass": "Instance", "properties": [] },
+    { "name": "AccessoryDescription", "superclass": "Instance", "properties": [] },
+    { "name": "CharacterMesh", "superclass": "Instance", "properties": [] },
+    { "name": "BodyColors", "superclass": "Instance", "properties": [] },
+    { "name": "Shirt", "superclass": "Instance", "properties": [ { "name": "ShirtTemplate", "type": "Content", "default": "" } ] },
+    { "name": "Pants", "superclass": "Instance", "properties": [ { "name": "PantsTemplate", "type": "Content", "default": "" } ] },
+    { "name": "ShirtGraphic", "superclass": "Instance", "properties": [ { "name": "Graphic", "type": "Content", "default": "" } ] },
+    { "name": "Accoutrement", "superclass": "Instance", "properties": [] },
+    { "name": "Accessory", "superclass": "Accoutrement", "properties": [] },
+    { "name": "Hat", "superclass": "Accoutrement", "properties": [] },
+    { "name": "BackpackItem", "superclass": "Instance", "properties": [ { "name": "TextureId", "type": "Content", "default": "" } ] },
+    { "name": "Tool", "superclass": "BackpackItem", "properties": [ { "name": "CanBeDropped", "type": "bool", "default": true }, { "name": "RequiresHandle", "type": "bool", "default": true }, { "name": "ToolTip", "type": "string", "default": "" } ] },
+    { "name": "HopperBin", "superclass": "BackpackItem", "properties": [] },
+    { "name": "ValueBase", "superclass": "Instance", "properties": [] },
+    { "name": "IntValue", "superclass": "ValueBase", "properties": [ { "name": "Value", "type": "int", "default": 0 } ] },
+    { "name": "Int64Value", "superclass": "ValueBase", "properties": [ { "name": "Value", "type": "int", "default": 0 } ] },
+    { "name": "NumberValue", "superclass": "ValueBase", "properties": [ { "name": "Value", "type": "double", "default": 0.0 } ] },
+    { "name": "StringValue", "superclass": "ValueBase", "properties": [ { "name": "Value", "type": "string", "default": "" } ] },
+    { "name": "BoolValue", "superclass": "ValueBase", "properties": [ { "name": "Value", "type": "bool", "default": false } ] },
+    { "name": "ObjectValue", "superclass": "ValueBase", "properties": [ { "name": "Value", "type": "Object", "default": null } ] },
+    { "name": "Color3Value", "superclass": "ValueBase", "properties": [ { "name": "Value", "type": "Color3", "default": [1, 1, 1] } ] },
+    { "name": "Vector3Value", "superclass": "ValueBase", "properties": [ { "name": "Value", "type": "Vector3", "default": [0, 0, 0] } ] },
+    { "name": "CFrameValue", "superclass": "ValueBase", "properties": [ { "name": "Value", "type": "CFrame", "default": "identity" } ] },
+    { "name": "BrickColorValue", "superclass": "ValueBase", "properties": [] },
+    { "name": "RayValue", "superclass": "ValueBase", "properties": [] },
+    { "name": "Animation", "superclass": "Instance", "properties": [ { "name": "AnimationId", "type": "Content", "default": "" } ] },
+    { "name": "AnimationClip", "superclass": "Instance", "properties": [ { "name": "Loop", "type": "bool", "default": true } ] },
+    { "name": "KeyframeSequence", "superclass": "AnimationClip", "properties": [] },
+    { "name": "Keyframe", "superclass": "Instance", "properties": [ { "name": "Time", "type": "float", "default": 0.0 } ] },
+    { "name": "PoseBase", "superclass": "Instance", "properties": [ { "name": "Weight", "type": "float", "default": 1.0 } ] },
+    { "name": "Pose", "superclass": "PoseBase", "properties": [ { "name": "CFrame", "type": "CFrame", "default": "identity" } ] },
+    { "name": "NumberPose", "superclass": "PoseBase", "properties": [ { "name": "Value", "type": "float", "default": 0.0 } ] },
+    { "name": "KeyframeMarker", "superclass": "Instance", "properties": [ { "name": "Value", "type": "string", "default": "" } ] },
+    { "name": "AnimationController", "superclass": "Instance", "properties": [] },
+    { "name": "Animator", "superclass": "Instance", "properties": [] },
+    { "name": "GuiBase", "superclass": "Instance", "properties": [] },
+    { "name": "GuiBase2d", "superclass": "GuiBase", "properties": [] },
+    {
+      "name": "GuiObject",
+      "superclass": "GuiBase2d",
+      "properties": [
+        { "name": "Visible", "type": "bool", "default": true },
+        { "name": "BackgroundColor3", "type": "Color3", "default": [1, 1, 1] },
+        { "name": "BackgroundTransparency", "type": "float", "default": 0.0 },
+        { "name": "BorderColor3", "type": "Color3", "default": [0.106, 0.165, 0.208] },
+        { "name": "BorderSizePixel", "type": "int", "default": 1 },
+        { "name": "ClipsDescendants", "type": "bool", "default": false },
+        { "name": "LayoutOrder", "type": "int", "default": 0 },
+        { "name": "ZIndex", "type": "int", "default": 1 },
+        { "name": "Rotation", "type": "float", "default": 0.0 }
+      ]
+    },
+    { "name": "Frame", "superclass": "GuiObject", "properties": [] },
+    { "name": "CanvasGroup", "superclass": "GuiObject", "properties": [] },
+    { "name": "ScrollingFrame", "superclass": "GuiObject", "properties": [] },
+    { "name": "ViewportFrame", "superclass": "GuiObject", "properties": [] },
+    { "name": "TextLabel", "superclass": "GuiObject", "properties": [ { "name": "Text", "type": "string", "default": "Label" }, { "name": "TextSize", "type": "float", "default": 14.0 } ] },
+    { "name": "TextButton", "superclass": "GuiObject", "properties": [ { "name": "Text", "type": "string", "default": "Button" }, { "name": "TextSize", "type": "float", "default": 14.0 } ] },
+    { "name": "TextBox", "superclass": "GuiObject", "properties": [ { "name": "Text", "type": "string", "default": "" }, { "name": "PlaceholderText", "type": "string", "default": "" } ] },
+    { "name": "ImageLabel", "superclass": "GuiObject", "properties": [ { "name": "Image", "type": "Content", "default": "" }, { "name": "BackgroundTransparency", "type": "float", "default": 1.0 } ] },
+    { "name": "ImageButton", "superclass": "GuiObject", "properties": [ { "name": "Image", "type": "Content", "default": "" }, { "name": "BackgroundTransparency", "type": "float", "default": 1.0 } ] },
+    { "name": "LayerCollector", "superclass": "GuiBase2d", "properties": [ { "name": "Enabled", "type": "bool", "default": true } ] },
+    { "name": "ScreenGui", "superclass": "LayerCollector", "properties": [ { "name": "IgnoreGuiInset", "type": "bool", "default": false } ] },
+    { "name": "BillboardGui", "superclass": "LayerCollector", "properties": [ { "name": "MaxDistance", "type": "float", "default": 120.0 } ] },
+    { "name": "SurfaceGui", "superclass": "LayerCollector", "properties": [] },
+    { "name": "GuiMain", "superclass": "ScreenGui", "properties": [] },
+    { "name": "UIBase", "superclass": "Instance", "properties": [] },
+    { "name": "UIComponent", "superclass": "UIBase", "properties": [] },
+    { "name": "UICorner", "superclass": "UIComponent", "properties": [] },
+    { "name": "UIStroke", "superclass": "UIComponent", "properties": [] },
+    { "name": "UIScale", "superclass": "UIComponent", "properties": [ { "name": "Scale", "type": "float", "default": 1.0 } ] },
+    { "name": "UIGradient", "superclass": "UIComponent", "properties": [] },
+    { "name": "UIPadding", "superclass": "UIComponent", "properties": [] },
+    { "name": "UIConstraint", "superclass": "UIComponent", "properties": [] },
+    { "name": "UIAspectRatioConstraint", "superclass": "UIConstraint", "properties": [ { "name": "AspectRatio", "type": "float", "default": 1.0 } ] },
+    { "name": "UISizeConstraint", "superclass": "UIConstraint", "properties": [] },
+    { "name": "UIFlexItem", "superclass": "UIComponent", "properties": [] },
+    { "name": "UILayout", "superclass": "UIComponent", "properties": [] },
+    { "name": "UIListLayout", "superclass": "UILayout", "properties": [] },
+    { "name": "UIGridLayout", "superclass": "UILayout", "properties": [] },
+    { "name": "UIPageLayout", "superclass": "UILayout", "properties": [] },
+    { "name": "UITableLayout", "superclass": "UILayout", "properties": [] },
+    { "name": "DragDetector", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true } ] },
+    { "name": "LuaSourceContainer", "superclass": "Instance", "properties": [] },
+    { "name": "BaseScript", "superclass": "LuaSourceContainer", "properties": [ { "name": "Disabled", "type": "bool", "default": false }, { "name": "Enabled", "type": "bool", "default": true } ] },
+    { "name": "Script", "superclass": "BaseScript", "properties": [ { "name": "RunContext", "type": "RunContext", "default": "Legacy" } ] },
+    { "name": "LocalScript", "superclass": "Script", "properties": [] },
+    { "name": "ModuleScript", "superclass": "LuaSourceContainer", "properties": [] },
+    { "name": "Sound", "superclass": "Instance", "properties": [ { "name": "SoundId", "type": "Content", "default": "" }, { "name": "Volume", "type": "float", "default": 0.5 }, { "name": "Looped", "type": "bool", "default": false }, { "name": "Playing", "type": "bool", "default": false }, { "name": "PlaybackSpeed", "type": "float", "default": 1.0 } ] },
+    { "name": "SoundGroup", "superclass": "Instance", "properties": [ { "name": "Volume", "type": "float", "default": 1.0 } ] },
+    { "name": "SoundEffect", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true } ] },
+    { "name": "EqualizerSoundEffect", "superclass": "SoundEffect", "properties": [] },
+    { "name": "ReverbSoundEffect", "superclass": "SoundEffect", "properties": [] },
+    { "name": "CompressorSoundEffect", "superclass": "SoundEffect", "properties": [] },
+    { "name": "DistortionSoundEffect", "superclass": "SoundEffect", "properties": [] },
+    { "name": "EchoSoundEffect", "superclass": "SoundEffect", "properties": [] },
+    { "name": "TremoloSoundEffect", "superclass": "SoundEffect", "properties": [] },
+    { "name": "PitchShiftSoundEffect", "superclass": "SoundEffect", "properties": [] },
+    { "name": "AudioPlayer", "superclass": "Instance", "properties": [ { "name": "Volume", "type": "float", "default": 0.5 } ] },
+    { "name": "AudioDeviceInput", "superclass": "Instance", "properties": [] },
+    { "name": "AudioEmitter", "superclass": "Instance", "properties": [] },
+    { "name": "AudioListener", "superclass": "Instance", "properties": [] },
+    { "name": "AudioEqualizer", "superclass": "Instance", "properties": [] },
+    { "name": "AudioReverb", "superclass": "Instance", "properties": [] },
+    { "name": "AudioCompressor", "superclass": "Instance", "properties": [] },
+    { "name": "AudioDistortion", "superclass": "Instance", "properties": [] },
+    { "name": "AudioEcho", "superclass": "Instance", "properties": [] },
+    { "name": "AudioPitchShifter", "superclass": "Instance", "properties": [] },
+    { "name": "Wire", "superclass": "Instance", "properties": [] },
+    { "name": "ParticleEmitter", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true }, { "name": "Rate", "type": "float", "default": 20.0 } ] },
+    { "name": "Beam", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true }, { "name": "Width0", "type": "float", "default": 1.0 }, { "name": "Width1", "type": "float", "default": 1.0 } ] },
+    { "name": "Trail", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true }, { "name": "Lifetime", "type": "float", "default": 2.0 }, { "name": "MinLength", "type": "float", "default": 0.1 } ] },
+    { "name": "Highlight", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true }, { "name": "FillTransparency", "type": "float", "default": 0.5 }, { "name": "OutlineTransparency", "type": "float", "default": 0.0 } ] },
+    { "name": "Fire", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true }, { "name": "Heat", "type": "float", "default": 9.0 }, { "name": "Size", "type": "float", "default": 5.0 }, { "name": "Color", "type": "Color3", "default": [0.925, 0.545, 0.275] } ] },
+    { "name": "Sparkles", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true }, { "name": "SparkleColor", "type": "Color3", "default": [0.565, 0.098, 1.0] } ] },
+    { "name": "Smoke", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true }, { "name": "Opacity", "type": "float", "default": 0.5 }, { "name": "RiseVelocity", "type": "float", "default": 1.0 }, { "name": "Size", "type": "float", "default": 1.0 } ] },
+    { "name": "Explosion", "superclass": "Instance", "properties": [ { "name": "BlastPressure", "type": "float", "default": 500000.0 }, { "name": "BlastRadius", "type": "float", "default": 4.0 }, { "name": "DestroyJointRadiusPercent", "type": "float", "default": 1.0 }, { "name": "Visible", "type": "bool", "default": true } ] },
+    { "name": "ProximityPrompt", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true }, { "name": "ActionText", "type": "string", "default": "Interact" }, { "name": "HoldDuration", "type": "float", "default": 0.0 }, { "name": "MaxActivationDistance", "type": "float", "default": 10.0 } ] },
+    { "name": "ClickDetector", "superclass": "Instance", "properties": [ { "name": "MaxActivationDistance", "type": "float", "default": 32.0 } ] },
+    { "name": "PostEffect", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true } ] },
+    { "name": "ColorCorrectionEffect", "superclass": "PostEffect", "properties": [ { "name": "Brightness", "type": "float", "default": 0.0 }, { "name": "Contrast", "type": "float", "default": 0.0 }, { "name": "Saturation", "type": "float", "default": 0.0 } ] },
+    { "name": "BloomEffect", "superclass": "PostEffect", "properties": [ { "name": "Intensity", "type": "float", "default": 1.0 }, { "name": "Size", "type": "float", "default": 24.0 }, { "name": "Threshold", "type": "float", "default": 2.0 } ] },
+    { "name": "BlurEffect", "superclass": "PostEffect", "properties": [ { "name": "Size", "type": "float", "default": 24.0 } ] },
+    { "name": "SunRaysEffect", "superclass": "PostEffect", "properties": [ { "name": "Intensity", "type": "float", "default": 0.25 }, { "name": "Spread", "type": "float", "default": 1.0 } ] },
+    { "name": "DepthOfFieldEffect", "superclass": "PostEffect", "properties": [ { "name": "FocusDistance", "type": "float", "default": 0.05 }, { "name": "InFocusRadius", "type": "float", "default": 30.0 } ] },
+    { "name": "Sky", "superclass": "Instance", "properties": [] },
+    { "name": "Atmosphere", "superclass": "Instance", "properties": [ { "name": "Density", "type": "float", "default": 0.395 }, { "name": "Offset", "type": "float", "default": 0.0 }, { "name": "Glare", "type": "float", "default": 0.0 }, { "name": "Haze", "type": "float", "default": 0.0 } ] },
+    { "name": "Clouds", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true }, { "name": "Cover", "type": "float", "default": 0.5 }, { "name": "Density", "type": "float", "default": 0.7 } ] },
+    { "name": "FaceInstance", "superclass": "Instance", "properties": [ { "name": "Face", "type": "NormalId", "default": "Front" } ] },
+    { "name": "Decal", "superclass": "FaceInstance", "properties": [ { "name": "Texture", "type": "Content", "default": "" }, { "name": "Transparency", "type": "float", "default": 0.0 } ] },
+    { "name": "Texture", "superclass": "Decal", "properties": [ { "name": "StudsPerTileU", "type": "float", "default": 2.0 }, { "name": "StudsPerTileV", "type": "float", "default": 2.0 } ] },
+    { "name": "DataModelMesh", "superclass": "Instance", "properties": [ { "name": "Scale", "type": "Vector3", "default": [1, 1, 1] } ] },
+    { "name": "SpecialMesh", "superclass": "DataModelMesh", "properties": [ { "name": "MeshId", "type": "Content", "default": "" }, { "name": "TextureId", "type": "Content", "default": "" } ] },
+    { "name": "BlockMesh", "superclass": "DataModelMesh", "properties": [] },
+    { "name": "CylinderMesh", "superclass": "DataModelMesh", "properties": [] },
+    { "name": "SurfaceAppearance", "superclass": "Instance", "properties": [] },
+    { "name": "IKControl", "superclass": "Instance", "properties": [ { "name": "Enabled", "type": "bool", "default": true }, { "name": "Weight", "type": "float", "default": 1.0 } ] },
+    { "name": "WrapLayer", "superclass": "Instance", "properties": [ { "name": "Order", "type": "int", "default": 1 }, { "name": "Puffiness", "type": "float", "default": 1.0 } ] },
+    { "name": "WrapTarget", "superclass": "Instance", "properties": [] },
+    { "name": "RemoteEvent", "superclass": "Instance", "properties": [] },
+    { "name": "RemoteFunction", "superclass": "Instance", "properties": [] },
+    { "name": "BindableEvent", "superclass": "Instance", "properties": [] },
+    { "name": "BindableFunction", "superclass": "Instance", "properties": [] },
+    { "name": "DataModel", "superclass": "Instance", "properties": [] },
+    { "name": "Lighting", "superclass": "Instance", "properties": [ { "name": "ClockTime", "type": "float", "default": 14.0 }, { "name": "Brightness", "type": "float", "default": 2.0 }, { "name": "FogEnd", "type": "float", "default": 100000.0 } ] },
+    { "name": "Players", "superclass": "Instance", "properties": [ { "name": "MaxPlayers", "type": "int", "default": 50 } ] },
+    { "name": "Player", "superclass": "Instance", "properties": [ { "name": "UserId", "type": "int", "default": 1 } ] },
+    { "name": "ReplicatedStorage", "superclass": "Instance", "properties": [] },
+    { "name": "ReplicatedFirst", "superclass": "Instance", "properties": [] },
+    { "name": "ServerStorage", "superclass": "Instance", "properties": [] },
+    { "name": "ServerScriptService", "superclass": "Instance", "properties": [] },
+    { "name": "StarterGui", "superclass": "Instance", "properties": [] },
+    { "name": "StarterPack", "superclass": "Instance", "properties": [] },
+    { "name": "StarterPlayer", "superclass": "Instance", "properties": [] },
+    { "name": "PlayerGui", "superclass": "Instance", "properties": [] },
+    { "name": "Backpack", "superclass": "Instance", "properties": [] },
+    { "name": "PlayerScripts", "superclass": "Instance", "properties": [] },
+    { "name": "Teams", "superclass": "Instance", "properties": [] },
+    { "name": "Team", "superclass": "Instance", "properties": [ { "name": "AutoAssignable", "type": "bool", "default": true } ] },
+    { "name": "SoundService", "superclass": "Instance", "properties": [] },
+    { "name": "MaterialService", "superclass": "Instance", "properties": [] },
+    { "name": "MaterialVariant", "superclass": "Instance", "properties": [] }
+  ]
+}

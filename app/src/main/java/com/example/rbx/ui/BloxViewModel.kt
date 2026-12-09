@@ -48,6 +48,7 @@ class BloxViewModel(application: Application) : AndroidViewModel(application) {
     private val _assetStatsTick = MutableStateFlow(0)
 
     init {
+        com.example.rbx.model.RbxApiSchema.ensureLoaded(application)
         viewModelScope.launch {
             _bundledPlaces.value = repository.inspectBundledCatalogStats()
         }

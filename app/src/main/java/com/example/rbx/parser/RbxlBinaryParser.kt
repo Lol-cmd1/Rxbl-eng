@@ -224,10 +224,10 @@ object RbxlBinaryParser {
                 if (target != null) {
                     inst.properties[propName] = target
                 } else {
-                    inst.properties.remove(propName)
+                    inst.removeRawProperty(propName)
                 }
             } else {
-                inst.properties.remove(propName)
+                inst.removeRawProperty(propName)
             }
         }
 
