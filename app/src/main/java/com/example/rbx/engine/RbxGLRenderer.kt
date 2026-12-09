@@ -66,7 +66,9 @@ class RbxGLRenderer(
     private var beamShader: BeamTrailShaderProgram? = null
     private var postFxShader: PostFxShaderProgram? = null
     private val meshLibrary = MeshLibrary()
-    private val glTextures = HashMap<String, Int>()
+    private val glTextures = GpuTextureLruCache()
+    private var glFrameIndex = 0
+    private var supportsEtc2 = true
     private var skyboxCubeTex = 0
     private var skyboxKey = ""
     private var proceduralSkyCubeTex = 0
@@ -120,16 +122,23 @@ class RbxGLRenderer(
     private val modelMatrix = FloatArray(16)
     private val identityMatrix = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
 
-    private val lightPosRange = FloatArray(8 * 4)
-    private val lightColorBright = FloatArray(8 * 4)
-    private val lightDirCone = FloatArray(8 * 4)
+    private val lightPosRange = FloatArray(ScreenTileLightGrid.MAX_SCENE_LIGHTS * 4)
+    private val lightColorBright = FloatArray(ScreenTileLightGrid.MAX_SCENE_LIGHTS * 4)
+    private val lightDirCone = FloatArray(ScreenTileLightGrid.MAX_SCENE_LIGHTS * 4)
+    private val tileLightGrid = ScreenTileLightGrid()
+    private var lightTileTex = 0
 
     // Reusable instance batching buffers (24 floats/instance)
     private var instanceScratch = FloatArray(24 * 64)
-    private val instanceBatches = HashMap<String, BatchGroup>()
+    private val instanceBatches = HashMap<InstanceBatchKey, BatchGroup>()
     private val nonBatchableParts = ArrayList<RbxInstance>()
+    private val activeStaticChunkKeys = HashSet<String>()
+    private val drawnStaticChunkIds = HashSet<Int>()
+    private val excludedStaticChunkIds = HashSet<Int>()
+    private val readyStaticChunkMeshes = ArrayList<MeshLibrary.GpuMesh>()
 
     private class BatchGroup(
+        val key: InstanceBatchKey,
         val gpuMesh: MeshLibrary.GpuMesh,
         val boundsCenter: Vec3,
         val boundsSize: Vec3,
@@ -162,9 +171,45 @@ class RbxGLRenderer(
         meshLibrary.initAll()
         initShadowFbos()
         initViewportFrameFbo()
+        initLightTileTex()
+        supportsEtc2 = queryEtc2Support()
         val now = System.nanoTime()
         lastFrameNs = now
         lastFpsTimestampNs = now
+    }
+
+    private fun initLightTileTex() {
+        val ids = IntArray(1)
+        GLES30.glGenTextures(1, ids, 0)
+        lightTileTex = ids[0]
+        if (lightTileTex == 0) return
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lightTileTex)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+            ScreenTileLightGrid.TEX_WIDTH, ScreenTileLightGrid.TEX_HEIGHT,
+            0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+        )
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+    }
+
+    private fun queryEtc2Support(): Boolean {
+        val countArr = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_NUM_COMPRESSED_TEXTURE_FORMATS, countArr, 0)
+        val count = countArr[0]
+        if (count <= 0) return true // Mandatory in OpenGL ES 3.0 core
+        val fmts = IntArray(count)
+        GLES30.glGetIntegerv(GLES30.GL_COMPRESSED_TEXTURE_FORMATS, fmts, 0)
+        var hasRgb = false
+        var hasRgba = false
+        for (f in fmts) {
+            if (f == Etc2Compressor.GL_COMPRESSED_RGB8_ETC2) hasRgb = true
+            if (f == Etc2Compressor.GL_COMPRESSED_RGBA8_ETC2_EAC) hasRgba = true
+        }
+        return hasRgb && hasRgba
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -174,6 +219,21 @@ class RbxGLRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
+        glFrameIndex++
+        when (controller.hudState.value.graphicsQuality) {
+            GraphicsQuality.LOW -> {
+                glTextures.maxBytes = 32L * 1024L * 1024L
+                glTextures.maxEntries = 96
+            }
+            GraphicsQuality.MEDIUM -> {
+                glTextures.maxBytes = 64L * 1024L * 1024L
+                glTextures.maxEntries = 192
+            }
+            GraphicsQuality.HIGH -> {
+                glTextures.maxBytes = 128L * 1024L * 1024L
+                glTextures.maxEntries = 384
+            }
+        }
         val now = System.nanoTime()
         val dt = ((now - lastFrameNs) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.05f)
         lastFrameNs = now
@@ -386,6 +446,7 @@ class RbxGLRenderer(
         GLES30.glUniformMatrix4fv(wShader.uViewProj, 1, false, viewProjMatrix, 0)
         GLES30.glUniformMatrix4fv(wShader.uLightViewProj, 1, false, lightViewProjMatrix, 0)
         GLES30.glUniform1i(wShader.uInstanced, 0)
+        GLES30.glUniform1i(wShader.uStaticBatch, 0)
         GLES30.glUniform1i(wShader.uUseVertexColor, 0)
         GLES30.glUniform1f(wShader.uTime, elapsedSec)
         GLES30.glUniform3f(wShader.uCameraPos, snapshot.cameraPos.x, snapshot.cameraPos.y, snapshot.cameraPos.z)
@@ -454,7 +515,7 @@ class RbxGLRenderer(
 
         highlightedQueue.clear()
 
-        val lightCount = snapshot.dynamicLights.size.coerceAtMost(8)
+        val lightCount = snapshot.dynamicLights.size.coerceAtMost(ScreenTileLightGrid.MAX_SCENE_LIGHTS)
         GLES30.glUniform1i(wShader.uLightCount, lightCount)
         for (i in 0 until lightCount) {
             val l = snapshot.dynamicLights[i]
@@ -476,8 +537,22 @@ class RbxGLRenderer(
             GLES30.glUniform4fv(wShader.uLightColorBright, lightCount, lightColorBright, 0)
             GLES30.glUniform4fv(wShader.uLightDirCone, lightCount, lightDirCone, 0)
         }
+        if (lightCount > 0 && lightTileTex != 0) {
+            tileLightGrid.build(snapshot.dynamicLights, viewProjMatrix, snapshot.cameraPos)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE8)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lightTileTex)
+            GLES30.glTexSubImage2D(
+                GLES30.GL_TEXTURE_2D, 0, 0, 0,
+                ScreenTileLightGrid.TEX_WIDTH, ScreenTileLightGrid.TEX_HEIGHT,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, tileLightGrid.pixelBuffer
+            )
+            GLES30.glUniform1i(wShader.uLightTileTex, 8)
+            GLES30.glUniform1i(wShader.uHasLightGrid, 1)
+        } else {
+            GLES30.glUniform1i(wShader.uHasLightGrid, 0)
+        }
 
-        // 4. Opaque Parts with Mesh-Level Instanced Batching
+        // 4. Opaque Parts with Static Chunk Merging + Textured/PBR Instanced Batching
         drawCalls += drawOpaquePartsBatched(wShader, snapshot, hasVoxelTerrain)
 
         // 5. Smooth Voxel Terrain Solid Surface Nets Chunks
@@ -746,19 +821,106 @@ class RbxGLRenderer(
         snapshot: RenderSnapshot,
         hasVoxelTerrain: Boolean
     ): Int {
+        var calls = 0
+
+        // 4a. Static spatial merged chunks (Block / Wedge / CornerWedge untextured anchored geometry)
+        val spatialIndex = controller.place.spatialIndex
+        val staticChunks = spatialIndex.staticChunks
+        val coveredPartChunkIds = spatialIndex.partChunkIds
+        activeStaticChunkKeys.clear()
+        drawnStaticChunkIds.clear()
+        excludedStaticChunkIds.clear()
+        readyStaticChunkMeshes.clear()
+
+        if (staticChunks.isNotEmpty()) {
+            snapshot.selectedPartId?.let { selId ->
+                coveredPartChunkIds[selId]?.let { excludedStaticChunkIds.add(it) }
+            }
+            for (hlPartId in snapshot.highlightByPartId.keys) {
+                coveredPartChunkIds[hlPartId]?.let { excludedStaticChunkIds.add(it) }
+            }
+
+            val camFwd = (snapshot.cameraTarget - snapshot.cameraPos).normalized()
+            val camPos = snapshot.cameraPos
+            var builtThisFrame = 0
+
+            for (i in staticChunks.indices) {
+                val chunk = staticChunks[i]
+                activeStaticChunkKeys.add(chunk.chunkKey)
+                if (chunk.chunkId in excludedStaticChunkIds) continue
+
+                val toChunkX = chunk.boundsCenter.x - camPos.x
+                val toChunkY = chunk.boundsCenter.y - camPos.y
+                val toChunkZ = chunk.boundsCenter.z - camPos.z
+                val depth = toChunkX * camFwd.x + toChunkY * camFwd.y + toChunkZ * camFwd.z
+                if (depth + chunk.boundsRadius < 0.35f) continue
+                val distSq = toChunkX * toChunkX + toChunkY * toChunkY + toChunkZ * toChunkZ
+                val maxDrawDist = 1400f + chunk.boundsRadius * 4f
+                if (distSq > maxDrawDist * maxDrawDist) continue
+
+                if (meshLibrary.hasStaticChunk(chunk.chunkKey, chunk.revision)) {
+                    val gpu = meshLibrary.getOrUpdateStaticChunk(
+                        chunk.chunkKey,
+                        chunk.revision,
+                        SpatialPartIndex.StaticChunkGeometry(FloatArray(0), IntArray(0))
+                    )
+                    if (gpu != null) {
+                        readyStaticChunkMeshes.add(gpu)
+                        drawnStaticChunkIds.add(chunk.chunkId)
+                    }
+                } else if (builtThisFrame < 4) {
+                    val geom = SpatialPartIndex.buildStaticChunkGeometry(chunk.parts)
+                    builtThisFrame++
+                    val gpu = meshLibrary.getOrUpdateStaticChunk(chunk.chunkKey, chunk.revision, geom)
+                    if (gpu != null) {
+                        readyStaticChunkMeshes.add(gpu)
+                        drawnStaticChunkIds.add(chunk.chunkId)
+                    }
+                }
+            }
+
+            if (readyStaticChunkMeshes.isNotEmpty()) {
+                GLES30.glUniform1i(shader.uStaticBatch, 1)
+                GLES30.glUniform1i(shader.uInstanced, 0)
+                GLES30.glUniform1i(shader.uUseVertexColor, 0)
+                GLES30.glUniformMatrix4fv(shader.uModel, 1, false, identityMatrix, 0)
+                GLES30.glUniform1i(shader.uShapeType, 0)
+                GLES30.glUniform1i(shader.uHasTexture, 0)
+                GLES30.glUniform1i(shader.uHasNormalMap, 0)
+                GLES30.glUniform1i(shader.uHasRoughnessMap, 0)
+                GLES30.glUniform1i(shader.uHasMetalnessMap, 0)
+                GLES30.glUniform1i(shader.uSpecialFlag, 0)
+                GLES30.glUniform1i(shader.uIsSelected, 0)
+                GLES30.glUniform1i(shader.uDecalFace, -1)
+                GLES30.glUniform4f(shader.uTexScaleOffset, 0f, 0f, 0f, 0f)
+                GLES30.glUniform1f(shader.uHighlightFillAlpha, 0f)
+                GLES30.glUniform1f(shader.uHighlightOutlineAlpha, 0f)
+                for (i in readyStaticChunkMeshes.indices) {
+                    readyStaticChunkMeshes[i].draw()
+                    calls++
+                }
+                GLES30.glUniform1i(shader.uStaticBatch, 0)
+            }
+        }
+        meshLibrary.pruneStaticChunks(activeStaticChunkKeys)
+
+        // 4b. Classify remaining opaque parts for instanced batching (including textured / Decal / SurfaceAppearance PBR)
         instanceBatches.values.forEach { it.parts.clear() }
         nonBatchableParts.clear()
 
         val assetMgr = controller.assetManager
-        for (part in snapshot.opaqueParts) {
+        val opaque = snapshot.opaqueParts
+        for (i in opaque.indices) {
+            val part = opaque[i]
             if (hasVoxelTerrain && isTerrainVoxelMarker(part)) continue
+
+            val chunkId = coveredPartChunkIds[part.id]
+            if (chunkId != null && chunkId in drawnStaticChunkIds) continue
 
             val isSpecial = part.isSpawnLocation ||
                 part.id == snapshot.selectedPartId ||
                 snapshot.highlightByPartId.containsKey(part.id) ||
-                part.resolveEffectiveTextureId().isNotBlank() ||
-                part.resolveSurfaceAppearance() != null ||
-                part.children.any { it.className == "Bone" }
+                part.hasBoneChild()
 
             if (isSpecial) {
                 nonBatchableParts.add(part)
@@ -773,40 +935,51 @@ class RbxGLRenderer(
                 continue
             }
 
-            val meshKey = part.resolveEffectiveMeshKey()
-            if (meshKey != null) {
-                val lookupId = if (meshKey.startsWith("url:")) {
-                    assetMgr.normalizeAssetId(meshKey.removePrefix("url:"))
-                } else {
-                    meshKey
-                }
-                val decoded = lookupId?.let { assetMgr.decodedMeshes[it] }
-                if (decoded != null) {
-                    val custom = meshLibrary.getOrUploadCustomMesh(lookupId, decoded)
-                    val groupKey = "mesh:$lookupId"
-                    val grp = instanceBatches.getOrPut(groupKey) {
-                        BatchGroup(custom.gpuMesh, custom.boundsCenter, custom.boundsSize, true)
-                    }
-                    grp.parts.add(part)
-                    continue
-                }
-            }
+            val info = OpaqueBatchClassifier.resolveBatchInfo(
+                part = part,
+                normalizeId = assetMgr::normalizeAssetId,
+                hasDecodedMesh = { assetMgr.decodedMeshes.containsKey(it) }
+            )
 
-            val shapeKey = "shape:${part.shape.name}"
-            val grp = instanceBatches.getOrPut(shapeKey) {
-                BatchGroup(meshLibrary.meshFor(part.shape), Vec3.ZERO, Vec3.ONE, false)
+            var batch = instanceBatches[info.key]
+            if (batch == null) {
+                if (info.isCustomMesh && info.lookupMeshId != null) {
+                    val decoded = assetMgr.decodedMeshes[info.lookupMeshId]
+                    if (decoded != null) {
+                        val custom = meshLibrary.getOrUploadCustomMesh(info.lookupMeshId, decoded)
+                        batch = BatchGroup(info.key, custom.gpuMesh, custom.boundsCenter, custom.boundsSize, true)
+                        instanceBatches[info.key] = batch
+                    }
+                }
+                if (batch == null) {
+                    batch = BatchGroup(
+                        info.key,
+                        meshLibrary.meshFor(part.shape),
+                        Vec3.ZERO,
+                        Vec3.ONE,
+                        false
+                    )
+                    instanceBatches[info.key] = batch
+                }
             }
-            grp.parts.add(part)
+            batch.parts.add(part)
         }
 
-        var calls = 0
-        // Draw instanced batches with >= 4 parts
+        // 4c. Draw instanced batches with >= MIN_INSTANCE_GROUP_SIZE (2) parts, including textured/PBR batches
         for (group in instanceBatches.values) {
             val count = group.parts.size
-            if (count < 4) {
-                for (p in group.parts) nonBatchableParts.add(p)
+            if (count == 0) continue
+            if (count < OpaqueBatchClassifier.MIN_INSTANCE_GROUP_SIZE) {
+                for (k in 0 until count) nonBatchableParts.add(group.parts[k])
                 continue
             }
+
+            val bKey = group.key
+            val albedoTex = if (bKey.albedoTexId.isNotEmpty()) resolveGlTexture(bKey.albedoTexId) else 0
+            val normalTex = if (bKey.normalTexId.isNotEmpty()) resolveGlTexture(bKey.normalTexId) else 0
+            val roughTex = if (bKey.roughnessTexId.isNotEmpty()) resolveGlTexture(bKey.roughnessTexId) else 0
+            val metalTex = if (bKey.metalnessTexId.isNotEmpty()) resolveGlTexture(bKey.metalnessTexId) else 0
+
             val neededFloats = count * 24
             if (instanceScratch.size < neededFloats) {
                 instanceScratch = FloatArray(neededFloats)
@@ -818,11 +991,12 @@ class RbxGLRenderer(
                     val sx = p.size.x / group.boundsSize.x.coerceAtLeast(0.001f)
                     val sy = p.size.y / group.boundsSize.y.coerceAtLeast(0.001f)
                     val sz = p.size.z / group.boundsSize.z.coerceAtLeast(0.001f)
-                    val off = Vec3(-group.boundsCenter.x * sx, -group.boundsCenter.y * sy, -group.boundsCenter.z * sz)
-                    val cf = if (off != Vec3.ZERO) p.cframe * CFrame.fromTranslation(off.x, off.y, off.z) else p.cframe
-                    cf.toGlMatrixColumnMajor(Vec3(sx, sy, sz), modelMatrix)
+                    val ox = -group.boundsCenter.x * sx
+                    val oy = -group.boundsCenter.y * sy
+                    val oz = -group.boundsCenter.z * sz
+                    OpaqueBatchClassifier.writeGlMatrixWithLocalOffset(p.cframe, ox, oy, oz, sx, sy, sz, modelMatrix)
                 } else {
-                    p.cframe.toGlMatrixColumnMajor(p.size, modelMatrix)
+                    p.cframe.toGlMatrixColumnMajor(p.size.x, p.size.y, p.size.z, modelMatrix)
                 }
                 System.arraycopy(modelMatrix, 0, instanceScratch, ptr, 16)
                 ptr += 16
@@ -836,28 +1010,79 @@ class RbxGLRenderer(
                 instanceScratch[ptr++] = p.reflectance
             }
 
+            GLES30.glUniform1i(shader.uStaticBatch, 0)
             GLES30.glUniform1i(shader.uInstanced, 1)
             GLES30.glUniform1i(shader.uUseVertexColor, 0)
+            GLES30.glUniform1i(shader.uShapeType, bKey.shapeType)
+            GLES30.glUniform1i(shader.uSpecialFlag, 0)
+            GLES30.glUniform1i(shader.uIsSelected, 0)
+            GLES30.glUniform1f(shader.uHighlightFillAlpha, 0f)
+            GLES30.glUniform1f(shader.uHighlightOutlineAlpha, 0f)
+
+            if (albedoTex != 0) {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, albedoTex)
+                GLES30.glUniform1i(shader.uHasTexture, 1)
+                GLES30.glUniform1i(shader.uDecalFace, bKey.decalFace)
+                GLES30.glUniform4f(
+                    shader.uTexScaleOffset,
+                    bKey.studsPerTileU,
+                    bKey.studsPerTileV,
+                    bKey.offsetStudsU,
+                    bKey.offsetStudsV
+                )
+            } else {
+                GLES30.glUniform1i(shader.uHasTexture, 0)
+                GLES30.glUniform1i(shader.uDecalFace, -1)
+                GLES30.glUniform4f(shader.uTexScaleOffset, 0f, 0f, 0f, 0f)
+            }
+            if (normalTex != 0) {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, normalTex)
+                GLES30.glUniform1i(shader.uHasNormalMap, 1)
+            } else {
+                GLES30.glUniform1i(shader.uHasNormalMap, 0)
+            }
+            if (roughTex != 0) {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, roughTex)
+                GLES30.glUniform1i(shader.uHasRoughnessMap, 1)
+            } else {
+                GLES30.glUniform1i(shader.uHasRoughnessMap, 0)
+            }
+            if (metalTex != 0) {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, metalTex)
+                GLES30.glUniform1i(shader.uHasMetalnessMap, 1)
+            } else {
+                GLES30.glUniform1i(shader.uHasMetalnessMap, 0)
+            }
+
+            meshLibrary.drawInstanced(group.gpuMesh, instanceScratch, count)
+            GLES30.glUniform1i(shader.uInstanced, 0)
+            GLES30.glUniform1i(shader.uShapeType, 0)
             GLES30.glUniform1i(shader.uHasTexture, 0)
             GLES30.glUniform1i(shader.uHasNormalMap, 0)
             GLES30.glUniform1i(shader.uHasRoughnessMap, 0)
             GLES30.glUniform1i(shader.uHasMetalnessMap, 0)
-            GLES30.glUniform1i(shader.uSpecialFlag, 0)
-            GLES30.glUniform1i(shader.uIsSelected, 0)
             GLES30.glUniform1i(shader.uDecalFace, -1)
             GLES30.glUniform4f(shader.uTexScaleOffset, 0f, 0f, 0f, 0f)
-            GLES30.glUniform1f(shader.uHighlightFillAlpha, 0f)
-            GLES30.glUniform1f(shader.uHighlightOutlineAlpha, 0f)
-            meshLibrary.drawInstanced(group.gpuMesh, instanceScratch, count)
-            GLES30.glUniform1i(shader.uInstanced, 0)
             calls++
         }
 
-        // Draw remaining non-instanced / textured / skeletal / union fallback parts
-        for (part in nonBatchableParts) {
+        // 4d. Draw remaining non-instanced / skeletal / selected / union fallback parts
+        for (i in nonBatchableParts.indices) {
+            val part = nonBatchableParts[i]
             calls += drawPartOrUnion(shader, part, snapshot.selectedPartId, snapshot.highlightByPartId[part.id])
         }
         return calls
+    }
+
+    private fun RbxInstance.hasBoneChild(): Boolean {
+        for (i in children.indices) {
+            if (children[i].className == "Bone") return true
+        }
+        return false
     }
 
     private fun drawTerrainSolidChunks(
@@ -996,6 +1221,7 @@ class RbxGLRenderer(
         bonePalette: FloatArray? = null
     ) {
         GLES30.glUniform1i(shader.uInstanced, 0)
+        GLES30.glUniform1i(shader.uStaticBatch, 0)
         GLES30.glUniform1i(shader.uUseVertexColor, 0)
         overrideCf.toGlMatrixColumnMajor(overrideSize, modelMatrix)
         GLES30.glUniformMatrix4fv(shader.uModel, 1, false, modelMatrix, 0)
@@ -1158,7 +1384,13 @@ class RbxGLRenderer(
         val key = urls.joinToString("|")
         val bitmaps = urls.map { u ->
             val id = controller.assetManager.normalizeAssetId(u)
-            id?.let { controller.assetManager.decodedBitmaps[it] }
+            id?.let {
+                val bmp = controller.assetManager.decodedBitmaps[it]
+                if (bmp == null) {
+                    controller.assetManager.requestReloadFromCache(it)
+                }
+                bmp
+            }
         }
         val readyCount = bitmaps.count { it != null && !it.isRecycled }
         if (readyCount == 0) return 0
@@ -1197,12 +1429,90 @@ class RbxGLRenderer(
 
     private fun resolveGlTexture(rawUrl: String): Int {
         if (rawUrl.isBlank()) return 0
-        val id = controller.assetManager.normalizeAssetId(rawUrl) ?: return 0
-        glTextures[id]?.let { return it }
-        val bmp = controller.assetManager.decodedBitmaps[id] ?: return 0
-        val texId = uploadBitmapTexture(bmp)
-        if (texId != 0) glTextures[id] = texId
-        return texId
+        val assetMgr = controller.assetManager
+        val id = assetMgr.normalizeAssetId(rawUrl) ?: return 0
+        val qualityGen = assetMgr.textureQualityGeneration
+
+        val cached = glTextures.getEntry(id, glFrameIndex)
+        if (cached != null && cached.qualityGeneration == qualityGen) {
+            return cached.texId
+        }
+
+        // Prefer background-prepared mip chain / ETC2 compressed buffers
+        val prepared = assetMgr.preparedTextures[id]
+        if (prepared != null) {
+            val uploaded = uploadPreparedTexture(prepared)
+            if (uploaded != 0) {
+                glTextures.put(id, uploaded, prepared.totalBytes, qualityGen, glFrameIndex)
+                return uploaded
+            }
+        }
+
+        val bmp = assetMgr.decodedBitmaps[id]
+        if (bmp != null && !bmp.isRecycled) {
+            val texId = uploadBitmapTexture(bmp)
+            if (texId != 0) {
+                val estBytes = (bmp.width.toLong() * bmp.height.toLong() * 4L * 4L) / 3L
+                glTextures.put(id, texId, estBytes, qualityGen, glFrameIndex)
+                return texId
+            }
+        }
+
+        // If a lower-res GL texture exists while higher-res reload runs asynchronously, keep displaying it
+        assetMgr.requestReloadFromCache(id)
+        return cached?.texId ?: 0
+    }
+
+    private fun uploadPreparedTexture(prepared: PreparedTextureData): Int {
+        if (prepared.mipLevels.isEmpty()) return 0
+        val useCompressed = prepared.compressedFormat != 0 && supportsEtc2
+        if (prepared.compressedFormat != 0 && !supportsEtc2) {
+            // Fall back to Bitmap upload if device somehow doesn't report ETC2
+            val bmp = controller.assetManager.decodedBitmaps[prepared.assetId] ?: return 0
+            return uploadBitmapTexture(bmp)
+        }
+        val ids = IntArray(1)
+        GLES30.glGenTextures(1, ids, 0)
+        val tex = ids[0]
+        if (tex == 0) return 0
+
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR_MIPMAP_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_REPEAT)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAX_LEVEL, prepared.mipLevels.size - 1)
+
+        for ((level, mip) in prepared.mipLevels.withIndex()) {
+            val buf = mip.data.duplicate()
+            buf.position(0)
+            if (useCompressed) {
+                GLES30.glCompressedTexImage2D(
+                    GLES30.GL_TEXTURE_2D,
+                    level,
+                    prepared.compressedFormat,
+                    mip.width,
+                    mip.height,
+                    0,
+                    mip.byteSize,
+                    buf
+                )
+            } else {
+                GLES30.glTexImage2D(
+                    GLES30.GL_TEXTURE_2D,
+                    level,
+                    GLES30.GL_RGBA,
+                    mip.width,
+                    mip.height,
+                    0,
+                    GLES30.GL_RGBA,
+                    GLES30.GL_UNSIGNED_BYTE,
+                    buf
+                )
+            }
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        return tex
     }
 
     private fun uploadBitmapTexture(bitmap: Bitmap): Int {
@@ -1494,6 +1804,8 @@ class RbxGLRenderer(
             GLES30.glUniform1i(wShader.uShadowEnabled, 0)
             GLES30.glUniform1i(wShader.uStudsEnabled, 0)
             GLES30.glUniform1i(wShader.uLightCount, 0)
+            GLES30.glUniform1i(wShader.uHasLightGrid, 0)
+            GLES30.glUniform1i(wShader.uStaticBatch, 0)
             GLES30.glUniform1i(wShader.uHasEnvCube, 0)
             GLES30.glUniform1f(wShader.uEnvSpecularScale, lighting.environmentSpecularScale)
             GLES30.glUniform1f(wShader.uBloomIntensity, 0f)
@@ -1559,11 +1871,7 @@ class RbxGLRenderer(
         beamShader?.release()
         postFxShader?.release()
         meshLibrary.releaseAll()
-        if (glTextures.isNotEmpty()) {
-            val arr = glTextures.values.toIntArray()
-            GLES30.glDeleteTextures(arr.size, arr, 0)
-            glTextures.clear()
-        }
+        glTextures.clear()
         if (skyboxCubeTex != 0) GLES30.glDeleteTextures(1, intArrayOf(skyboxCubeTex), 0)
         if (proceduralSkyCubeTex != 0) GLES30.glDeleteTextures(1, intArrayOf(proceduralSkyCubeTex), 0)
         if (shadowFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(shadowFbo), 0)
@@ -1577,5 +1885,6 @@ class RbxGLRenderer(
         if (vpColorTex != 0) GLES30.glDeleteTextures(1, intArrayOf(vpColorTex), 0)
         if (vpDepthRbo != 0) GLES30.glDeleteRenderbuffers(1, intArrayOf(vpDepthRbo), 0)
         if (sceneColorTex != 0) GLES30.glDeleteTextures(1, intArrayOf(sceneColorTex), 0)
+        if (lightTileTex != 0) GLES30.glDeleteTextures(1, intArrayOf(lightTileTex), 0)
     }
 }

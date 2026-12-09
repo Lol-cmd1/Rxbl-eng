@@ -58,11 +58,17 @@ class MeshLibrary {
         var revision: Int
     )
 
+    data class StaticChunkGpu(
+        val gpuMesh: GpuMesh,
+        var revision: Int
+    )
+
     private val meshes = HashMap<PartShape, GpuMesh>()
     private val customMeshes = HashMap<String, CustomGpuMesh>()
     private val customMeshesByDecoded = IdentityHashMap<DecodedMesh, CustomGpuMesh>()
     private val skinnedMeshes = HashMap<String, CustomGpuMesh>()
     private val terrainChunkMeshes = HashMap<String, TerrainChunkGpu>()
+    private val staticChunkMeshes = HashMap<String, StaticChunkGpu>()
     lateinit var skyMesh: GpuMesh
         private set
     lateinit var wireBoxMesh: GpuMesh
@@ -230,6 +236,82 @@ class MeshLibrary {
         }
     }
 
+    fun hasStaticChunk(chunkKey: String, revision: Int): Boolean {
+        val existing = staticChunkMeshes[chunkKey]
+        return existing != null && existing.revision == revision
+    }
+
+    fun getOrUpdateStaticChunk(
+        chunkKey: String,
+        revision: Int,
+        geom: SpatialPartIndex.StaticChunkGeometry
+    ): GpuMesh? {
+        val existing = staticChunkMeshes[chunkKey]
+        if (existing != null && existing.revision == revision) {
+            return existing.gpuMesh
+        }
+        existing?.gpuMesh?.release()
+        staticChunkMeshes.remove(chunkKey)
+        if (geom.vertices.isEmpty() || geom.indices.isEmpty()) return null
+
+        val vaos = IntArray(1)
+        val vbos = IntArray(1)
+        val ibos = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaos, 0)
+        GLES30.glGenBuffers(1, vbos, 0)
+        GLES30.glGenBuffers(1, ibos, 0)
+
+        GLES30.glBindVertexArray(vaos[0])
+        val vBuf = ByteBuffer.allocateDirect(geom.vertices.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(geom.vertices)
+                position(0)
+            }
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbos[0])
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, geom.vertices.size * 4, vBuf, GLES30.GL_STATIC_DRAW)
+
+        val iBuf = ByteBuffer.allocateDirect(geom.indices.size * 4)
+            .order(ByteOrder.nativeOrder()).asIntBuffer().apply {
+                put(geom.indices)
+                position(0)
+            }
+        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, ibos[0])
+        GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, geom.indices.size * 4, iBuf, GLES30.GL_STATIC_DRAW)
+
+        // 20 floats stride: pos(3), normal(3), uv(2), faceFlag(1), colorAlpha(4), matParams(4), partSize(3)
+        val stride = SpatialPartIndex.STATIC_VERTEX_FLOATS * 4
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, stride, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, stride, 3 * 4)
+        GLES30.glEnableVertexAttribArray(2)
+        GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, stride, 6 * 4)
+        GLES30.glEnableVertexAttribArray(3)
+        GLES30.glVertexAttribPointer(3, 1, GLES30.GL_FLOAT, false, stride, 8 * 4)
+        GLES30.glEnableVertexAttribArray(8)
+        GLES30.glVertexAttribPointer(8, 4, GLES30.GL_FLOAT, false, stride, 9 * 4)
+        GLES30.glEnableVertexAttribArray(9)
+        GLES30.glVertexAttribPointer(9, 4, GLES30.GL_FLOAT, false, stride, 13 * 4)
+        GLES30.glEnableVertexAttribArray(13)
+        GLES30.glVertexAttribPointer(13, 3, GLES30.GL_FLOAT, false, stride, 17 * 4)
+        GLES30.glBindVertexArray(0)
+
+        val gpu = GpuMesh(vaos[0], vbos[0], ibos[0], geom.indices.size, GLES30.GL_TRIANGLES, GLES30.GL_UNSIGNED_INT)
+        staticChunkMeshes[chunkKey] = StaticChunkGpu(gpu, revision)
+        return gpu
+    }
+
+    fun pruneStaticChunks(activeKeys: Set<String>) {
+        val iter = staticChunkMeshes.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            if (e.key !in activeKeys) {
+                e.value.gpuMesh.release()
+                iter.remove()
+            }
+        }
+    }
+
     /**
      * Draws `instanceCount` copies of `mesh` in a single `glDrawElementsInstanced` call.
      * Each instance consumes 24 floats: mat4(16) + colorAlpha(4) + matParams(4).
@@ -373,6 +455,8 @@ class MeshLibrary {
         skinnedMeshes.clear()
         terrainChunkMeshes.values.forEach { it.gpuMesh.release() }
         terrainChunkMeshes.clear()
+        staticChunkMeshes.values.forEach { it.gpuMesh.release() }
+        staticChunkMeshes.clear()
         if (::skyMesh.isInitialized) skyMesh.release()
         if (::wireBoxMesh.isInitialized) wireBoxMesh.release()
         if (::particleQuadMesh.isInitialized) particleQuadMesh.release()

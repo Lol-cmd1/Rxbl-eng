@@ -12,15 +12,22 @@ import com.example.rbx.model.UDim2
 import com.example.rbx.model.Vec2
 import com.example.rbx.model.Vec3
 
+private fun RbxInstance.isLightClass(): Boolean =
+    className == "PointLight" || className == "SpotLight" || className == "SurfaceLight"
+
 internal fun LuauRuntime.destroyRbxInstance(obj: RbxInstance) {
     val wasGui = obj.isGuiElement || isDescendantOf(obj, playerGuiFolder)
     val oldParent = obj.parent
     oldParent?.children?.remove(obj)
     obj.parent = null
-    if (place.allParts.remove(obj)) place.staticPhysicsRevision++
+    if (place.allParts.remove(obj)) {
+        place.staticPhysicsRevision++
+        if (place.highlights.isNotEmpty()) place.highlightRevision++
+    }
+    if (obj.isLightClass()) place.lightsRevision++
     place.constraints.remove(obj)
     place.beamsAndTrails.remove(obj)
-    place.highlights.remove(obj)
+    if (place.highlights.remove(obj)) place.highlightRevision++
     place.surfaceGuis.remove(obj)
     place.billboardGuis.remove(obj)
     place.sounds.remove(obj)
@@ -34,7 +41,11 @@ internal fun LuauRuntime.destroyRbxInstance(obj: RbxInstance) {
     }
     val descendants = obj.getDescendants()
     for (d in descendants) {
-        if (place.allParts.remove(d)) place.staticPhysicsRevision++
+        if (place.allParts.remove(d)) {
+            place.staticPhysicsRevision++
+            if (place.highlights.isNotEmpty()) place.highlightRevision++
+        }
+        if (d.isLightClass()) place.lightsRevision++
         if (d.className == "Humanoid") {
             workspaceNpcHumanoids.remove(d)
             activeNpcMoves.remove(d.id)
@@ -42,7 +53,7 @@ internal fun LuauRuntime.destroyRbxInstance(obj: RbxInstance) {
         }
         place.constraints.remove(d)
         place.beamsAndTrails.remove(d)
-        place.highlights.remove(d)
+        if (place.highlights.remove(d)) place.highlightRevision++
         place.surfaceGuis.remove(d)
         place.billboardGuis.remove(d)
         place.sounds.remove(d)
@@ -62,7 +73,7 @@ internal fun LuauRuntime.destroyRbxInstance(obj: RbxInstance) {
     for (d in descendants) {
         dispatchSignalList(ancestryChangedListeners[d.id], listOf(obj, null), d.name)
     }
-    if (wasGui) onGuiChanged()
+    if (wasGui) notifyGuiChanged()
 }
 
 internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) {
@@ -202,16 +213,38 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                         val oldParent = obj.parent
                         oldParent?.children?.remove(obj)
                         obj.parent = null
-                        if (place.allParts.remove(obj)) place.staticPhysicsRevision++
+                        if (place.allParts.remove(obj)) {
+                            place.staticPhysicsRevision++
+                            if (place.highlights.isNotEmpty()) place.highlightRevision++
+                        }
+                        if (obj.isLightClass()) place.lightsRevision++
                         place.constraints.remove(obj)
                         place.beamsAndTrails.remove(obj)
-                        place.highlights.remove(obj)
+                        if (place.highlights.remove(obj)) place.highlightRevision++
                         place.surfaceGuis.remove(obj)
                         place.billboardGuis.remove(obj)
                         place.sounds.remove(obj)
                         place.audioListeners.remove(obj)
                         place.audioEmitters.remove(obj)
                         place.audioWires.remove(obj)
+                        if (obj.children.isNotEmpty()) {
+                            for (d in obj.getDescendants()) {
+                                if (place.allParts.remove(d)) {
+                                    place.staticPhysicsRevision++
+                                    if (place.highlights.isNotEmpty()) place.highlightRevision++
+                                }
+                                if (d.isLightClass()) place.lightsRevision++
+                                place.constraints.remove(d)
+                                place.beamsAndTrails.remove(d)
+                                if (place.highlights.remove(d)) place.highlightRevision++
+                                place.surfaceGuis.remove(d)
+                                place.billboardGuis.remove(d)
+                                place.sounds.remove(d)
+                                place.audioListeners.remove(d)
+                                place.audioEmitters.remove(d)
+                                place.audioWires.remove(d)
+                            }
+                        }
                         if (oldParent != null) {
                             dispatchSignalList(childRemovedListeners[oldParent.id], listOf(obj), oldParent.name)
                             var anc: RbxInstance? = oldParent
@@ -221,13 +254,13 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                             }
                         }
                         dispatchSignalList(ancestryChangedListeners[obj.id], listOf(obj, null), obj.name)
-                        if (wasGui) onGuiChanged()
+                        if (wasGui) notifyGuiChanged()
                         syncLeaderstatsIfNeeded()
                     }
                 }
                 "Position" -> if (obj.isGuiElement && value is UDim2) {
                     obj.guiPosition = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 } else if (value is Vec3) {
                     if (obj.className in setOf("BodyPosition", "AlignPosition", "Explosion")) {
                         obj.moverTargetPos = value
@@ -398,7 +431,7 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                 "Size" -> when {
                     obj.isGuiElement && value is UDim2 -> {
                         obj.guiSize = value
-                        onGuiChanged()
+                        notifyGuiChanged()
                     }
                     obj.className == "BlurEffect" -> {
                         obj.blurSize = ((value as? Number)?.toFloat() ?: 8f).coerceIn(0f, 32f)
@@ -445,17 +478,21 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                 "FreeLength" -> obj.springFreeLength = ((value as? Number)?.toFloat() ?: 6f).coerceAtLeast(0.1f)
                 "VectorVelocity" -> if (value is Vec3) obj.moverVelocity = value
                 "Force" -> if (value is Vec3) obj.moverForce = value
-                "Angle" -> obj.lightAngle = ((value as? Number)?.toFloat() ?: 90f).coerceIn(1f, 180f)
+                "Angle" -> {
+                    obj.lightAngle = ((value as? Number)?.toFloat() ?: 90f).coerceIn(1f, 180f)
+                    if (obj.isLightClass()) place.lightsRevision++
+                }
                 "Face" -> when (obj.className) {
                     "SurfaceGui" -> {
                         obj.surfaceFace = NormalId.fromAny(value)
-                        onGuiChanged()
+                        notifyGuiChanged()
                     }
                     "HumanoidDescription" -> {
                         obj.properties["Face"] = value
                     }
                     else -> {
                         obj.lightFace = NormalId.fromAny(value)
+                        if (obj.isLightClass()) place.lightsRevision++
                     }
                 }
                 "Density" -> {
@@ -492,21 +529,34 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                     obj.sunRaysSpread = ((value as? Number)?.toFloat() ?: 0.4f).coerceIn(0.05f, 1f)
                     place.lighting.sunRaysSpread = obj.sunRaysSpread
                 }
-                "FillColor" -> if (value is Color3) obj.highlightFillColor = value
-                "OutlineColor" -> if (value is Color3) obj.highlightOutlineColor = value
-                "FillTransparency" -> obj.highlightFillTransparency = ((value as? Number)?.toFloat() ?: 0.5f).coerceIn(0f, 1f)
-                "OutlineTransparency" -> obj.highlightOutlineTransparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                "FillColor" -> if (value is Color3) {
+                    obj.highlightFillColor = value
+                    if (obj.className == "Highlight") place.highlightRevision++
+                }
+                "OutlineColor" -> if (value is Color3) {
+                    obj.highlightOutlineColor = value
+                    if (obj.className == "Highlight") place.highlightRevision++
+                }
+                "FillTransparency" -> {
+                    obj.highlightFillTransparency = ((value as? Number)?.toFloat() ?: 0.5f).coerceIn(0f, 1f)
+                    if (obj.className == "Highlight") place.highlightRevision++
+                }
+                "OutlineTransparency" -> {
+                    obj.highlightOutlineTransparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                    if (obj.className == "Highlight") place.highlightRevision++
+                }
                 "Width0" -> obj.beamWidth0 = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 32f)
                 "Width1" -> obj.beamWidth1 = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 32f)
                 "Color", "BrickColor" -> when {
                     k == "BrickColor" -> {
                         obj.color = RbxBrickColor.fromAny(value).color
+                        if (obj.isBasePart && obj.anchored) place.staticVisualRevision++
                     }
                     value is ColorSequence -> {
                         when (obj.className) {
                             "UIGradient" -> {
                                 obj.gradientColors = value.keypoints
-                                onGuiChanged()
+                                notifyGuiChanged()
                             }
                             "ParticleEmitter", "Beam", "Trail" -> obj.particleColor = value.firstColor()
                         }
@@ -514,9 +564,14 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                     value is Color3 -> when (obj.className) {
                         "UIGradient" -> {
                             obj.gradientColors = ColorSequence.single(value).keypoints
-                            onGuiChanged()
+                            notifyGuiChanged()
                         }
                         "ParticleEmitter", "Beam", "Trail" -> obj.particleColor = value
+                        "PointLight", "SpotLight", "SurfaceLight" -> {
+                            obj.lightColor = value
+                            obj.color = value
+                            place.lightsRevision++
+                        }
                         "Atmosphere" -> {
                             obj.atmoColor = value
                             place.lighting.atmoColor = value
@@ -526,32 +581,45 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                             place.lighting.cloudsColor = value
                         }
                         "BodyPartDescription" -> obj.properties["Color"] = value
-                        else -> obj.color = value
+                        else -> {
+                            obj.color = value
+                            if (obj.isBasePart && obj.anchored) place.staticVisualRevision++
+                        }
                     }
                 }
                 "Material" -> when (value) {
-                    is RbxMaterial -> obj.material = value
-                    is String -> obj.material = RbxMaterial.fromName(value)
+                    is RbxMaterial -> {
+                        obj.material = value
+                        if (obj.isBasePart && obj.anchored) place.staticVisualRevision++
+                    }
+                    is String -> {
+                        obj.material = RbxMaterial.fromName(value)
+                        if (obj.isBasePart && obj.anchored) place.staticVisualRevision++
+                    }
                 }
                 "Transparency" -> if (obj.className == "UIStroke") {
                     obj.strokeTransparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 } else {
                     obj.transparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                    if (obj.isBasePart && obj.anchored) place.staticVisualRevision++
                 }
                 "Thickness" -> {
                     obj.strokeThickness = ((value as? Number)?.toFloat() ?: 1.5f).coerceAtLeast(0f)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "ApplyStrokeMode" -> {
                     obj.applyStrokeMode = value?.toString()?.substringAfterLast('.') ?: "Contextual"
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "CornerRadius" -> if (value is UDim) {
                     obj.cornerRadius = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
-                "Reflectance" -> obj.reflectance = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                "Reflectance" -> {
+                    obj.reflectance = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
+                    if (obj.isBasePart && obj.anchored) place.staticVisualRevision++
+                }
                 "Anchored" -> {
                     obj.anchored = (value as? Boolean) ?: true
                     if (obj.isBasePart) place.staticPhysicsRevision++
@@ -590,12 +658,12 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                 "Texture" -> obj.textureId = value?.toString() ?: ""
                 "CurrentCamera" -> {
                     obj.currentCamera = value as? RbxInstance
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "Enabled" -> when {
                     obj.isGuiElement -> {
                         obj.guiEnabled = (value as? Boolean) ?: true
-                        onGuiChanged()
+                        notifyGuiChanged()
                     }
                     obj.className in setOf("ParticleEmitter", "Beam", "Trail") -> obj.emitterEnabled = (value as? Boolean) ?: true
                     obj.className == "ProximityPrompt" -> obj.promptEnabled = (value as? Boolean) ?: true
@@ -645,7 +713,11 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                         obj.cloudsEnabled = en
                         place.lighting.cloudsEnabled = en
                     }
-                    else -> obj.lightEnabled = (value as? Boolean) ?: true
+                    else -> {
+                        obj.lightEnabled = (value as? Boolean) ?: true
+                        if (obj.isLightClass()) place.lightsRevision++
+                        if (obj.className == "Highlight") place.highlightRevision++
+                    }
                 }
                 "FocusDistance" -> if (obj.className == "DepthOfFieldEffect") {
                     obj.dofFocusDistance = ((value as? Number)?.toFloat() ?: 24f).coerceAtLeast(1f)
@@ -666,12 +738,14 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                 "DepthMode" -> if (obj.className == "Highlight") {
                     val s = value?.toString() ?: "AlwaysOnTop"
                     obj.highlightAlwaysOnTop = !s.contains("Occluded", ignoreCase = true)
+                    place.highlightRevision++
                 }
                 "Brightness" -> if (obj.className == "ColorCorrectionEffect") {
                     obj.ccBrightness = (value as? Number)?.toFloat() ?: 0f
                     if (obj.lightEnabled) place.lighting.colorBrightness = obj.ccBrightness
                 } else {
                     obj.lightBrightness = (value as? Number)?.toFloat() ?: 1f
+                    if (obj.isLightClass()) place.lightsRevision++
                 }
                 "Intensity" -> when (obj.className) {
                     "BloomEffect" -> {
@@ -701,7 +775,10 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                         place.lighting.contrast = obj.ccContrast
                     }
                 }
-                "Range" -> obj.lightRange = (value as? Number)?.toFloat() ?: 16f
+                "Range" -> {
+                    obj.lightRange = (value as? Number)?.toFloat() ?: 16f
+                    if (obj.isLightClass()) place.lightsRevision++
+                }
                 "ActionText" -> obj.actionText = luaToString(value)
                 "ObjectText" -> obj.objectText = luaToString(value)
                 "HoldDuration" -> obj.holdDuration = ((value as? Number)?.toFloat() ?: 0f).coerceAtLeast(0f)
@@ -712,87 +789,87 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                 "Rate" -> obj.particleRate = ((value as? Number)?.toFloat() ?: 20f).coerceAtLeast(0f)
                 "Visible" -> {
                     obj.guiVisible = (value as? Boolean) ?: true
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "Text" -> {
                     obj.labelText = luaToString(value)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "PlaceholderText" -> {
                     obj.placeholderText = luaToString(value)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "TextEditable" -> obj.textEditable = (value as? Boolean) ?: true
                 "ClearTextOnFocus" -> obj.clearTextOnFocus = (value as? Boolean) ?: true
                 "LayoutOrder" -> {
                     obj.layoutOrder = (value as? Number)?.toInt() ?: 0
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "CanvasSize" -> if (obj.className == "SurfaceGui" && value is Vec2) {
                     obj.surfaceCanvasSize = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 } else if (value is UDim2) {
                     obj.canvasSize = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "AutomaticCanvasSize" -> {
                     obj.automaticCanvasSize = when (value) {
                         is Number -> when (value.toInt()) { 1 -> "X"; 2 -> "Y"; 3 -> "XY"; else -> "None" }
                         else -> value?.toString()?.substringAfterLast('.') ?: "None"
                     }
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "CanvasPosition" -> if (value is Vec2) {
                     obj.canvasPosition = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "ScrollingEnabled" -> {
                     obj.scrollingEnabled = (value as? Boolean) ?: true
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "CellSize" -> if (value is UDim2) {
                     obj.cellSize = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "CellPadding" -> if (value is UDim2) {
                     obj.cellPadding = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "AspectRatio" -> {
                     obj.aspectRatio = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 20f)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "AspectType" -> {
                     obj.aspectType = value?.toString()?.substringAfterLast('.') ?: "FitWithinMaxSize"
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "DominantAxis" -> {
                     obj.dominantAxis = value?.toString()?.substringAfterLast('.') ?: "Width"
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "MinSize" -> if (value is Vec2) {
                     obj.minSize = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "MaxSize" -> if (value is Vec2) {
                     obj.maxSize = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "FlexMode" -> {
                     obj.flexMode = value?.toString()?.substringAfterLast('.') ?: "None"
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "GrowRatio" -> {
                     obj.growRatio = ((value as? Number)?.toFloat() ?: 0f).coerceAtLeast(0f)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "ShrinkRatio" -> {
                     obj.shrinkRatio = ((value as? Number)?.toFloat() ?: 0f).coerceAtLeast(0f)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "Scale" -> {
                     obj.uiScale = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 10f)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "Rotation" -> {
                     if (obj.isBasePart && value is Vec3) {
@@ -802,12 +879,13 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                             Math.toRadians(value.z.toDouble()).toFloat()
                         )
                         obj.cframe = cf.copy(position = obj.cframe.position)
+                        if (obj.anchored) place.staticPhysicsRevision++
                     } else if (obj.className == "UIGradient") {
                         obj.gradientRotation = (value as? Number)?.toFloat() ?: 0f
-                        onGuiChanged()
+                        notifyGuiChanged()
                     } else {
                         obj.guiRotation = (value as? Number)?.toFloat() ?: 0f
-                        onGuiChanged()
+                        notifyGuiChanged()
                     }
                 }
                 "FillDirection" -> {
@@ -816,51 +894,51 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                         is String -> !value.equals("Horizontal", ignoreCase = true)
                         else -> true
                     }
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
-                "PaddingTop" -> if (value is UDim) { obj.paddingTop = value; onGuiChanged() }
-                "PaddingBottom" -> if (value is UDim) { obj.paddingBottom = value; onGuiChanged() }
-                "PaddingLeft" -> if (value is UDim) { obj.paddingLeft = value; onGuiChanged() }
-                "PaddingRight" -> if (value is UDim) { obj.paddingRight = value; onGuiChanged() }
+                "PaddingTop" -> if (value is UDim) { obj.paddingTop = value; notifyGuiChanged() }
+                "PaddingBottom" -> if (value is UDim) { obj.paddingBottom = value; notifyGuiChanged() }
+                "PaddingLeft" -> if (value is UDim) { obj.paddingLeft = value; notifyGuiChanged() }
+                "PaddingRight" -> if (value is UDim) { obj.paddingRight = value; notifyGuiChanged() }
                 "BackgroundColor3" -> if (value is Color3) {
                     obj.backgroundColor = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "BackgroundTransparency" -> {
                     obj.backgroundTransparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "BorderColor3" -> if (value is Color3) {
                     obj.borderColor = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "TextColor3" -> if (value is Color3) {
                     obj.textColor = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "TextSize" -> {
                     obj.textSize = ((value as? Number)?.toFloat() ?: 14f).coerceIn(6f, 96f)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "TextTransparency" -> {
                     obj.textTransparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "RichText" -> {
                     obj.richText = (value as? Boolean) ?: false
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "Image" -> {
                     obj.imageUrl = value?.toString() ?: ""
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "ImageColor3" -> if (value is Color3) {
                     obj.imageColor = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "ImageTransparency" -> {
                     obj.imageTransparency = ((value as? Number)?.toFloat() ?: 0f).coerceIn(0f, 1f)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "ScaleType" -> {
                     obj.imageScaleType = when (value) {
@@ -873,31 +951,32 @@ internal suspend fun LuauRuntime.setProperty(obj: Any?, key: Any?, value: Any?) 
                         }
                         else -> value?.toString()?.substringAfterLast('.') ?: "Stretch"
                     }
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "SliceCenter" -> if (value is RbxRect) {
                     obj.sliceCenter = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "SliceScale" -> {
                     obj.sliceScale = ((value as? Number)?.toFloat() ?: 1f).coerceIn(0.05f, 10f)
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "AnchorPoint" -> if (value is Vec2) {
                     obj.anchorPoint = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "ZIndex" -> {
                     obj.zIndex = (value as? Number)?.toInt() ?: 1
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "Adornee" -> {
                     obj.adornee = value as? RbxInstance
-                    onGuiChanged()
+                    notifyGuiChanged()
+                    if (obj.className == "Highlight") place.highlightRevision++
                 }
                 "StudsOffset" -> if (value is Vec3) {
                     obj.studsOffset = value
-                    onGuiChanged()
+                    notifyGuiChanged()
                 }
                 "SoundId" -> obj.soundId = value?.toString() ?: ""
                 "Volume" -> obj.soundVolume = ((value as? Number)?.toFloat() ?: 0.5f).coerceIn(0f, 4f)

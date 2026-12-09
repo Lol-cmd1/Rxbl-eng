@@ -381,7 +381,8 @@ private fun NudgeButton(label: String, onClick: () -> Unit) {
 fun DeveloperConsoleDrawer(
     hudState: EngineHudState,
     onClear: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onRetryAssets: (() -> Unit)? = null
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     val t = hudState.telemetry
@@ -555,12 +556,29 @@ fun DeveloperConsoleDrawer(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         item {
-                            Text(
-                                text = assets.formatSummaryLine(),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (assets.failed > 0) AmberWarn else EmeraldPlay,
-                                fontWeight = FontWeight.SemiBold
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = assets.formatSummaryLine(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (assets.failed > 0) AmberWarn else EmeraldPlay,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (assets.failed > 0 && onRetryAssets != null) {
+                                    OutlinedButton(
+                                        onClick = onRetryAssets,
+                                        modifier = Modifier
+                                            .height(32.dp)
+                                            .testTag("retry_assets_button")
+                                    ) {
+                                        Text("Retry", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
                         }
                         items(assets.byReason.entries.sortedByDescending { it.value }.toList(), key = { it.key }) { (reason, count) ->
                             Text(

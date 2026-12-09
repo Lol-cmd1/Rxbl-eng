@@ -470,6 +470,7 @@ class WorldShaderProgram {
     val uViewProj = GLES30.glGetUniformLocation(programId, "uViewProj")
     val uLightViewProj = GLES30.glGetUniformLocation(programId, "uLightViewProj")
     val uInstanced = GLES30.glGetUniformLocation(programId, "uInstanced")
+    val uStaticBatch = GLES30.glGetUniformLocation(programId, "uStaticBatch")
     val uUseVertexColor = GLES30.glGetUniformLocation(programId, "uUseVertexColor")
     val uPartSize = GLES30.glGetUniformLocation(programId, "uPartSize")
     val uBaseColor = GLES30.glGetUniformLocation(programId, "uBaseColor")
@@ -508,6 +509,8 @@ class WorldShaderProgram {
     val uSceneColorTex = GLES30.glGetUniformLocation(programId, "uSceneColorTex")
     val uHasSceneColor = GLES30.glGetUniformLocation(programId, "uHasSceneColor")
     val uViewportSize = GLES30.glGetUniformLocation(programId, "uViewportSize")
+    val uHasLightGrid = GLES30.glGetUniformLocation(programId, "uHasLightGrid")
+    val uLightTileTex = GLES30.glGetUniformLocation(programId, "uLightTileTex")
     val uLightCount = GLES30.glGetUniformLocation(programId, "uLightCount")
     val uLightPosRange = GLES30.glGetUniformLocation(programId, "uLightPosRange")
     val uLightColorBright = GLES30.glGetUniformLocation(programId, "uLightColorBright")
@@ -554,11 +557,13 @@ class WorldShaderProgram {
             layout(location = 10) in vec3 aVertColor;
             layout(location = 11) in vec4 aBoneIndices;
             layout(location = 12) in vec4 aBoneWeights;
+            layout(location = 13) in vec3 aStaticPartSize;
 
             uniform mat4 uModel;
             uniform mat4 uViewProj;
             uniform mat4 uLightViewProj;
             uniform int uInstanced;
+            uniform int uStaticBatch;
             uniform vec3 uPartSize;
             uniform int uUseSkinning;
             uniform mat4 uBoneMatrices[32];
@@ -582,7 +587,7 @@ class WorldShaderProgram {
                     : uModel;
                 vec3 basePos = aPos;
                 vec3 baseNorm = aNormal;
-                if (uUseSkinning == 1 && uInstanced == 0) {
+                if (uUseSkinning == 1 && uInstanced == 0 && uStaticBatch == 0) {
                     int i0 = clamp(int(aBoneIndices.x + 0.5), 0, 31);
                     int i1 = clamp(int(aBoneIndices.y + 0.5), 0, 31);
                     int i2 = clamp(int(aBoneIndices.z + 0.5), 0, 31);
@@ -611,9 +616,11 @@ class WorldShaderProgram {
                 vVertColor = aVertColor;
                 vInstColorAlpha = aInstColorAlpha;
                 vInstMatParams = aInstMatParams;
-                vInstPartSize = (uInstanced == 1)
-                    ? vec3(length(aInstM0.xyz), length(aInstM1.xyz), length(aInstM2.xyz))
-                    : uPartSize;
+                vInstPartSize = (uStaticBatch == 1)
+                    ? aStaticPartSize
+                    : ((uInstanced == 1)
+                        ? vec3(length(aInstM0.xyz), length(aInstM1.xyz), length(aInstM2.xyz))
+                        : uPartSize);
                 gl_Position = uViewProj * worldPos;
             }
         """
@@ -635,6 +642,7 @@ class WorldShaderProgram {
             flat in vec3 vInstPartSize;
 
             uniform int uInstanced;
+            uniform int uStaticBatch;
             uniform int uUseVertexColor;
             uniform vec3 uBaseColor;
             uniform float uAlpha;
@@ -672,10 +680,12 @@ class WorldShaderProgram {
             uniform sampler2D uSceneColorTex;
             uniform int uHasSceneColor;
             uniform vec2 uViewportSize;
+            uniform int uHasLightGrid;
+            uniform sampler2D uLightTileTex;
             uniform int uLightCount;
-            uniform vec4 uLightPosRange[8];
-            uniform vec4 uLightColorBright[8];
-            uniform vec4 uLightDirCone[8];
+            uniform vec4 uLightPosRange[32];
+            uniform vec4 uLightColorBright[32];
+            uniform vec4 uLightDirCone[32];
             uniform vec3 uTintColor;
             uniform float uSaturation;
             uniform float uContrast;
@@ -851,16 +861,17 @@ class WorldShaderProgram {
                 vec3 V = normalize(uCameraPos - vWorldPos);
                 vec3 L = normalize(uSunDir);
 
-                vec3 effBaseColor = (uInstanced == 1) ? vInstColorAlpha.rgb : uBaseColor;
-                float effAlpha = (uInstanced == 1) ? vInstColorAlpha.a : uAlpha;
-                int effMaterialId = (uInstanced == 1) ? int(vInstMatParams.x + 0.5) : uMaterialId;
-                int effTopSurface = (uInstanced == 1) ? int(vInstMatParams.y + 0.5) : uTopSurface;
-                int effBottomSurface = (uInstanced == 1) ? int(vInstMatParams.z + 0.5) : uBottomSurface;
-                float effReflectance = (uInstanced == 1) ? vInstMatParams.w : uReflectance;
+                bool usePerItemAttribs = (uInstanced == 1 || uStaticBatch == 1);
+                vec3 effBaseColor = usePerItemAttribs ? vInstColorAlpha.rgb : uBaseColor;
+                float effAlpha = usePerItemAttribs ? vInstColorAlpha.a : uAlpha;
+                int effMaterialId = usePerItemAttribs ? int(vInstMatParams.x + 0.5) : uMaterialId;
+                int effTopSurface = usePerItemAttribs ? int(vInstMatParams.y + 0.5) : uTopSurface;
+                int effBottomSurface = usePerItemAttribs ? int(vInstMatParams.z + 0.5) : uBottomSurface;
+                float effReflectance = usePerItemAttribs ? vInstMatParams.w : uReflectance;
                 vec3 effPartSize = vInstPartSize;
 
                 vec3 albedo = (uUseVertexColor == 1) ? vVertColor : effBaseColor;
-                vec3 studPos = (uUseVertexColor == 1) ? vWorldPos : (vLocalPos * effPartSize);
+                vec3 studPos = (uUseVertexColor == 1 || uStaticBatch == 1) ? vWorldPos : (vLocalPos * effPartSize);
                 vec2 surfUv = vUv;
 
                 if (uHasTexture == 1 && decalFaceMatches(vLocalNormal, uDecalFace)) {
@@ -1040,25 +1051,68 @@ class WorldShaderProgram {
                 float blinn = pow(max(dot(N, H), 0.0), shininess) * specStrength;
                 vec3 specTerm = mix(F * blinn, ggxSpec, 0.55) * uSunColor * shadow * step(0.01, nDotL);
 
-                // Dynamic Point / Spot / Surface Lights with dynamic shadow atlas sampling
+                // Dynamic Point / Spot / Surface Lights (tiled up to 32 active scene lights) with dynamic shadow atlas sampling
                 vec3 dynLight = vec3(0.0);
-                for (int i = 0; i < 8; i++) {
-                    if (i >= uLightCount) break;
-                    vec4 pr = uLightPosRange[i];
-                    vec4 cb = uLightColorBright[i];
-                    vec4 dc = uLightDirCone[i];
-                    vec3 toLight = pr.xyz - vWorldPos;
-                    float d = length(toLight);
-                    if (d < pr.w) {
-                        vec3 lDir = toLight / max(d, 0.001);
-                        float atten = pow(1.0 - (d / pr.w), 1.6) * cb.w;
-                        if (dc.w > -0.95) {
-                            float spotDot = dot(-lDir, normalize(dc.xyz));
-                            atten *= smoothstep(dc.w, min(dc.w + 0.14, 0.999), spotDot);
+                if (uLightCount > 0) {
+                    if (uHasLightGrid == 1) {
+                        ivec2 tileCoord = clamp(
+                            ivec2(floor((gl_FragCoord.xy / max(uViewportSize, vec2(1.0))) * vec2(16.0, 8.0))),
+                            ivec2(0),
+                            ivec2(15, 7)
+                        );
+                        vec4 t0 = texelFetch(uLightTileTex, ivec2(tileCoord.x * 2, tileCoord.y), 0);
+                        vec4 t1 = texelFetch(uLightTileTex, ivec2(tileCoord.x * 2 + 1, tileCoord.y), 0);
+                        for (int k = 0; k < 8; k++) {
+                            float enc;
+                            if (k == 0) enc = t0.r;
+                            else if (k == 1) enc = t0.g;
+                            else if (k == 2) enc = t0.b;
+                            else if (k == 3) enc = t0.a;
+                            else if (k == 4) enc = t1.r;
+                            else if (k == 5) enc = t1.g;
+                            else if (k == 6) enc = t1.b;
+                            else enc = t1.a;
+                            int rawIdx = int(enc * 255.0 + 0.5);
+                            if (rawIdx <= 0) break;
+                            int idx = rawIdx - 1;
+                            if (idx >= uLightCount) continue;
+                            vec4 pr = uLightPosRange[idx];
+                            vec4 cb = uLightColorBright[idx];
+                            vec4 dc = uLightDirCone[idx];
+                            vec3 toLight = pr.xyz - vWorldPos;
+                            float d = length(toLight);
+                            if (d < pr.w) {
+                                vec3 lDir = toLight / max(d, 0.001);
+                                float atten = pow(1.0 - (d / pr.w), 1.6) * cb.w;
+                                if (dc.w > -0.95) {
+                                    float spotDot = dot(-lDir, normalize(dc.xyz));
+                                    atten *= smoothstep(dc.w, min(dc.w + 0.14, 0.999), spotDot);
+                                }
+                                float dynShadow = (idx < 4) ? computeDynamicShadow(idx, N, lDir) : 1.0;
+                                float lDiff = max(dot(N, lDir), 0.0);
+                                dynLight += cb.rgb * (lDiff * 0.85 + 0.15) * atten * dynShadow;
+                            }
                         }
-                        float dynShadow = (i < 4) ? computeDynamicShadow(i, N, lDir) : 1.0;
-                        float lDiff = max(dot(N, lDir), 0.0);
-                        dynLight += cb.rgb * (lDiff * 0.85 + 0.15) * atten * dynShadow;
+                    } else {
+                        for (int i = 0; i < 8; i++) {
+                            if (i >= uLightCount) break;
+                            vec4 pr = uLightPosRange[i];
+                            vec4 cb = uLightColorBright[i];
+                            vec4 dc = uLightDirCone[i];
+                            vec3 toLight = pr.xyz - vWorldPos;
+                            float d = length(toLight);
+                            if (d < pr.w) {
+                                vec3 lDir = toLight / max(d, 0.001);
+                                float atten = pow(1.0 - (d / pr.w), 1.6) * cb.w;
+                                if (dc.w > -0.95) {
+                                    float spotDot = dot(-lDir, normalize(dc.xyz));
+                                    atten *= smoothstep(dc.w, min(dc.w + 0.14, 0.999), spotDot);
+                                }
+                                float dynShadow = (i < 4) ? computeDynamicShadow(i, N, lDir) : 1.0;
+                                float lDiff = max(dot(N, lDir), 0.0);
+                                dynLight += cb.rgb * (lDiff * 0.85 + 0.15) * atten * dynShadow;
+                            }
+                        }
                     }
                 }
 

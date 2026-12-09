@@ -610,7 +610,8 @@ fun EnginePlayerScreen(
             DeveloperConsoleDrawer(
                 hudState = hudState,
                 onClear = { controller.clearConsole() },
-                onClose = { showConsole = false }
+                onClose = { showConsole = false },
+                onRetryAssets = { controller.retryFailedAssets() }
             )
         }
 

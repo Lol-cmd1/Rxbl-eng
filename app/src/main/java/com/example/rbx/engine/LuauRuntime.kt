@@ -105,6 +105,13 @@ class LuauRuntime(
     @Volatile var streamingEnabled: Boolean = true
     @Volatile var streamingMinRadius: Float = 64f
     @Volatile var streamingTargetRadius: Float = 1024f
+    @Volatile var guiTreeRevision: Int = 1
+        internal set
+
+    internal fun notifyGuiChanged() {
+        guiTreeRevision++
+        onGuiChanged()
+    }
 
     internal data class WakeEntry(val wakeTime: Double, val cont: CancellableContinuation<Double>) : Comparable<WakeEntry> {
         override fun compareTo(other: WakeEntry): Int = wakeTime.compareTo(other.wakeTime)
@@ -1025,7 +1032,7 @@ class LuauRuntime(
         place.starterGui?.children?.forEach { child ->
             playerGuiFolder.addChild(child.deepClone("_PG"))
         }
-        onGuiChanged()
+        notifyGuiChanged()
 
         backpackFolder.children.clear()
         ownedTools.clear()
@@ -1178,7 +1185,7 @@ class LuauRuntime(
 
     fun fireGuiButtonClick(guiId: String) {
         dispatchSignalList(guiClickListeners[guiId], emptyList(), "PlayerGui")
-        onGuiChanged()
+        notifyGuiChanged()
     }
 
     fun fireTextBoxFocused(guiId: String) {
@@ -1186,7 +1193,7 @@ class LuauRuntime(
         if (tb != null && tb.clearTextOnFocus && tb.textEditable && tb.labelText.isNotEmpty()) {
             tb.labelText = ""
             dispatchSignalList(propChangedListeners["$guiId:Text"], emptyList(), tb.name)
-            onGuiChanged()
+            notifyGuiChanged()
         }
         dispatchSignalList(textBoxFocusedListeners[guiId], emptyList(), tb?.name ?: "TextBox")
     }
@@ -1197,7 +1204,7 @@ class LuauRuntime(
         if (tb.labelText != newText) {
             tb.labelText = newText
             dispatchSignalList(propChangedListeners["$guiId:Text"], emptyList(), tb.name)
-            onGuiChanged()
+            notifyGuiChanged()
         }
     }
 
@@ -1225,7 +1232,7 @@ class LuauRuntime(
             "DragContinue" -> dispatchSignalList(dragContinueListeners[detectorId], args, "DragDetector")
             "DragEnd" -> dispatchSignalList(dragEndListeners[detectorId], args, "DragDetector")
         }
-        onGuiChanged()
+        notifyGuiChanged()
     }
 
     fun fireJumpRequest() {
@@ -1701,7 +1708,15 @@ class LuauRuntime(
                         when (target.className) {
                             "UIStroke" -> { target.strokeColor = lerped; guiDirty = true }
                             "UIGradient" -> { target.gradientColors = ColorSequence.single(lerped).keypoints; guiDirty = true }
-                            else -> target.color = lerped
+                            "PointLight", "SpotLight", "SurfaceLight" -> {
+                                target.lightColor = lerped
+                                target.color = lerped
+                                rt.place.lightsRevision++
+                            }
+                            else -> {
+                                target.color = lerped
+                                if (target.isBasePart && target.anchored) rt.place.staticVisualRevision++
+                            }
                         }
                     }
                     k == "Transparency" && start is Number && goal is Number -> {
@@ -1711,6 +1726,7 @@ class LuauRuntime(
                             guiDirty = true
                         } else {
                             target.transparency = v
+                            if (target.isBasePart && target.anchored) rt.place.staticVisualRevision++
                         }
                     }
                     k == "Thickness" && start is Number && goal is Number -> {
@@ -1789,7 +1805,7 @@ class LuauRuntime(
                     }
                 }
             }
-            if (guiDirty) rt.onGuiChanged()
+            if (guiDirty) rt.notifyGuiChanged()
 
             if (elapsed >= dur) {
                 if (info.reverses && !reversing) {
@@ -1884,6 +1900,10 @@ class LuauRuntime(
             } else if (node.isBasePart && node !in place.allParts) {
                 place.allParts.add(node)
                 place.staticPhysicsRevision++
+                if (place.highlights.isNotEmpty()) place.highlightRevision++
+            }
+            if (node.className == "PointLight" || node.className == "SpotLight" || node.className == "SurfaceLight") {
+                place.lightsRevision++
             }
             if (node.className == "Humanoid" && inWorkspace && !inLocalChar && node !== localCharHumanoid && node !in workspaceNpcHumanoids) {
                 workspaceNpcHumanoids.add(node)
@@ -1895,8 +1915,9 @@ class LuauRuntime(
             if ((node.className == "Beam" || node.className == "Trail") && node !in place.beamsAndTrails) {
                 place.beamsAndTrails.add(node)
             }
-            if (node.className == "Highlight" && node !in place.highlights) {
-                place.highlights.add(node)
+            if (node.className == "Highlight") {
+                if (node !in place.highlights) place.highlights.add(node)
+                place.highlightRevision++
             }
             if ((node.className == "Sound" || node.className == "AudioPlayer" || node.className == "AudioDeviceInput") && node !in place.sounds) {
                 place.sounds.add(node)
@@ -1949,7 +1970,7 @@ class LuauRuntime(
                 }
             }
         }
-        if (inst.isGuiElement || isDescendantOf(inst, playerGuiFolder)) onGuiChanged()
+        if (inst.isGuiElement || isDescendantOf(inst, playerGuiFolder)) notifyGuiChanged()
         if (parent === place.lightingInstance || parent.className == "Lighting" || parent.className == "Terrain") {
             syncLightingFromChild(inst)
         }

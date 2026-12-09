@@ -274,6 +274,8 @@ object LuauTweenHelper {
         return true
     }
 
+    private val rayQueryScratch = ThreadLocal.withInitial { ArrayList<RbxInstance>(64) }
+
     fun raycast(
         place: RbxPlace,
         origin: Vec3,
@@ -290,7 +292,13 @@ object LuauTweenHelper {
         var bestPart: RbxInstance? = null
         var bestLocalNormal = Vec3.UP
 
-        for (part in place.allParts) {
+        place.spatialIndex.ensureUpToDate(place)
+        val candidates = rayQueryScratch.get()!!
+        candidates.clear()
+        place.spatialIndex.queryRay(origin.x, origin.y, origin.z, dirNorm.x, dirNorm.y, dirNorm.z, maxDist, candidates)
+
+        for (i in candidates.indices) {
+            val part = candidates[i]
             if (!shouldQueryPart(place, part, filterList, isInclude, collisionGroup)) continue
 
             val localOrigin = part.cframe.pointToObjectSpace(origin)
@@ -302,6 +310,7 @@ object LuauTweenHelper {
                 bestLocalNormal = ln
             }
         }
+        candidates.clear()
 
         // Check smooth voxel Terrain unless filtered out
         val terrainInst = place.workspace.findFirstChildOfClass("Terrain")
@@ -360,7 +369,24 @@ object LuauTweenHelper {
         var bestWorldNormal = Vec3.UP
         var bestContactPos = origin
 
-        for (part in place.allParts) {
+        val endX = origin.x + direction.x
+        val endY = origin.y + direction.y
+        val endZ = origin.z + direction.z
+        place.spatialIndex.ensureUpToDate(place)
+        val candidates = rayQueryScratch.get()!!
+        candidates.clear()
+        place.spatialIndex.queryAabb(
+            min(origin.x, endX) - r,
+            min(origin.y, endY) - r,
+            min(origin.z, endZ) - r,
+            kotlin.math.max(origin.x, endX) + r,
+            kotlin.math.max(origin.y, endY) + r,
+            kotlin.math.max(origin.z, endZ) + r,
+            candidates
+        )
+
+        for (i in candidates.indices) {
+            val part = candidates[i]
             if (!shouldQueryPart(place, part, filterList, isInclude, collisionGroup)) continue
 
             val localOrigin = part.cframe.pointToObjectSpace(origin)
@@ -424,6 +450,7 @@ object LuauTweenHelper {
                 bestContactPos = part.cframe.pointToWorldSpace(hitLocalClosest)
             }
         }
+        candidates.clear()
 
         val hit = bestPart ?: return null
         return RaycastResult(
@@ -452,7 +479,25 @@ object LuauTweenHelper {
         var bestPart: RbxInstance? = null
         var bestNormal = -dirNorm
 
-        for (part in place.allParts) {
+        val pad = size.length() * 0.5f
+        val endX = cframe.position.x + direction.x
+        val endY = cframe.position.y + direction.y
+        val endZ = cframe.position.z + direction.z
+        place.spatialIndex.ensureUpToDate(place)
+        val candidates = rayQueryScratch.get()!!
+        candidates.clear()
+        place.spatialIndex.queryAabb(
+            min(cframe.position.x, endX) - pad,
+            min(cframe.position.y, endY) - pad,
+            min(cframe.position.z, endZ) - pad,
+            kotlin.math.max(cframe.position.x, endX) + pad,
+            kotlin.math.max(cframe.position.y, endY) + pad,
+            kotlin.math.max(cframe.position.z, endZ) + pad,
+            candidates
+        )
+
+        for (i in candidates.indices) {
+            val part = candidates[i]
             if (!shouldQueryPart(place, part, filterList, isInclude, collisionGroup)) continue
 
             val hit = sweepObbVsObb(cframe, size, direction, part.cframe, part.size) ?: continue
@@ -462,6 +507,7 @@ object LuauTweenHelper {
                 bestNormal = hit.second
             }
         }
+        candidates.clear()
 
         val hit = bestPart ?: return null
         val dist = bestT * maxDist

@@ -290,19 +290,19 @@ class PhysicsWorld(private val place: RbxPlace) {
     private var accumulator: Float = 0f
     private val fixedDt: Float = 1f / 60f
 
-    // 16-stud uniform spatial hash broadphase: static buckets cached across frames; only dynamic bodies re-hashed per step
+    // 16-stud uniform spatial hash for dynamic bodies; static parts use shared place.spatialIndex BVH
     private val gridBucketCount = 2048
     private val gridMask = gridBucketCount - 1
     private val invCellSize = 1f / 16f
-    private val staticCellBuckets = Array(gridBucketCount) { ArrayList<Int>(4) }
-    private val staticOversizedIndices = ArrayList<Int>(64)
     private val dynamicCellBuckets = Array(gridBucketCount) { ArrayList<Int>(2) }
     private val dynamicOversizedIndices = ArrayList<Int>(16)
     private val dynamicIndices = ArrayList<Int>(128)
     private val waterIndices = ArrayList<Int>(32)
     private var querySeenStamp = IntArray(256)
     private var queryStamp = 0
-    private val queryResult = ArrayList<Int>(128)
+    private val queryPartsResult = ArrayList<RbxInstance>(128)
+    private val halfExtScratch = FloatArray(3)
+    private val constraintsScratch = ArrayList<RbxInstance>(64)
     private var cachedPartsSnapshot: List<RbxInstance> = emptyList()
     private var lastStaticRevision = -1
     private var lastPartCount = -1
@@ -409,18 +409,21 @@ class PhysicsWorld(private val place: RbxPlace) {
         buckets: Array<ArrayList<Int>>,
         oversized: ArrayList<Int>
     ) {
-        val he = worldHalfExtents(part)
-        if (he.x > 40f || he.y > 40f || he.z > 40f) {
+        worldHalfExtentsInto(part, halfExtScratch)
+        val hex = halfExtScratch[0]
+        val hey = halfExtScratch[1]
+        val hez = halfExtScratch[2]
+        if (hex > 40f || hey > 40f || hez > 40f) {
             oversized.add(idx)
             return
         }
         val pos = part.cframe.position
-        val minCx = floor((pos.x - he.x) * invCellSize).toInt()
-        val maxCx = floor((pos.x + he.x) * invCellSize).toInt()
-        val minCy = floor((pos.y - he.y) * invCellSize).toInt()
-        val maxCy = floor((pos.y + he.y) * invCellSize).toInt()
-        val minCz = floor((pos.z - he.z) * invCellSize).toInt()
-        val maxCz = floor((pos.z + he.z) * invCellSize).toInt()
+        val minCx = floor((pos.x - hex) * invCellSize).toInt()
+        val maxCx = floor((pos.x + hex) * invCellSize).toInt()
+        val minCy = floor((pos.y - hey) * invCellSize).toInt()
+        val maxCy = floor((pos.y + hey) * invCellSize).toInt()
+        val minCz = floor((pos.z - hez) * invCellSize).toInt()
+        val maxCz = floor((pos.z + hez) * invCellSize).toInt()
 
         for (cx in minCx..maxCx) {
             for (cy in minCy..maxCy) {
@@ -435,6 +438,7 @@ class PhysicsWorld(private val place: RbxPlace) {
     }
 
     private fun ensureSpatialIndexUpToDate(): List<RbxInstance> {
+        place.spatialIndex.ensureUpToDate(place)
         val rev = place.staticPhysicsRevision
         val count = place.allParts.size
         if (rev != lastStaticRevision || count != lastPartCount) {
@@ -443,10 +447,6 @@ class PhysicsWorld(private val place: RbxPlace) {
             lastStaticRevision = rev
             lastPartCount = count
 
-            for (i in 0 until gridBucketCount) {
-                if (staticCellBuckets[i].isNotEmpty()) staticCellBuckets[i].clear()
-            }
-            staticOversizedIndices.clear()
             dynamicIndices.clear()
             waterIndices.clear()
             if (querySeenStamp.size < parts.size) {
@@ -462,11 +462,8 @@ class PhysicsWorld(private val place: RbxPlace) {
                 if (isWaterVolume(part)) {
                     waterIndices.add(idx)
                 }
-                if (!part.canCollide) continue
-                if (!part.anchored) {
+                if (part.canCollide && !part.anchored) {
                     dynamicIndices.add(idx)
-                } else {
-                    insertPartIntoGrid(idx, part, staticCellBuckets, staticOversizedIndices)
                 }
             }
         }
@@ -488,62 +485,58 @@ class PhysicsWorld(private val place: RbxPlace) {
         return parts
     }
 
-    private fun queryAabbIndices(center: Vec3, halfExt: Vec3): ArrayList<Int> {
-        var stamp = ++queryStamp
-        if (stamp == Int.MAX_VALUE) {
-            querySeenStamp.fill(0)
-            queryStamp = 1
-            stamp = 1
-        }
-        queryResult.clear()
+    internal fun queryAabbParts(
+        cx: Float,
+        cy: Float,
+        cz: Float,
+        hx: Float,
+        hy: Float,
+        hz: Float
+    ): ArrayList<RbxInstance> {
+        queryPartsResult.clear()
+        place.spatialIndex.queryStaticAabb(
+            cx - hx, cy - hy, cz - hz,
+            cx + hx, cy + hy, cz + hz,
+            queryPartsResult
+        )
 
-        for (i in staticOversizedIndices.indices) {
-            val idx = staticOversizedIndices[i]
-            querySeenStamp[idx] = stamp
-            queryResult.add(idx)
-        }
-        for (i in dynamicOversizedIndices.indices) {
-            val idx = dynamicOversizedIndices[i]
-            if (querySeenStamp[idx] != stamp) {
-                querySeenStamp[idx] = stamp
-                queryResult.add(idx)
+        val parts = cachedPartsSnapshot
+        if (dynamicIndices.isNotEmpty()) {
+            var stamp = ++queryStamp
+            if (stamp == Int.MAX_VALUE) {
+                querySeenStamp.fill(0)
+                queryStamp = 1
+                stamp = 1
             }
-        }
+            for (i in dynamicOversizedIndices.indices) {
+                val idx = dynamicOversizedIndices[i]
+                querySeenStamp[idx] = stamp
+                queryPartsResult.add(parts[idx])
+            }
 
-        val hasDynamic = dynamicIndices.isNotEmpty()
-        val minCx = floor((center.x - halfExt.x) * invCellSize).toInt()
-        val maxCx = floor((center.x + halfExt.x) * invCellSize).toInt()
-        val minCy = floor((center.y - halfExt.y) * invCellSize).toInt()
-        val maxCy = floor((center.y + halfExt.y) * invCellSize).toInt()
-        val minCz = floor((center.z - halfExt.z) * invCellSize).toInt()
-        val maxCz = floor((center.z + halfExt.z) * invCellSize).toInt()
+            val minCx = floor((cx - hx) * invCellSize).toInt()
+            val maxCx = floor((cx + hx) * invCellSize).toInt()
+            val minCy = floor((cy - hy) * invCellSize).toInt()
+            val maxCy = floor((cy + hy) * invCellSize).toInt()
+            val minCz = floor((cz - hz) * invCellSize).toInt()
+            val maxCz = floor((cz + hz) * invCellSize).toInt()
 
-        for (cx in minCx..maxCx) {
-            for (cy in minCy..maxCy) {
-                for (cz in minCz..maxCz) {
-                    val h = hashCell(cx, cy, cz)
-                    val sBucket = staticCellBuckets[h]
-                    for (j in sBucket.indices) {
-                        val idx = sBucket[j]
-                        if (querySeenStamp[idx] != stamp) {
-                            querySeenStamp[idx] = stamp
-                            queryResult.add(idx)
-                        }
-                    }
-                    if (hasDynamic) {
-                        val dBucket = dynamicCellBuckets[h]
+            for (gx in minCx..maxCx) {
+                for (gy in minCy..maxCy) {
+                    for (gz in minCz..maxCz) {
+                        val dBucket = dynamicCellBuckets[hashCell(gx, gy, gz)]
                         for (j in dBucket.indices) {
                             val idx = dBucket[j]
                             if (querySeenStamp[idx] != stamp) {
                                 querySeenStamp[idx] = stamp
-                                queryResult.add(idx)
+                                queryPartsResult.add(parts[idx])
                             }
                         }
                     }
                 }
             }
         }
-        return queryResult
+        return queryPartsResult
     }
 
     private fun findOverlappingWater(pos: Vec3, parts: List<RbxInstance>): RbxInstance? {
@@ -634,9 +627,10 @@ class PhysicsWorld(private val place: RbxPlace) {
                     activeSeat.cframe = nextCf
                     // Propagate delta transform to directly welded / sibling chassis parts immediately
                     val deltaCf = nextCf * oldCf.inverse()
-                    for (c in place.constraints) {
+                    for (i in place.constraints.indices) {
+                        val c = place.constraints[i]
                         if (!c.constraintEnabled) continue
-                        if (c.className in setOf("WeldConstraint", "Weld", "ManualWeld", "Glue", "Snap")) {
+                        if (isWeldLikeClass(c.className)) {
                             val other = when {
                                 c.part0 === activeSeat -> c.part1
                                 c.part1 === activeSeat -> c.part0
@@ -730,11 +724,12 @@ class PhysicsWorld(private val place: RbxPlace) {
         val inRagdoll = platformStand || fallingDownTimer > 0f
 
         // Detect climbable TrussPart or ladder-tagged surfaces near avatar torso
-        val nearbyClimb = queryAabbIndices(avatarPos, Vec3(2.2f, 3.0f, 2.2f))
+        val nearbyClimb = queryAabbParts(avatarPos.x, avatarPos.y, avatarPos.z, 2.2f, 3.0f, 2.2f)
         var climbPart: RbxInstance? = null
         val rigPartIds = localCharacterRig?.rigPartIds
         for (nIdx in nearbyClimb.indices) {
-            val p = partsSnapshot[nearbyClimb[nIdx]]
+            val p = nearbyClimb[nIdx]
+            if (!p.canCollide || isTerrainVoxelProxy(p)) continue
             if (rigPartIds != null && p.id in rigPartIds) continue
             if (p.className == "TrussPart" || "Ladder" in p.partTags || "Climbable" in p.partTags) {
                 val lp = p.cframe.pointToObjectSpace(avatarPos)
@@ -861,8 +856,9 @@ class PhysicsWorld(private val place: RbxPlace) {
                     isGrounded = true
                 }
             }
-            for (yOff in floatArrayOf(0f, 1.1f * rigScale)) {
-                place.terrainVoxelEngine.collideSphere(avatarPos + Vec3(0f, yOff, 0f), radius * 0.95f)?.let { push ->
+            for (sIdx in 0..1) {
+                val yOff = if (sIdx == 0) 0f else 1.1f * rigScale
+                place.terrainVoxelEngine.collideSphere(Vec3(avatarPos.x, avatarPos.y + yOff, avatarPos.z), radius * 0.95f)?.let { push ->
                     avatarPos += push
                     if (push.y < -0.01f && avatarVel.y > 0f) {
                         avatarVel = Vec3(avatarVel.x, 0f, avatarVel.z)
@@ -871,21 +867,21 @@ class PhysicsWorld(private val place: RbxPlace) {
             }
         }
 
-        val nearbyIndices = queryAabbIndices(avatarPos, Vec3(3.5f * rigScale, halfHeight + 1.5f, 3.5f * rigScale))
+        val nearbyParts = queryAabbParts(
+            avatarPos.x, avatarPos.y, avatarPos.z,
+            3.5f * rigScale, halfHeight + 1.5f, 3.5f * rigScale
+        )
 
-        for (nIdx in nearbyIndices.indices) {
-            val part = partsSnapshot[nearbyIndices[nIdx]]
+        for (nIdx in nearbyParts.indices) {
+            val part = nearbyParts[nIdx]
             if (rigPartIds != null && part.id in rigPartIds) continue
-            if (!part.canCollide || part.transparency >= 0.99f) continue
+            if (!part.canCollide || part.transparency >= 0.99f || isTerrainVoxelProxy(part)) continue
             if (!place.areCollisionGroupsCollidable(avatarCollisionGroup, part.collisionGroup)) continue
 
             val maxExtent = part.cachedBoundingRadius + halfHeight + 1.5f
             if ((avatarPos - part.cframe.position).lengthSq() > maxExtent * maxExtent) continue
 
             val feetWorld = avatarPos + Vec3(0f, -halfHeight + radius, 0f)
-            val waistWorld = avatarPos
-            val headWorld = avatarPos + Vec3(0f, 1.1f * rigScale, 0f)
-
             var partTouched = false
             var sidePushVec = Vec3.ZERO
             var contactWorldApprox = feetWorld
@@ -904,8 +900,9 @@ class PhysicsWorld(private val place: RbxPlace) {
                 }
             }
 
-            for (sample in arrayOf(waistWorld, headWorld)) {
-                val samplePos = sample + (avatarPos - waistWorld)
+            for (sIdx in 0..1) {
+                val yOff = if (sIdx == 0) 0f else 1.1f * rigScale
+                val samplePos = Vec3(avatarPos.x, avatarPos.y + yOff, avatarPos.z)
                 val push = collideSphereWithPart(samplePos, radius * 0.95f, part)
                 if (push != null) {
                     avatarPos += push
@@ -969,16 +966,18 @@ class PhysicsWorld(private val place: RbxPlace) {
         }
     }
 
-    private fun worldHalfExtents(part: RbxInstance): Vec3 {
+    private fun isWeldLikeClass(className: String): Boolean =
+        className == "WeldConstraint" || className == "Weld" || className == "ManualWeld" ||
+            className == "Glue" || className == "Snap"
+
+    private fun worldHalfExtentsInto(part: RbxInstance, out: FloatArray) {
         val hx = part.size.x * 0.5f
         val hy = part.size.y * 0.5f
         val hz = part.size.z * 0.5f
         val cf = part.cframe
-        return Vec3(
-            abs(cf.r00) * hx + abs(cf.r01) * hy + abs(cf.r02) * hz,
-            abs(cf.r10) * hx + abs(cf.r11) * hy + abs(cf.r12) * hz,
-            abs(cf.r20) * hx + abs(cf.r21) * hy + abs(cf.r22) * hz
-        )
+        out[0] = abs(cf.r00) * hx + abs(cf.r01) * hy + abs(cf.r02) * hz
+        out[1] = abs(cf.r10) * hx + abs(cf.r11) * hy + abs(cf.r12) * hz
+        out[2] = abs(cf.r20) * hx + abs(cf.r21) * hy + abs(cf.r22) * hz
     }
 
     private fun partMass(part: RbxInstance): Float =
@@ -1196,15 +1195,18 @@ class PhysicsWorld(private val place: RbxPlace) {
 
             resolveDynamicVsTerrain(part, massP)
 
-            val halfP = worldHalfExtents(part)
-            val nearby = queryAabbIndices(
-                part.cframe.position,
-                Vec3(halfP.x + 1f, halfP.y + 1f, halfP.z + 1f)
+            worldHalfExtentsInto(part, halfExtScratch)
+            val pPos = part.cframe.position
+            val nearby = queryAabbParts(
+                pPos.x, pPos.y, pPos.z,
+                halfExtScratch[0] + 1f, halfExtScratch[1] + 1f, halfExtScratch[2] + 1f
             )
+            val rigPartIds = localCharacterRig?.rigPartIds
 
             for (n in nearby.indices) {
-                val other = allParts[nearby[n]]
-                if (other === part || !other.canCollide) continue
+                val other = nearby[n]
+                if (other === part || !other.canCollide || isTerrainVoxelProxy(other)) continue
+                if (rigPartIds != null && other.id in rigPartIds) continue
                 if (!other.anchored && part.id >= other.id) continue
                 if (!place.areCollisionGroupsCollidable(part.collisionGroup, other.collisionGroup)) continue
                 if (isNoCollisionPair(part, other)) continue
@@ -1322,7 +1324,10 @@ class PhysicsWorld(private val place: RbxPlace) {
 
     private fun stepConstraints(dt: Float) {
         if (place.constraints.isEmpty()) return
-        for (c in place.constraints.toList()) {
+        constraintsScratch.clear()
+        constraintsScratch.addAll(place.constraints)
+        for (i in constraintsScratch.indices) {
+            val c = constraintsScratch[i]
             if (!c.constraintEnabled) continue
             when (c.className) {
                 "WeldConstraint", "Weld", "ManualWeld", "Glue", "Snap" -> {

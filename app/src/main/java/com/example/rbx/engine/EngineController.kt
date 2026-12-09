@@ -271,6 +271,42 @@ class EngineController(
         private set
     val frameTimings = FrameTimingAccumulator()
 
+    // Phase 4: Reusable scratch buffers & invalidation caches
+    private class CachedLightHost(
+        val part: RbxInstance,
+        val light: RbxInstance
+    )
+    private val opaqueScratch = ArrayList<RbxInstance>(1024)
+    private val transparentScratch = ArrayList<RbxInstance>(128)
+    private val lightsScratch = ArrayList<DynamicLightSnapshot>(32)
+    private val rayQueryScratch = ArrayList<RbxInstance>(64)
+    private val transparentSorter = TransparentPartSorter()
+
+    private var cachedLightHosts: List<CachedLightHost> = emptyList()
+    private var cachedLightsRevision: Int = -1
+    private var cachedLightsPhysicsRev: Int = -1
+    private var cachedLightsPartCount: Int = -1
+    var lightScanRebuildCount: Int = 0
+        private set
+
+    private var cachedHighlightMap: HashMap<String, HighlightRenderInfo> = HashMap()
+    private var cachedHighlightRevision: Int = -1
+    private var cachedHighlightCount: Int = -1
+    private var cachedHighlightPhysicsRev: Int = -1
+    var highlightMapRebuildCount: Int = 0
+        private set
+
+    private var cachedPlayerGuiRev: Int = -1
+    private var cachedPlayerViewportFrames: List<RbxInstance> = emptyList()
+    private var cachedPlayerSurfaceGuis: List<RbxInstance> = emptyList()
+    private var cachedPlayerBillboardGuis: List<RbxInstance> = emptyList()
+    var guiCacheRebuildCount: Int = 0
+        private set
+
+    private var cachedLightingSnapshot: LightingSettings = place.lighting.copy()
+    var lightingCopyCount: Int = 0
+        private set
+
     private val luauRuntime: LuauRuntime = LuauRuntime(
         place = place,
         physics = physics,
@@ -331,12 +367,18 @@ class EngineController(
         place.warnings.forEach { w ->
             appendConsole(ConsoleEntry.Level.WARN, "Parser", w)
         }
-        assetManager.preparePlaceAssets(place)
+        assetManager.setGraphicsQuality(_hudState.value.graphicsQuality)
+        val initialFocus = place.spawnLocations.firstOrNull()?.cframe?.position ?: physics.avatarPos
+        assetManager.preparePlaceAssets(place, initialFocus)
         luauRuntime.startAllScripts()
         refreshPlayerGui()
         refreshTools()
         refreshContextActions()
         refreshDiagnostics()
+    }
+
+    fun retryFailedAssets() {
+        assetManager.retryTransientFailures()
     }
 
     fun getUnimplementedApis(): List<UnimplementedApiStat> = luauRuntime.getUnimplementedApiReport()
@@ -619,6 +661,7 @@ class EngineController(
     }
 
     fun setGraphicsQuality(quality: GraphicsQuality) {
+        assetManager.setGraphicsQuality(quality)
         _hudState.update {
             it.copy(
                 graphicsQuality = quality,
@@ -702,9 +745,18 @@ class EngineController(
         posDelta: Vec3? = null
     ) {
         synchronized(lock) {
-            color?.let { inst.color = it }
-            material?.let { inst.material = it }
-            transparency?.let { inst.transparency = it.coerceIn(0f, 1f) }
+            color?.let {
+                inst.color = it
+                if (inst.isBasePart && inst.anchored) place.staticVisualRevision++
+            }
+            material?.let {
+                inst.material = it
+                if (inst.isBasePart && inst.anchored) place.staticVisualRevision++
+            }
+            transparency?.let {
+                inst.transparency = it.coerceIn(0f, 1f)
+                if (inst.isBasePart && inst.anchored) place.staticVisualRevision++
+            }
             anchored?.let {
                 inst.anchored = it
                 if (inst.isBasePart) place.staticPhysicsRevision++
@@ -721,23 +773,37 @@ class EngineController(
         }
     }
 
+    private fun rayPickClosestPartLocked(ray: Math3D.Ray): RbxInstance? {
+        place.spatialIndex.ensureUpToDate(place)
+        rayQueryScratch.clear()
+        place.spatialIndex.queryRay(
+            ray.origin.x, ray.origin.y, ray.origin.z,
+            ray.direction.x, ray.direction.y, ray.direction.z,
+            2500f,
+            rayQueryScratch
+        )
+        var closestDist = Float.MAX_VALUE
+        var hit: RbxInstance? = null
+        for (i in rayQueryScratch.indices) {
+            val part = rayQueryScratch[i]
+            val toPart = part.cframe.position - ray.origin
+            val tProj = toPart.dot(ray.direction)
+            val rad = part.cachedBoundingRadius + 0.5f
+            if (tProj < -rad) continue
+            if (toPart.lengthSq() - tProj * tProj > rad * rad) continue
+            val dist = Math3D.rayIntersectsObb(ray, part.cframe, part.size)
+            if (dist != null && dist < closestDist) {
+                closestDist = dist
+                hit = part
+            }
+        }
+        return hit
+    }
+
     fun pickPartAtScreen(x: Float, y: Float) {
         synchronized(lock) {
             val ray = Math3D.screenPointToRay(x, y, lastViewWidth, lastViewHeight, lastInvViewProj)
-            var closestDist = Float.MAX_VALUE
-            var hit: RbxInstance? = null
-            for (part in place.allParts) {
-                val toPart = part.cframe.position - ray.origin
-                val tProj = toPart.dot(ray.direction)
-                val rad = part.cachedBoundingRadius + 0.5f
-                if (tProj < -rad) continue
-                if (toPart.lengthSq() - tProj * tProj > rad * rad) continue
-                val dist = Math3D.rayIntersectsObb(ray, part.cframe, part.size)
-                if (dist != null && dist < closestDist) {
-                    closestDist = dist
-                    hit = part
-                }
-            }
+            val hit = rayPickClosestPartLocked(ray)
             selectedInstance = hit
             _hudState.update {
                 it.copy(selectedInstance = hit, inspectorVersion = it.inspectorVersion + 1)
@@ -752,21 +818,7 @@ class EngineController(
         }
         synchronized(lock) {
             val ray = Math3D.screenPointToRay(x, y, lastViewWidth, lastViewHeight, lastInvViewProj)
-            var closestDist = Float.MAX_VALUE
-            var hit: RbxInstance? = null
-            for (part in place.allParts) {
-                val toPart = part.cframe.position - ray.origin
-                val tProj = toPart.dot(ray.direction)
-                val rad = part.cachedBoundingRadius + 0.5f
-                if (tProj < -rad) continue
-                if (toPart.lengthSq() - tProj * tProj > rad * rad) continue
-                val dist = Math3D.rayIntersectsObb(ray, part.cframe, part.size)
-                if (dist != null && dist < closestDist) {
-                    closestDist = dist
-                    hit = part
-                }
-            }
-            val hitPart = hit
+            val hitPart = rayPickClosestPartLocked(ray)
             val detector = hitPart?.findFirstChildOfClass("ClickDetector")
                 ?: hitPart?.parent?.takeIf { it.className == "Model" }?.findFirstChildOfClass("ClickDetector")
             if (detector != null && hitPart != null) {
@@ -982,17 +1034,131 @@ class EngineController(
         )
     }
 
+    private fun ensurePlayerGuiCacheLocked() {
+        val rev = luauRuntime.guiTreeRevision
+        if (rev == cachedPlayerGuiRev) return
+        cachedPlayerGuiRev = rev
+        guiCacheRebuildCount++
+
+        if (luauRuntime.playerGui.children.isEmpty()) {
+            cachedPlayerViewportFrames = emptyList()
+            cachedPlayerSurfaceGuis = emptyList()
+            cachedPlayerBillboardGuis = emptyList()
+            return
+        }
+        val vps = ArrayList<RbxInstance>(2)
+        val sgs = ArrayList<RbxInstance>(4)
+        val bbs = ArrayList<RbxInstance>(4)
+        val stack = ArrayList<RbxInstance>(32)
+        val rootKids = luauRuntime.playerGui.children
+        for (i in rootKids.indices) stack.add(rootKids[i])
+        while (stack.isNotEmpty()) {
+            val node = stack.removeAt(stack.size - 1)
+            when (node.className) {
+                "ViewportFrame" -> vps.add(node)
+                "SurfaceGui" -> sgs.add(node)
+                "BillboardGui" -> bbs.add(node)
+            }
+            val kids = node.children
+            for (k in kids.indices) stack.add(kids[k])
+        }
+        cachedPlayerViewportFrames = vps
+        cachedPlayerSurfaceGuis = sgs
+        cachedPlayerBillboardGuis = bbs
+    }
+
+    private fun ensureLightCacheLocked() {
+        val rev = place.lightsRevision
+        val physRev = place.staticPhysicsRevision
+        val partCount = place.allParts.size
+        if (rev == cachedLightsRevision &&
+            physRev == cachedLightsPhysicsRev &&
+            partCount == cachedLightsPartCount
+        ) {
+            return
+        }
+        cachedLightsRevision = rev
+        cachedLightsPhysicsRev = physRev
+        cachedLightsPartCount = partCount
+        lightScanRebuildCount++
+
+        val hosts = ArrayList<CachedLightHost>()
+        val parts = place.allParts
+        for (i in parts.indices) {
+            val part = parts[i]
+            val kids = part.children
+            if (kids.isEmpty()) continue
+            for (k in kids.indices) {
+                val child = kids[k]
+                val cn = child.className
+                if (cn == "PointLight" || cn == "SpotLight" || cn == "SurfaceLight") {
+                    hosts.add(CachedLightHost(part, child))
+                }
+            }
+        }
+        cachedLightHosts = hosts
+    }
+
+    private fun ensureHighlightMapLocked(): Map<String, HighlightRenderInfo> {
+        val rev = place.highlightRevision
+        val count = place.highlights.size
+        val physRev = place.staticPhysicsRevision
+        if (rev == cachedHighlightRevision &&
+            count == cachedHighlightCount &&
+            physRev == cachedHighlightPhysicsRev
+        ) {
+            return cachedHighlightMap
+        }
+        cachedHighlightRevision = rev
+        cachedHighlightCount = count
+        cachedHighlightPhysicsRev = physRev
+        highlightMapRebuildCount++
+
+        if (count == 0) {
+            if (cachedHighlightMap.isNotEmpty()) {
+                cachedHighlightMap = HashMap()
+            }
+            return cachedHighlightMap
+        }
+
+        val map = HashMap<String, HighlightRenderInfo>()
+        for (i in place.highlights.indices) {
+            val hl = place.highlights[i]
+            if (!hl.lightEnabled) continue
+            val target = hl.adornee ?: hl.parent ?: continue
+            val info = HighlightRenderInfo(
+                fillColor = hl.highlightFillColor,
+                outlineColor = hl.highlightOutlineColor,
+                fillAlpha = (1f - hl.highlightFillTransparency).coerceIn(0f, 1f),
+                outlineAlpha = (1f - hl.highlightOutlineTransparency).coerceIn(0f, 1f),
+                alwaysOnTop = hl.highlightAlwaysOnTop
+            )
+            if (target.isBasePart) {
+                map[target.id] = info
+            } else {
+                val desc = target.getDescendants()
+                for (j in desc.indices) {
+                    val d = desc[j]
+                    if (d.isBasePart) map[d.id] = info
+                }
+            }
+        }
+        cachedHighlightMap = map
+        return cachedHighlightMap
+    }
+
     private fun projectSurfaceGuisLocked(): List<ProjectedSurfaceGui> {
         if (lastViewWidth <= 1 || lastViewHeight <= 1) return emptyList()
-        if (place.surfaceGuis.isEmpty() && luauRuntime.playerGui.children.isEmpty()) return emptyList()
+        ensurePlayerGuiCacheLocked()
+        if (place.surfaceGuis.isEmpty() && cachedPlayerSurfaceGuis.isEmpty()) return emptyList()
         val candidates = ArrayList<RbxInstance>()
-        for (d in place.surfaceGuis) {
+        for (i in place.surfaceGuis.indices) {
+            val d = place.surfaceGuis[i]
             if (d.guiEnabled) candidates.add(d)
         }
-        if (luauRuntime.playerGui.children.isNotEmpty()) {
-            for (d in luauRuntime.playerGui.getDescendants()) {
-                if (d.className == "SurfaceGui" && d.guiEnabled) candidates.add(d)
-            }
+        for (i in cachedPlayerSurfaceGuis.indices) {
+            val d = cachedPlayerSurfaceGuis[i]
+            if (d.guiEnabled) candidates.add(d)
         }
         if (candidates.isEmpty()) return emptyList()
         val result = ArrayList<ProjectedSurfaceGui>(candidates.size)
@@ -1079,15 +1245,16 @@ class EngineController(
 
     private fun projectBillboardsLocked(): List<ProjectedBillboard> {
         if (lastViewWidth <= 1 || lastViewHeight <= 1) return emptyList()
-        if (place.billboardGuis.isEmpty() && luauRuntime.playerGui.children.isEmpty()) return emptyList()
+        ensurePlayerGuiCacheLocked()
+        if (place.billboardGuis.isEmpty() && cachedPlayerBillboardGuis.isEmpty()) return emptyList()
         val candidates = ArrayList<RbxInstance>()
-        for (d in place.billboardGuis) {
+        for (i in place.billboardGuis.indices) {
+            val d = place.billboardGuis[i]
             if (d.guiEnabled) candidates.add(d)
         }
-        if (luauRuntime.playerGui.children.isNotEmpty()) {
-            for (d in luauRuntime.playerGui.getDescendants()) {
-                if (d.className == "BillboardGui" && d.guiEnabled) candidates.add(d)
-            }
+        for (i in cachedPlayerBillboardGuis.indices) {
+            val d = cachedPlayerBillboardGuis[i]
+            if (d.guiEnabled) candidates.add(d)
         }
         if (candidates.isEmpty()) return emptyList()
         val result = ArrayList<ProjectedBillboard>(candidates.size)
@@ -1145,9 +1312,9 @@ class EngineController(
             lastCamPos = camPos
             lastCamTarget = camTarget
 
-            val opaque = ArrayList<RbxInstance>(place.allParts.size.coerceAtMost(2048))
-            val transparent = ArrayList<RbxInstance>()
-            val lights = ArrayList<DynamicLightSnapshot>()
+            opaqueScratch.clear()
+            transparentScratch.clear()
+            lightsScratch.clear()
 
             val camForward = (camTarget - camPos).normalized()
             val camRight = camForward.cross(Vec3.UP).let {
@@ -1165,81 +1332,76 @@ class EngineController(
                 GraphicsQuality.HIGH -> 1800f
             }
 
-            for (part in place.allParts) {
-                if (part.children.isNotEmpty()) {
-                    for (child in part.children) {
-                        if (child.lightEnabled && (child.className == "PointLight" || child.className == "SpotLight" || child.className == "SurfaceLight")) {
-                            val maxLightDist = child.lightRange + 140f
-                            if ((part.cframe.position - camTarget).lengthSq() <= maxLightDist * maxLightDist) {
-                                val isDirectional = child.className == "SpotLight" || child.className == "SurfaceLight"
-                                val dir = if (isDirectional) {
-                                    part.cframe.vectorToWorldSpace(child.lightFace.localNormal).normalized()
-                                } else {
-                                    Vec3(0f, -1f, 0f)
-                                }
-                                val cosHalf = if (isDirectional) {
-                                    cos(Math.toRadians((child.lightAngle * 0.5).coerceIn(2.0, 88.0))).toFloat()
-                                } else {
-                                    -1f
-                                }
-                                lights.add(
-                                    DynamicLightSnapshot(
-                                        pos = part.cframe.position,
-                                        range = child.lightRange,
-                                        color = child.lightColor,
-                                        brightness = child.lightBrightness,
-                                        dir = dir,
-                                        cosHalfAngle = cosHalf
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
+            // 4.2 Spatial BVH frustum culling + static chunk readiness
+            place.spatialIndex.ensureUpToDate(place)
+            place.spatialIndex.queryFrustum(
+                camPos.x, camPos.y, camPos.z,
+                camForward.x, camForward.y, camForward.z,
+                camRight.x, camRight.y, camRight.z,
+                camUp.x, camUp.y, camUp.z,
+                tanHalfV, tanHalfH, secV, secH,
+                baseFar,
+                opaqueScratch,
+                transparentScratch
+            )
 
-                if (part.transparency >= 0.995f) continue
+            // 4.3 Cached lights iteration (~dozens instead of all parts) + 4.5 expand scene lights to 32
+            ensureLightCacheLocked()
+            val lightHosts = cachedLightHosts
+            for (i in lightHosts.indices) {
+                val host = lightHosts[i]
+                val child = host.light
+                if (!child.lightEnabled) continue
+                val part = host.part
+                val lp = part.cframe.position
+                val maxLightDist = child.lightRange + 260f
+                val dx = lp.x - camTarget.x
+                val dy = lp.y - camTarget.y
+                val dz = lp.z - camTarget.z
+                val camDx = lp.x - camPos.x
+                val camDy = lp.y - camPos.y
+                val camDz = lp.z - camPos.z
+                val nearTarget = dx * dx + dy * dy + dz * dz <= maxLightDist * maxLightDist
+                val inFrustumZ = camDx * camForward.x + camDy * camForward.y + camDz * camForward.z
+                val nearCamFrustum = inFrustumZ + child.lightRange >= 0f &&
+                    camDx * camDx + camDy * camDy + camDz * camDz <= (baseFar + child.lightRange) * (baseFar + child.lightRange)
+                if (!nearTarget && !nearCamFrustum) continue
 
-                val radius = part.cachedBoundingRadius
-                val relPos = part.cframe.position - camPos
-                val zDepth = relPos.dot(camForward)
-                if (zDepth + radius < 0.35f) continue
-                val maxDrawDist = max(baseFar, radius * 12f).coerceAtMost(2200f)
-                if (zDepth - radius > maxDrawDist) continue
-                if (zDepth > 220f && radius < zDepth * 0.0025f) continue
-                val zPos = max(0f, zDepth)
-                val xOff = abs(relPos.dot(camRight))
-                if (xOff > zPos * tanHalfH + radius * secH) continue
-                val yOff = abs(relPos.dot(camUp))
-                if (yOff > zPos * tanHalfV + radius * secV) continue
-
-                val isTrans = part.transparency > 0.01f ||
-                    part.material == RbxMaterial.Glass ||
-                    part.material == RbxMaterial.ForceField
-                if (isTrans) transparent.add(part) else opaque.add(part)
-            }
-
-            val highlightMap = HashMap<String, HighlightRenderInfo>()
-            for (hl in place.highlights) {
-                if (!hl.lightEnabled) continue
-                val target = hl.adornee ?: hl.parent ?: continue
-                val info = HighlightRenderInfo(
-                    fillColor = hl.highlightFillColor,
-                    outlineColor = hl.highlightOutlineColor,
-                    fillAlpha = (1f - hl.highlightFillTransparency).coerceIn(0f, 1f),
-                    outlineAlpha = (1f - hl.highlightOutlineTransparency).coerceIn(0f, 1f),
-                    alwaysOnTop = hl.highlightAlwaysOnTop
-                )
-                if (target.isBasePart) {
-                    highlightMap[target.id] = info
+                val isDirectional = child.className == "SpotLight" || child.className == "SurfaceLight"
+                val dir = if (isDirectional) {
+                    part.cframe.vectorToWorldSpace(child.lightFace.localNormal).normalized()
                 } else {
-                    for (d in target.getDescendants()) {
-                        if (d.isBasePart) highlightMap[d.id] = info
-                    }
+                    Vec3(0f, -1f, 0f)
                 }
+                val cosHalf = if (isDirectional) {
+                    cos(Math.toRadians((child.lightAngle * 0.5).coerceIn(2.0, 88.0))).toFloat()
+                } else {
+                    -1f
+                }
+                lightsScratch.add(
+                    DynamicLightSnapshot(
+                        pos = lp,
+                        range = child.lightRange,
+                        color = child.lightColor,
+                        brightness = child.lightBrightness,
+                        dir = dir,
+                        cosHalfAngle = cosHalf
+                    )
+                )
             }
 
-            transparent.sortByDescending { (it.cframe.position - camPos).lengthSq() }
-            lights.sortBy { (it.pos - camTarget).lengthSq() }
+            val selectedLights = ScreenTileLightGrid.selectSceneLights(
+                lightsScratch,
+                camPos,
+                camTarget,
+                ScreenTileLightGrid.MAX_SCENE_LIGHTS
+            )
+
+            // 4.3 Cached highlight lookup map
+            val highlightMap = ensureHighlightMapLocked()
+
+            // 4.4 Primitive array depth sort (zero comparator / Pair allocations)
+            transparentSorter.sortDescending(transparentScratch, camPos.x, camPos.y, camPos.z)
 
             val showAvatar = !isFirstPerson && physics.respawnCooldown <= 0f
             val limbs = ArrayList<AvatarLimbRender>()
@@ -1247,11 +1409,23 @@ class EngineController(
             val remoteElapsedSec = (System.currentTimeMillis() % 1_000_000L) * 0.001f
             limbs.addAll(multiplayerManager.buildRemoteAvatarLimbs(remoteElapsedSec))
 
-            val viewportFrames = ArrayList<RbxInstance>()
-            for (gui in luauRuntime.playerGui.getDescendants()) {
-                if (gui.className == "ViewportFrame" && gui.guiVisible) {
-                    viewportFrames.add(gui)
+            // 4.3 Cached ViewportFrames from PlayerGui
+            ensurePlayerGuiCacheLocked()
+            val viewportFrames = if (cachedPlayerViewportFrames.isEmpty()) {
+                emptyList()
+            } else {
+                val activeVps = ArrayList<RbxInstance>(cachedPlayerViewportFrames.size)
+                for (i in cachedPlayerViewportFrames.indices) {
+                    val vp = cachedPlayerViewportFrames[i]
+                    if (vp.guiVisible) activeVps.add(vp)
                 }
+                activeVps
+            }
+
+            // 4.3 Avoid copying LightingSettings every frame when unchanged
+            if (cachedLightingSnapshot != place.lighting) {
+                cachedLightingSnapshot = place.lighting.copy()
+                lightingCopyCount++
             }
 
             val snapMs = (System.nanoTime() - snapStart) / 1_000_000f
@@ -1259,9 +1433,9 @@ class EngineController(
             phaseTimings = prev.copy(snapshotMs = smoothMs(prev.snapshotMs, snapMs))
 
             return RenderSnapshot(
-                opaqueParts = opaque,
-                transparentParts = transparent,
-                dynamicLights = if (lights.size > 8) lights.subList(0, 8) else lights,
+                opaqueParts = ArrayList(opaqueScratch),
+                transparentParts = ArrayList(transparentScratch),
+                dynamicLights = selectedLights,
                 particles = particleSystem.snapshotRenders(),
                 beamRibbons = beamTrailSystem.snapshotRibbons(camPos),
                 highlightByPartId = highlightMap,
@@ -1274,7 +1448,7 @@ class EngineController(
                 cameraTarget = camTarget,
                 shadowFocus = if (isFreeCam) camPos else physics.avatarPos,
                 fovDeg = hud.fovDeg,
-                lighting = place.lighting.copy(),
+                lighting = cachedLightingSnapshot,
                 shadowsEnabled = hud.shadowsEnabled,
                 studsEnabled = hud.studsEnabled,
                 totalPartCount = place.allParts.size

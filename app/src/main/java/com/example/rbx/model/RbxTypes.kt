@@ -391,20 +391,23 @@ data class CFrame(
         )
     }
 
-    fun toGlMatrixColumnMajor(scale: Vec3 = Vec3.ONE, out: FloatArray = FloatArray(16)): FloatArray {
-        out[0] = r00 * scale.x
-        out[1] = r10 * scale.x
-        out[2] = r20 * scale.x
+    fun toGlMatrixColumnMajor(scale: Vec3 = Vec3.ONE, out: FloatArray = FloatArray(16)): FloatArray =
+        toGlMatrixColumnMajor(scale.x, scale.y, scale.z, out)
+
+    fun toGlMatrixColumnMajor(sx: Float, sy: Float, sz: Float, out: FloatArray = FloatArray(16)): FloatArray {
+        out[0] = r00 * sx
+        out[1] = r10 * sx
+        out[2] = r20 * sx
         out[3] = 0f
 
-        out[4] = r01 * scale.y
-        out[5] = r11 * scale.y
-        out[6] = r21 * scale.y
+        out[4] = r01 * sy
+        out[5] = r11 * sy
+        out[6] = r21 * sy
         out[7] = 0f
 
-        out[8] = r02 * scale.z
-        out[9] = r12 * scale.z
-        out[10] = r22 * scale.z
+        out[8] = r02 * sz
+        out[9] = r12 * sz
+        out[10] = r22 * sz
         out[11] = 0f
 
         out[12] = position.x
