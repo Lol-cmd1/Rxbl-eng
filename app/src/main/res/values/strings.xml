@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">BloxForge</string>
+    <string name="tagline">Native RBXL &amp; RBXLX 3D Place Emulator</string>
+    <string name="import_place">Import .rbxl / .rbxlx</string>
+    <string name="play_now">Play</string>
+    <string name="inspect_studio">Inspect</string>
+</resources>
