@@ -3,5 +3,9 @@
     <!-- Exclude DataStore preferences (holds Keystore-encrypted cookie and Open Cloud API key) and any SharedPreferences -->
     <exclude domain="file" path="datastore" />
     <exclude domain="file" path="datastore/bloxforge_prefs.preferences_pb" />
+    <exclude domain="file" path="asset_store" />
+    <exclude domain="file" path="local_assets" />
+    <exclude domain="file" path="crash_logs" />
+    <exclude domain="file" path="content.zip" />
     <exclude domain="sharedpref" path="." />
 </full-backup-content>

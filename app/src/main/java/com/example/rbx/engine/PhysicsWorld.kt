@@ -17,7 +17,10 @@ import kotlin.math.sqrt
 /**
  * Fixed-timestep Roblox physics & R6/R15 Humanoid controller.
  */
-class PhysicsWorld(private val place: RbxPlace) {
+class PhysicsWorld(
+    private val place: RbxPlace,
+    private val contentResolver: RbxContentResolver? = null
+) {
 
     // Avatar state (center of Torso / HumanoidRootPart; feet are at pos.y - 3.0)
     var avatarPos: Vec3 = Vec3(0f, 10f, 0f)
@@ -46,7 +49,8 @@ class PhysicsWorld(private val place: RbxPlace) {
                             place = place,
                             rigType = value,
                             playerName = rig.model.name,
-                            rootCf = currentRootCFrame()
+                            rootCf = currentRootCFrame(),
+                            contentResolver = contentResolver
                         )
                     )
                 }
@@ -75,7 +79,8 @@ class PhysicsWorld(private val place: RbxPlace) {
             place = place,
             rigType = rigType,
             playerName = "Builder",
-            rootCf = currentRootCFrame()
+            rootCf = currentRootCFrame(),
+            contentResolver = contentResolver
         )
         localCharacterRig = built
         return built

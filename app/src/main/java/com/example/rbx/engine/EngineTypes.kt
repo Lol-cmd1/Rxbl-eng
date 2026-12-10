@@ -121,7 +121,11 @@ data class RenderSnapshot(
     val lighting: LightingSettings,
     val shadowsEnabled: Boolean,
     val studsEnabled: Boolean,
-    val totalPartCount: Int
+    val totalPartCount: Int,
+    val viewportFrameParts: Map<String, List<RbxInstance>> = emptyMap(),
+    val terrainChunkMeshes: List<TerrainVoxelEngine.TerrainChunkMesh> = emptyList(),
+    val terrainMeshVersion: Int = 0,
+    val snapshotTimeNs: Long = 0L
 )
 
 data class EngineHudState(
@@ -160,7 +164,8 @@ data class EngineHudState(
     val contextActions: List<ContextActionUi> = emptyList(),
     val guiRevision: Int = 0,
     val assetMissSummary: AssetMissSummary = AssetMissSummary(),
-    val unimplementedApis: List<UnimplementedApiStat> = emptyList()
+    val unimplementedApis: List<UnimplementedApiStat> = emptyList(),
+    val simExceptionCount: Int = 0
 )
 
 data class SimPhaseTimings(

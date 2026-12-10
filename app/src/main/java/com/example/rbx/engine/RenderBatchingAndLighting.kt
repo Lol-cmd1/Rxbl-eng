@@ -119,7 +119,7 @@ object OpaqueBatchClassifier {
             val isSpecial = part.isSpawnLocation ||
                 part.id == selectedPartId ||
                 highlightByPartId.containsKey(part.id) ||
-                part.children.any { it.className == "Bone" }
+                part.hasBoneChild
             if (isSpecial) {
                 singles.add(part)
                 continue

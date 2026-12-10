@@ -31,6 +31,13 @@ data class DecodedMesh(
         get() = (boundsMin + boundsMax) * 0.5f
 }
 
+data class MeshDecodeOutcome(
+    val mesh: DecodedMesh? = null,
+    val versionHeader: String? = null,
+    val errorKind: com.example.rbx.engine.DecodeStatus = com.example.rbx.engine.DecodeStatus.CORRUPT,
+    val reason: String? = null
+)
+
 /**
  * Decodes Roblox FileMesh (.mesh v1.00-v7.00) and UnionOperation CSGMDL blobs + ChildData fallback.
  */
@@ -47,15 +54,22 @@ object RobloxMeshDecoder {
         return prefix == "version "
     }
 
-    fun decodeFileMesh(bytes: ByteArray): DecodedMesh? {
-        if (!isFileMesh(bytes)) return null
+    fun decodeFileMesh(bytes: ByteArray): DecodedMesh? =
+        decodeFileMeshWithOutcome(bytes).mesh
+
+    fun decodeFileMeshWithOutcome(bytes: ByteArray): MeshDecodeOutcome {
+        if (!isFileMesh(bytes)) {
+            return MeshDecodeOutcome(errorKind = com.example.rbx.engine.DecodeStatus.UNSUPPORTED, reason = "Not a FileMesh")
+        }
         val nlIdx = bytes.indexOf('\n'.code.toByte())
-        if (nlIdx < 10) return null
+        if (nlIdx < 10) {
+            return MeshDecodeOutcome(errorKind = com.example.rbx.engine.DecodeStatus.CORRUPT, reason = "Missing mesh header newline")
+        }
         val verLine = String(bytes, 0, nlIdx, StandardCharsets.US_ASCII).trim()
         val bodyStart = nlIdx + 1
 
-        return runCatching {
-            when {
+        return try {
+            val mesh = when {
                 verLine.startsWith("version 1.") -> {
                     val scale = if (verLine == "version 1.00") 0.5f else 1.0f
                     parseAsciiV1(String(bytes, bodyStart, bytes.size - bodyStart, StandardCharsets.UTF_8), scale)
@@ -66,9 +80,34 @@ object RobloxMeshDecoder {
                 verLine.startsWith("version 5.") -> parseBinaryV4Or5(bytes, bodyStart, isV5 = true)
                 verLine.startsWith("version 6.") || verLine.startsWith("version 7.") ->
                     DracoAndCsgDecoder.parseBinaryV6OrV7(bytes, bodyStart)
-                else -> null
+                else -> return MeshDecodeOutcome(
+                    versionHeader = verLine,
+                    errorKind = com.example.rbx.engine.DecodeStatus.UNSUPPORTED,
+                    reason = "Unsupported mesh header: $verLine"
+                )
             }
-        }.getOrNull()
+            if (mesh != null) {
+                MeshDecodeOutcome(mesh = mesh, versionHeader = verLine, errorKind = com.example.rbx.engine.DecodeStatus.OK)
+            } else {
+                MeshDecodeOutcome(
+                    versionHeader = verLine,
+                    errorKind = com.example.rbx.engine.DecodeStatus.CORRUPT,
+                    reason = "Failed decoding $verLine (${bytes.size} bytes)"
+                )
+            }
+        } catch (oom: OutOfMemoryError) {
+            MeshDecodeOutcome(
+                versionHeader = verLine,
+                errorKind = com.example.rbx.engine.DecodeStatus.OOM,
+                reason = "Out of memory decoding $verLine"
+            )
+        } catch (t: Throwable) {
+            MeshDecodeOutcome(
+                versionHeader = verLine,
+                errorKind = com.example.rbx.engine.DecodeStatus.CORRUPT,
+                reason = "Mesh error ($verLine): ${t.message ?: t::class.java.simpleName}"
+            )
+        }
     }
 
     private fun parseAsciiV1(text: String, scale: Float): DecodedMesh? {

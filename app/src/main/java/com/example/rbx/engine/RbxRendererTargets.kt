@@ -101,20 +101,41 @@ internal class RbxRendererTargets(
     }
 
     fun configureTextureBudget(quality: GraphicsQuality) {
+        val profile = controller.assetManager.memoryProfile
+        val baseBytes = profile.glTextureCacheBytes
+        val baseEntries = profile.glTextureMaxEntries
         when (quality) {
             GraphicsQuality.LOW -> {
-                glTextures.maxBytes = 32L * 1024L * 1024L
-                glTextures.maxEntries = 96
+                glTextures.maxBytes = baseBytes.coerceAtMost(32L * 1024L * 1024L)
+                glTextures.maxEntries = baseEntries.coerceAtMost(96)
             }
             GraphicsQuality.MEDIUM -> {
-                glTextures.maxBytes = 64L * 1024L * 1024L
-                glTextures.maxEntries = 192
+                glTextures.maxBytes = (baseBytes * 2L).coerceAtMost(64L * 1024L * 1024L)
+                glTextures.maxEntries = (baseEntries * 2).coerceAtMost(192)
             }
             GraphicsQuality.HIGH -> {
-                glTextures.maxBytes = 128L * 1024L * 1024L
-                glTextures.maxEntries = 384
+                glTextures.maxBytes = (baseBytes * 3L).coerceAtMost(128L * 1024L * 1024L)
+                glTextures.maxEntries = (baseEntries * 3).coerceAtMost(384)
             }
         }
+    }
+
+    fun trimGlTextures() {
+        glTextures.clear()
+        if (postFbo != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(postFbo), 0)
+            postFbo = 0
+        }
+        if (postColorTex != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(postColorTex), 0)
+            postColorTex = 0
+        }
+        if (postDepthStencilTex != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(postDepthStencilTex), 0)
+            postDepthStencilTex = 0
+        }
+        postFboW = 0
+        postFboH = 0
     }
 
     private fun initLightTileTex() {
@@ -156,7 +177,7 @@ internal class RbxRendererTargets(
         if (urls.all { it.isBlank() }) return 0
         val key = urls.joinToString("|")
         val bitmaps = urls.map { u ->
-            val id = controller.assetManager.normalizeAssetId(u)
+            val id = controller.assetManager.normalizeLookupKey(u)
             id?.let {
                 val bmp = controller.assetManager.decodedBitmaps[it]
                 if (bmp == null) {
@@ -203,7 +224,7 @@ internal class RbxRendererTargets(
     fun resolveGlTexture(rawUrl: String, glFrameIndex: Int): Int {
         if (rawUrl.isBlank()) return 0
         val assetMgr = controller.assetManager
-        val id = assetMgr.normalizeAssetId(rawUrl) ?: return 0
+        val id = assetMgr.normalizeLookupKey(rawUrl) ?: return 0
         val qualityGen = assetMgr.textureQualityGeneration
 
         val cached = glTextures.getEntry(id, glFrameIndex)
@@ -526,6 +547,7 @@ internal class RbxRendererTargets(
     fun renderViewportFramesOffscreen(
         wShader: WorldShaderProgram,
         frames: List<RbxInstance>,
+        viewportFrameParts: Map<String, List<RbxInstance>>,
         lighting: LightingSettings,
         drawPart: (WorldShaderProgram, RbxInstance) -> Unit
     ) {
@@ -539,7 +561,7 @@ internal class RbxRendererTargets(
         GLES30.glViewport(0, 0, vpSize, vpSize)
 
         for (vf in frames.take(4)) {
-            val parts = vf.getDescendants().filter { it.isBasePart && it.transparency < 0.99f }
+            val parts = viewportFrameParts[vf.id].orEmpty()
             if (parts.isEmpty()) continue
             val cam = vf.currentCamera
             var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE; var minZ = Float.MAX_VALUE

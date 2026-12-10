@@ -252,6 +252,7 @@ class FinalChecklistJvmVerificationTest {
                 sleeper = { d -> synchronized(backoffDelays) { backoffDelays.add(d) } }
             )
             mgr.assetDeliveryBaseUrl = baseUrl
+            mgr.configureAuth("test-cookie", "")
             mgr.enableBatchResolution = false
             mgr.backgroundTextureCompression = false
 

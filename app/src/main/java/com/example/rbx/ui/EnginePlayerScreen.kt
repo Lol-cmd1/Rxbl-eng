@@ -54,6 +54,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -69,10 +70,12 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.roundToInt
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -125,6 +128,23 @@ fun EnginePlayerScreen(
     }
 
     val glSurfaceViewHolder = remember { arrayOfNulls<GLSurfaceView>(1) }
+    var viewWidthPx by remember { mutableIntStateOf(0) }
+    var viewHeightPx by remember { mutableIntStateOf(0) }
+    val renderScale = controller.assetManager.memoryProfile.renderScaleForQuality(hudState.graphicsQuality)
+    val surfaceWidthPx = if (viewWidthPx > 0) (viewWidthPx * renderScale).roundToInt().coerceAtLeast(1) else 0
+    val surfaceHeightPx = if (viewHeightPx > 0) (viewHeightPx * renderScale).roundToInt().coerceAtLeast(1) else 0
+
+    LaunchedEffect(surfaceWidthPx, surfaceHeightPx) {
+        val view = glSurfaceViewHolder[0] ?: return@LaunchedEffect
+        if (surfaceWidthPx > 0 && surfaceHeightPx > 0) {
+            if (renderScale >= 0.999f) {
+                view.holder.setSizeFromLayout()
+            } else {
+                view.holder.setFixedSize(surfaceWidthPx, surfaceHeightPx)
+            }
+        }
+    }
+
     val lifecycleOwner = LocalLifecycleOwner.current
 
     DisposableEffect(lifecycleOwner, renderer, controller) {
@@ -161,6 +181,10 @@ fun EnginePlayerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .onSizeChanged { sz ->
+                viewWidthPx = sz.width
+                viewHeightPx = sz.height
+            }
             .onPreviewKeyEvent { ev ->
                 val kc = composeKeyToRobloxKeyCode(ev.key)
                 if (kc != null && (ev.type == KeyEventType.KeyDown || ev.type == KeyEventType.KeyUp)) {
@@ -222,9 +246,15 @@ fun EnginePlayerScreen(
 
                         // Short tap triggers Studio part picking or Play ClickDetector / equipped Tool activation
                         if (movedDist < 14f) {
+                            val sx = if (viewWidthPx > 0 && surfaceWidthPx > 0) {
+                                startPos.x * (surfaceWidthPx.toFloat() / viewWidthPx.toFloat())
+                            } else startPos.x
+                            val sy = if (viewHeightPx > 0 && surfaceHeightPx > 0) {
+                                startPos.y * (surfaceHeightPx.toFloat() / viewHeightPx.toFloat())
+                            } else startPos.y
                             controller.handleViewportTap(
-                                startPos.x,
-                                startPos.y,
+                                sx,
+                                sy,
                                 isStudioPick = showExplorer || hudState.cameraMode == CameraMode.STUDIO_FREE_CAM
                             )
                         }
@@ -405,10 +435,11 @@ fun EnginePlayerScreen(
                             val t = hudState.telemetry
                             val frameStr = String.format("%.1fms", t.frameMs)
                             val hitchSuffix = if (t.hitchCount > 0) " • ${t.hitchCount}h" else ""
+                            val simErrSuffix = if (hudState.simExceptionCount > 0) " • ${hudState.simExceptionCount}err" else ""
                             Text(
-                                text = "${t.fps} FPS ($frameStr)$hitchSuffix • ${t.partCount}p",
+                                text = "${t.fps} FPS ($frameStr)$hitchSuffix$simErrSuffix • ${t.partCount}p",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (t.frameMs > 33.3f) CoralDanger else if (t.hitchCount > 0) AmberWarn else CyanAccent
+                                color = if (hudState.simExceptionCount > 0 || t.frameMs > 33.3f) CoralDanger else if (t.hitchCount > 0) AmberWarn else CyanAccent
                             )
                             if (hudState.cameraMode == CameraMode.PLAY_THIRD_PERSON) {
                                 LinearProgressIndicator(

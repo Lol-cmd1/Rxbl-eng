@@ -30,15 +30,31 @@ class EngineController(
     initialMode: CameraMode = CameraMode.PLAY_THIRD_PERSON,
     initialShadows: Boolean = true,
     initialStuds: Boolean = true,
-    initialFov: Float = 70f
+    initialFov: Float = 70f,
+    initialQuality: GraphicsQuality? = null,
+    private val allowNetworkAssetDownload: Boolean = true,
+    private val wifiOnlyAssetDownload: Boolean = false
 ) {
 
-    private val physics = PhysicsWorld(place)
+    private val resolvedInitialQuality: GraphicsQuality = initialQuality ?: assetManager.memoryProfile.defaultQuality
+    private val effectiveInitialShadows: Boolean = if (initialQuality != null) {
+        initialShadows
+    } else {
+        initialShadows && resolvedInitialQuality != GraphicsQuality.LOW
+    }
+    private val effectiveInitialStuds: Boolean = if (initialQuality != null) {
+        initialStuds
+    } else {
+        initialStuds && resolvedInitialQuality != GraphicsQuality.LOW
+    }
+
+    private val physics = PhysicsWorld(place, assetManager.contentResolver)
     private val particleSystem = ParticleSystem(place)
     private val beamTrailSystem = BeamTrailSystem(place)
     val audioEngine = RbxAudioEngine(assetManager)
     private val logSeq = AtomicLong(1L)
     private val chatSeq = AtomicLong(1L)
+    private val simExceptionCounter = AtomicInteger(0)
 
     private val _hudState = MutableStateFlow(
         EngineHudState(
@@ -47,9 +63,9 @@ class EngineController(
             cameraMode = initialMode,
             rigType = place.avatarRigType,
             clockTime = place.lighting.clockTime,
-            shadowsEnabled = initialShadows,
-            studsEnabled = initialStuds,
-            graphicsQuality = if (initialShadows) GraphicsQuality.HIGH else GraphicsQuality.LOW,
+            shadowsEnabled = effectiveInitialShadows,
+            studsEnabled = effectiveInitialStuds,
+            graphicsQuality = resolvedInitialQuality,
             fovDeg = initialFov,
             chatMessages = listOf(
                 ChatMessage(
@@ -65,6 +81,7 @@ class EngineController(
 
     private val lock = Any()
     private val simInputQueue = ConcurrentLinkedQueue<() -> Unit>()
+    private val previousSnapshot = AtomicReference<RenderSnapshot?>(null)
     private val publishedSnapshot = AtomicReference<RenderSnapshot?>(null)
     private val cameraMatricesRef = AtomicReference(
         CameraMatricesSnapshot(1, 1, FloatArray(16), FloatArray(16))
@@ -201,9 +218,19 @@ class EngineController(
         place.warnings.forEach { w ->
             appendConsole(ConsoleEntry.Level.WARN, "Parser", w)
         }
+        CrashLogger.currentPlaceName = place.title
+        CrashLogger.currentGraphicsTier = _hudState.value.graphicsQuality.label
         assetManager.setGraphicsQuality(_hudState.value.graphicsQuality)
+        if (place.terrainVoxelEngine.hasVoxels) {
+            place.terrainVoxelEngine.stepDirtyChunkMeshing(maxChunks = 8)
+        }
         val initialFocus = place.spawnLocations.firstOrNull()?.cframe?.position ?: physics.avatarPos
-        assetManager.preparePlaceAssets(place, initialFocus)
+        assetManager.preparePlaceAssets(
+            place = place,
+            focusPos = initialFocus,
+            allowNetworkDownload = allowNetworkAssetDownload,
+            wifiOnly = wifiOnlyAssetDownload
+        )
         luauRuntime.startAllScripts()
         refreshPlayerGui()
         refreshTools()
@@ -230,6 +257,11 @@ class EngineController(
     fun readLatestSnapshot(): RenderSnapshot =
         publishedSnapshot.get() ?: captureRenderSnapshot()
 
+    fun readSnapshotPair(): Pair<RenderSnapshot?, RenderSnapshot> {
+        val latest = publishedSnapshot.get() ?: captureRenderSnapshot().also { publishedSnapshot.set(it) }
+        return previousSnapshot.get() to latest
+    }
+
     @Synchronized
     fun startSimulationLoop() {
         if (isSimulationLoopRunning) return
@@ -247,10 +279,25 @@ class EngineController(
                 prevNs = tickStartNs
                 try {
                     stepFrame(dt)
-                    publishedSnapshot.set(captureRenderSnapshot())
+                    val prevSnap = publishedSnapshot.get()
+                    val nextSnap = captureRenderSnapshot()
+                    previousSnapshot.set(prevSnap)
+                    publishedSnapshot.set(nextSnap)
                     simTickCount++
-                } catch (_: Throwable) {
-                    // Keep dedicated simulation loop resilient across transient frame exceptions
+                } catch (oom: OutOfMemoryError) {
+                    val count = simExceptionCounter.incrementAndGet()
+                    assetManager.shedMemoryCaches(aggressive = true)
+                    DiagLog.logRateLimited("sim_oom", DiagLog.Severity.ERROR, "SimLoop", "OOM in sim loop (#$count)", oom)
+                } catch (t: Throwable) {
+                    val count = simExceptionCounter.incrementAndGet()
+                    val frame = t.stackTrace.firstOrNull()?.let { "${it.fileName}:${it.lineNumber}" } ?: "unknown"
+                    DiagLog.logRateLimited(
+                        "sim_${t::class.java.simpleName}_$frame",
+                        DiagLog.Severity.ERROR,
+                        "SimLoop",
+                        "Sim exception #$count at $frame: ${t.message}",
+                        t
+                    )
                 }
                 val elapsedNs = System.nanoTime() - tickStartNs
                 val sleepNs = fixedPeriodNs - elapsedNs
@@ -570,6 +617,7 @@ class EngineController(
     }
 
     fun setGraphicsQuality(quality: GraphicsQuality) {
+        CrashLogger.currentGraphicsTier = quality.label
         assetManager.setGraphicsQuality(quality)
         _hudState.update {
             it.copy(
@@ -807,6 +855,9 @@ class EngineController(
             if (!scriptsPaused) {
                 luauRuntime.step(dt)
             }
+            if (place.terrainVoxelEngine.hasVoxels) {
+                place.terrainVoxelEngine.stepDirtyChunkMeshing(maxChunks = 2)
+            }
             val t2 = System.nanoTime()
 
             particleSystem.step(dt, luauRuntime.equippedTool)
@@ -866,13 +917,15 @@ class EngineController(
                 val projected = projectBillboardsLocked()
                 val surfaceGuis = projectSurfaceGuisLocked()
                 val nearestPrompt = findNearestActivePromptLocked()
+                val exCount = simExceptionCounter.get()
                 if (
                     projected != hud.projectedBillboards ||
                     surfaceGuis != hud.projectedSurfaceGuis ||
                     nearestPrompt != hud.activePrompt ||
                     physics.rigType != hud.rigType ||
                     physics.isSeated != hud.isSeated ||
-                    physics.isSwimming != hud.isSwimming
+                    physics.isSwimming != hud.isSwimming ||
+                    exCount != hud.simExceptionCount
                 ) {
                     hudEmissionCount.incrementAndGet()
                     _hudState.update {
@@ -882,7 +935,8 @@ class EngineController(
                             activePrompt = nearestPrompt,
                             rigType = physics.rigType,
                             isSeated = physics.isSeated,
-                            isSwimming = physics.isSwimming
+                            isSwimming = physics.isSwimming,
+                            simExceptionCount = exCount
                         )
                     }
                 }
@@ -1156,17 +1210,31 @@ class EngineController(
             val remoteElapsedSec = (System.currentTimeMillis() % 1_000_000L) * 0.001f
             limbs.addAll(multiplayerManager.buildRemoteAvatarLimbs(remoteElapsedSec))
 
-            // 4.3 Cached ViewportFrames from PlayerGui
+            // 4.3 Cached ViewportFrames from PlayerGui + prebuilt part lists off GL thread
             ensurePlayerGuiCacheLocked()
-            val viewportFrames = if (cachedPlayerViewportFrames.isEmpty()) {
-                emptyList()
+            val viewportFrames: List<RbxInstance>
+            val viewportFrameParts: Map<String, List<RbxInstance>>
+            if (cachedPlayerViewportFrames.isEmpty()) {
+                viewportFrames = emptyList()
+                viewportFrameParts = emptyMap()
             } else {
                 val activeVps = ArrayList<RbxInstance>(cachedPlayerViewportFrames.size)
+                val vpMap = HashMap<String, List<RbxInstance>>(cachedPlayerViewportFrames.size)
                 for (i in cachedPlayerViewportFrames.indices) {
                     val vp = cachedPlayerViewportFrames[i]
-                    if (vp.guiVisible) activeVps.add(vp)
+                    if (vp.guiVisible) {
+                        activeVps.add(vp)
+                        vpMap[vp.id] = vp.getDescendants().filter { it.isBasePart && it.transparency < 0.99f }
+                    }
                 }
-                activeVps
+                viewportFrames = activeVps
+                viewportFrameParts = vpMap
+            }
+
+            val terrainChunks = if (place.terrainVoxelEngine.hasVoxels) {
+                place.terrainVoxelEngine.getReadyChunkMeshesSnapshot()
+            } else {
+                emptyList()
             }
 
             // 4.3 Avoid copying LightingSettings every frame when unchanged
@@ -1175,7 +1243,8 @@ class EngineController(
                 lightingCopyCount++
             }
 
-            val snapMs = (System.nanoTime() - snapStart) / 1_000_000f
+            val captureNowNs = System.nanoTime()
+            val snapMs = (captureNowNs - snapStart) / 1_000_000f
             val prev = phaseTimings
             phaseTimings = prev.copy(snapshotMs = smoothMs(prev.snapshotMs, snapMs))
 
@@ -1198,7 +1267,11 @@ class EngineController(
                 lighting = cachedLightingSnapshot,
                 shadowsEnabled = hud.shadowsEnabled,
                 studsEnabled = hud.studsEnabled,
-                totalPartCount = place.allParts.size
+                totalPartCount = place.allParts.size,
+                viewportFrameParts = viewportFrameParts,
+                terrainChunkMeshes = terrainChunks,
+                terrainMeshVersion = place.terrainVoxelEngine.meshVersion,
+                snapshotTimeNs = captureNowNs
             )
         }
     }

@@ -119,15 +119,38 @@ class RbxGLRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
+        try {
+            onDrawFrameInternal()
+        } catch (oom: OutOfMemoryError) {
+            controller.assetManager.shedMemoryCaches(aggressive = true)
+            DiagLog.logRateLimited("gl_oom", DiagLog.Severity.ERROR, "GLRenderer", "OutOfMemoryError during GL draw", oom)
+        } catch (t: Throwable) {
+            DiagLog.logRateLimited(
+                "gl_draw_${t::class.java.simpleName}",
+                DiagLog.Severity.ERROR,
+                "GLRenderer",
+                "Render exception: ${t.message}",
+                t
+            )
+        }
+    }
+
+    private fun onDrawFrameInternal() {
         glFrameIndex++
-        targets.configureTextureBudget(controller.hudState.value.graphicsQuality)
+        if (controller.assetManager.trimGlRequested) {
+            controller.assetManager.trimGlRequested = false
+            targets.trimGlTextures()
+        }
+        val quality = controller.hudState.value.graphicsQuality
+        targets.configureTextureBudget(quality)
         val now = System.nanoTime()
         val dt = ((now - lastFrameNs) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.05f)
         lastFrameNs = now
         elapsedSec += dt
 
         val snapshot = if (controller.isSimulationLoopRunning) {
-            controller.readLatestSnapshot()
+            val (prevSnap, latestSnap) = controller.readSnapshotPair()
+            interpolateSnapshot(prevSnap, latestSnap, now)
         } else {
             controller.stepFrame(dt)
             controller.captureRenderSnapshot()
@@ -148,17 +171,21 @@ class RbxGLRenderer(
         // Render any visible ViewportFrame children offscreen into cached Bitmaps
         vpFrameTick++
         if (snapshot.viewportFrames.isNotEmpty() && vpFrameTick > 2 && (vpFrameTick % 4 == 2) && targets.vpFbo != 0) {
-            targets.renderViewportFramesOffscreen(wShader, snapshot.viewportFrames, snapshot.lighting) { shader, part ->
+            targets.renderViewportFramesOffscreen(
+                wShader = wShader,
+                frames = snapshot.viewportFrames,
+                viewportFrameParts = snapshot.viewportFrameParts,
+                lighting = snapshot.lighting
+            ) { shader, part ->
                 val (gpuMesh, scale, offset) = resolvePartGeometry(part)
                 val finalCf = if (offset != Vec3.ZERO) part.cframe * CFrame.fromTranslation(offset.x, offset.y, offset.z) else part.cframe
                 drawSingleGeometry(shader, part, finalCf, scale, gpuMesh, null, null, null)
             }
         }
 
-        val terrainEngine = controller.place.terrainVoxelEngine
-        val hasVoxelTerrain = terrainEngine.hasVoxels
-        val terrainChunks = if (hasVoxelTerrain) terrainEngine.getChunkMeshes() else emptyList()
-        val terrainRev = terrainEngine.meshVersion
+        val hasVoxelTerrain = snapshot.terrainChunkMeshes.isNotEmpty()
+        val terrainChunks = snapshot.terrainChunkMeshes
+        val terrainRev = snapshot.terrainMeshVersion
 
         val sunDir = targets.computeSunDirection(snapshot.lighting.clockTime, snapshot.lighting.geographicLatitude)
         val sunColor = targets.computeSunColor(sunDir.y, snapshot.lighting.brightness)
@@ -282,8 +309,9 @@ class RbxGLRenderer(
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         }
 
-        // Main Pass: bind Post-FX FBO when Bloom or DepthOfField is active, else framebuffer 0
-        val usePostFx = (snapshot.lighting.bloomIntensity > 0.02f || snapshot.lighting.dofEnabled) &&
+        // Main Pass: bind Post-FX FBO only on HIGH quality when Bloom or DepthOfField is active, else framebuffer 0
+        val usePostFx = quality == GraphicsQuality.HIGH &&
+            (snapshot.lighting.bloomIntensity > 0.02f || snapshot.lighting.dofEnabled) &&
             postFxShader != null && targets.ensurePostFxFbo(viewWidth, viewHeight)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, if (usePostFx) targets.postFbo else 0)
         GLES30.glViewport(0, 0, viewWidth, viewHeight)
@@ -708,7 +736,67 @@ class RbxGLRenderer(
                 )
             )
         }
+
+        if (quality == GraphicsQuality.LOW) {
+            val targetNs = 33_333_333L
+            val spentNs = System.nanoTime() - now
+            val remainNs = targetNs - spentNs
+            if (remainNs > 1_000_000L) {
+                try {
+                    Thread.sleep(remainNs / 1_000_000L, (remainNs % 1_000_000L).toInt())
+                } catch (_: InterruptedException) {
+                }
+            }
+        }
     }
+
+    private fun interpolateSnapshot(
+        prev: RenderSnapshot?,
+        latest: RenderSnapshot,
+        nowNs: Long
+    ): RenderSnapshot {
+        if (prev == null || prev === latest || latest.snapshotTimeNs <= prev.snapshotTimeNs) return latest
+        if ((latest.cameraPos - prev.cameraPos).lengthSq() > 400f) return latest
+        val spanNs = (latest.snapshotTimeNs - prev.snapshotTimeNs).coerceIn(1_000_000L, 100_000_000L)
+        val alpha = ((nowNs - latest.snapshotTimeNs).toFloat() / spanNs.toFloat()).coerceIn(0f, 1f)
+        if (alpha <= 0.001f) return prev.copy(
+            opaqueParts = latest.opaqueParts,
+            transparentParts = latest.transparentParts,
+            viewportFrames = latest.viewportFrames,
+            viewportFrameParts = latest.viewportFrameParts,
+            terrainChunkMeshes = latest.terrainChunkMeshes,
+            terrainMeshVersion = latest.terrainMeshVersion
+        )
+        if (alpha >= 0.999f) return latest
+        val camPos = lerpVec3(prev.cameraPos, latest.cameraPos, alpha)
+        val camTarget = lerpVec3(prev.cameraTarget, latest.cameraTarget, alpha)
+        val interpLimbs = if (prev.avatarLimbs.size == latest.avatarLimbs.size && latest.avatarLimbs.isNotEmpty()) {
+            ArrayList<AvatarLimbRender>(latest.avatarLimbs.size).apply {
+                for (i in latest.avatarLimbs.indices) {
+                    val p = prev.avatarLimbs[i]
+                    val l = latest.avatarLimbs[i]
+                    val blendedCf = if ((l.cframe.position - p.cframe.position).lengthSq() < 100f) {
+                        l.cframe.copy(position = lerpVec3(p.cframe.position, l.cframe.position, alpha))
+                    } else l.cframe
+                    add(l.copy(cframe = blendedCf))
+                }
+            }
+        } else {
+            latest.avatarLimbs
+        }
+        return latest.copy(
+            cameraPos = camPos,
+            cameraTarget = camTarget,
+            avatarLimbs = interpLimbs
+        )
+    }
+
+    private fun lerpVec3(a: Vec3, b: Vec3, t: Float): Vec3 =
+        Vec3(
+            a.x + (b.x - a.x) * t,
+            a.y + (b.y - a.y) * t,
+            a.z + (b.z - a.z) * t
+        )
 
     private fun drawOpaquePartsBatched(
         shader: WorldShaderProgram,
@@ -814,7 +902,7 @@ class RbxGLRenderer(
             val isSpecial = part.isSpawnLocation ||
                 part.id == snapshot.selectedPartId ||
                 snapshot.highlightByPartId.containsKey(part.id) ||
-                part.hasBoneChild()
+                part.hasBoneChild
 
             if (isSpecial) {
                 nonBatchableParts.add(part)
@@ -831,7 +919,7 @@ class RbxGLRenderer(
 
             val info = OpaqueBatchClassifier.resolveBatchInfo(
                 part = part,
-                normalizeId = assetMgr::normalizeAssetId,
+                normalizeId = assetMgr::normalizeLookupKey,
                 hasDecodedMesh = { assetMgr.decodedMeshes.containsKey(it) }
             )
 
@@ -970,13 +1058,6 @@ class RbxGLRenderer(
             calls += drawPartOrUnion(shader, part, snapshot.selectedPartId, snapshot.highlightByPartId[part.id])
         }
         return calls
-    }
-
-    private fun RbxInstance.hasBoneChild(): Boolean {
-        for (i in children.indices) {
-            if (children[i].className == "Bone") return true
-        }
-        return false
     }
 
     private fun drawTerrainSolidChunks(
@@ -1233,7 +1314,7 @@ class RbxGLRenderer(
         val meshKey = part.resolveEffectiveMeshKey()
         if (meshKey != null) {
             val lookupId = if (meshKey.startsWith("url:")) {
-                assetMgr.normalizeAssetId(meshKey.removePrefix("url:"))
+                assetMgr.normalizeLookupKey(meshKey.removePrefix("url:"))
             } else {
                 meshKey
             }
@@ -1249,6 +1330,8 @@ class RbxGLRenderer(
                     -custom.boundsCenter.z * sz
                 )
                 return ResolvedGeometry(custom.gpuMesh, Vec3(sx, sy, sz), offset, decoded, custom.hasSkinAttribs)
+            } else if (lookupId != null) {
+                assetMgr.recordMeshFallbackMissOnce(lookupId)
             }
         }
         return ResolvedGeometry(meshLibrary.meshFor(part.shape), part.size, Vec3.ZERO, null, false)
@@ -1258,7 +1341,7 @@ class RbxGLRenderer(
         val key = limb.meshKey
         if (key != null) {
             val lookupId = if (key.startsWith("url:")) {
-                controller.assetManager.normalizeAssetId(key.removePrefix("url:"))
+                controller.assetManager.normalizeLookupKey(key.removePrefix("url:"))
             } else key
             val decoded = lookupId?.let { controller.assetManager.decodedMeshes[it] }
             if (decoded != null) {
@@ -1267,6 +1350,8 @@ class RbxGLRenderer(
                 val sy = limb.size.y / custom.boundsSize.y.coerceAtLeast(0.001f)
                 val sz = limb.size.z / custom.boundsSize.z.coerceAtLeast(0.001f)
                 return custom.gpuMesh to Vec3(sx, sy, sz)
+            } else if (lookupId != null) {
+                controller.assetManager.recordMeshFallbackMissOnce(lookupId)
             }
         }
         return meshLibrary.meshFor(limb.shape) to limb.size

@@ -108,7 +108,8 @@ object CharacterRigBuilder {
         rootCf: CFrame,
         existingModel: RbxInstance? = null,
         existingHumanoid: RbxInstance? = null,
-        existingAnimator: RbxInstance? = null
+        existingAnimator: RbxInstance? = null,
+        contentResolver: RbxContentResolver? = null
     ): CharacterRigHandle {
         val starterChar = place.starterCharacter
         if (starterChar != null) {
@@ -116,7 +117,7 @@ object CharacterRigBuilder {
             cloned.name = playerName
             val model = if (existingModel != null) {
                 existingModel.name = playerName
-                existingModel.children.clear()
+                existingModel.clearChildren()
                 for (c in cloned.children.toList()) existingModel.addChild(c)
                 existingModel.primaryPart = cloned.primaryPart
                 existingModel.modelScale = cloned.modelScale
@@ -137,7 +138,7 @@ object CharacterRigBuilder {
 
         val model = existingModel ?: RbxInstance(nextId("CHAR_MODEL"), "Model", playerName)
         model.name = playerName
-        model.children.clear()
+        model.clearChildren()
         model.modelScale = 1f
 
         val rig = if (rigType == AvatarRigType.R15) {
@@ -167,8 +168,44 @@ object CharacterRigBuilder {
 
         rig.rebuildIndices()
         applyAppearanceToRig(rig)
+        applyOptionalContentAssets(rig, contentResolver)
         solveRigMotorHierarchy(rig, rootCf, dt = 0f, autoStepDesiredAngles = false)
         return rig
+    }
+
+    private fun applyOptionalContentAssets(rig: CharacterRigHandle, resolver: RbxContentResolver?) {
+        if (rig.isCustomStarterCharacter || resolver == null || !resolver.hasContent()) return
+
+        // Attach default face decal if present in imported content
+        val faceDecal = rig.headPart.findFirstChild("face")?.takeIf { it.className == "Decal" }
+        if (faceDecal != null && faceDecal.textureId.isBlank()) {
+            val hasFace = runCatching { resolver.open("textures/face.png")?.use { true } ?: false }.getOrDefault(false)
+            if (hasFace) {
+                faceDecal.textureId = "rbxasset://textures/face.png"
+                rig.headPart.invalidateVisualCache()
+            }
+        }
+
+        // Attach optional avatar limb .mesh files when present in content/avatar/
+        val meshPaths = resolver.listPaths("avatar", ".mesh")
+        if (meshPaths.isEmpty()) return
+        DiagLog.info("AvatarContent", "Detected ${meshPaths.size} avatar meshes: ${meshPaths.take(6).joinToString()}")
+        val byStem = HashMap<String, String>(meshPaths.size)
+        for (p in meshPaths) {
+            val stem = p.substringAfterLast('/').substringBeforeLast('.').lowercase().replace("_", "").replace(" ", "")
+            byStem.putIfAbsent(stem, p)
+        }
+        for ((partName, part) in rig.partsByName) {
+            if (part === rig.rootPart || part.name == "HumanoidRootPart") continue
+            if (part.findFirstChildOfClass("SpecialMesh") != null) continue
+            val stem = partName.lowercase().replace(" ", "")
+            val matchedPath = byStem[stem] ?: byStem["${stem}v2"] ?: continue
+            val sm = RbxInstance(nextId("AVMESH"), "SpecialMesh", "Mesh").apply {
+                meshId = "rbxasset://$matchedPath"
+            }
+            part.addChild(sm)
+            part.invalidateVisualCache()
+        }
     }
 
     private fun normalizeExistingModelAsRig(

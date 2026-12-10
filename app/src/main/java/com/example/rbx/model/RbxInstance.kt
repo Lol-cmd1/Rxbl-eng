@@ -113,6 +113,8 @@ class RbxInstance(
     private var cachedSurfaceTexInfo: SurfaceTexInfo? = null
     private var cachedSurfaceApp: RbxInstance? = null
     private var cachedSpecialMesh: RbxInstance? = null
+    @Volatile var hasBoneChild: Boolean = false
+        private set
 
     // Lazy domain component containers (remain null unless this node actually needs them)
     internal var _constraint: ConstraintData? = null
@@ -314,6 +316,10 @@ class RbxInstance(
     var textScaled: Boolean get() = _gui?.textScaled ?: false; set(v) { ensureGui().textScaled = v }
     var textWrapped: Boolean get() = _gui?.textWrapped ?: false; set(v) { ensureGui().textWrapped = v }
     var richText: Boolean get() = _gui?.richText ?: false; set(v) { ensureGui().richText = v }
+    var fontFamilyUri: String get() = _gui?.fontFamilyUri ?: ""; set(v) { ensureGui().fontFamilyUri = v }
+    var fontWeightValue: Int get() = _gui?.fontWeightValue ?: 400; set(v) { ensureGui().fontWeightValue = v }
+    var fontItalic: Boolean get() = _gui?.fontItalic ?: false; set(v) { ensureGui().fontItalic = v }
+    var fontEnumName: String get() = _gui?.fontEnumName ?: ""; set(v) { ensureGui().fontEnumName = v }
     var imageUrl: String get() = _gui?.imageUrl ?: ""; set(v) { ensureGui().imageUrl = v }
     var imageColor: Color3 get() = _gui?.imageColor ?: Color3.WHITE; set(v) { ensureGui().imageColor = v }
     var imageTransparency: Float get() = _gui?.imageTransparency ?: 0f; set(v) { ensureGui().imageTransparency = v }
@@ -464,10 +470,52 @@ class RbxInstance(
     }
 
     fun addChild(child: RbxInstance) {
-        child.parent?.children?.remove(child)
+        val oldParent = child.parent
+        if (oldParent != null && oldParent !== this) {
+            oldParent.children.remove(child)
+            if (child.className == "Bone") {
+                oldParent.recomputeHasBoneChild()
+            }
+            oldParent.invalidateVisualCache()
+        }
         child.parent = this
         children.add(child)
+        if (child.className == "Bone") {
+            hasBoneChild = true
+        }
         invalidateVisualCache()
+    }
+
+    fun removeChild(child: RbxInstance): Boolean {
+        val removed = children.remove(child)
+        if (removed) {
+            if (child.parent === this) child.parent = null
+            if (child.className == "Bone") {
+                recomputeHasBoneChild()
+            }
+            invalidateVisualCache()
+        }
+        return removed
+    }
+
+    fun clearChildren() {
+        for (c in children) {
+            if (c.parent === this) c.parent = null
+        }
+        children.clear()
+        hasBoneChild = false
+        invalidateVisualCache()
+    }
+
+    fun recomputeHasBoneChild() {
+        var found = false
+        for (i in children.indices) {
+            if (children[i].className == "Bone") {
+                found = true
+                break
+            }
+        }
+        hasBoneChild = found
     }
 
     private fun copyFieldsTo(copy: RbxInstance) {
@@ -502,6 +550,7 @@ class RbxInstance(
         copy.collisionGroup = collisionGroup
         copy.enableFluidForces = enableFluidForces
         copy.cachedBoundingRadius = cachedBoundingRadius
+        copy.hasBoneChild = hasBoneChild
 
         _constraint?.copyInto(copy.ensureConstraint())
         _meshTex?.copyInto(copy.ensureMeshTex())
@@ -846,6 +895,54 @@ class RbxInstance(
             g.textScaled = (p["TextScaled"] as? Boolean) ?: false
             g.textWrapped = (p["TextWrapped"] as? Boolean) ?: false
             g.richText = (p["RichText"] as? Boolean) ?: false
+            val ff = p["FontFace"] as? Map<*, *>
+            if (ff != null) {
+                g.fontFamilyUri = (ff["Family"] as? String)?.trim().orEmpty()
+                g.fontWeightValue = (ff["Weight"] as? Number)?.toInt() ?: 400
+                val styleVal = ff["Style"]
+                g.fontItalic = when (styleVal) {
+                    is Number -> styleVal.toInt() != 0
+                    is String -> styleVal.equals("Italic", ignoreCase = true)
+                    else -> false
+                }
+            } else {
+                g.fontFamilyUri = ""
+                g.fontWeightValue = 400
+                g.fontItalic = false
+            }
+            g.fontEnumName = when (val fnt = p["Font"]) {
+                is String -> fnt.substringAfterLast('.').trim()
+                is Number -> when (fnt.toInt()) {
+                    0 -> "Legacy"
+                    1 -> "Arial"
+                    2 -> "ArialBold"
+                    3 -> "SourceSans"
+                    4 -> "SourceSansBold"
+                    5 -> "SourceSansSemibold"
+                    6 -> "SourceSansLight"
+                    7 -> "SourceSansItalic"
+                    8 -> "Bodoni"
+                    9 -> "Garamond"
+                    10 -> "Cartoon"
+                    11 -> "Code"
+                    12 -> "Highway"
+                    13 -> "SciFi"
+                    14 -> "Arcade"
+                    15 -> "Fantasy"
+                    16 -> "Antique"
+                    17 -> "Gotham"
+                    18 -> "GothamSemibold"
+                    19 -> "GothamBold"
+                    20 -> "GothamBlack"
+                    21 -> "GothamMedium"
+                    24 -> "Roboto"
+                    25 -> "RobotoCondensed"
+                    26 -> "RobotoMono"
+                    35 -> "FredokaOne"
+                    else -> "SourceSans"
+                }
+                else -> ""
+            }
             g.imageUrl = (p["Image"] as? String) ?: (p["ImageContent"] as? String) ?: ""
             g.imageColor = (p["ImageColor3"] as? Color3) ?: Color3.WHITE
             g.imageTransparency = (p["ImageTransparency"] as? Number)?.toFloat()?.coerceIn(0f, 1f) ?: 0f

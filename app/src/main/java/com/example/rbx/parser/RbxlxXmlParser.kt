@@ -61,6 +61,10 @@ object RbxlxXmlParser {
             private var optCfHasValue = false
             private var colR = 0.64f; private var colG = 0.64f; private var colB = 0.64f
             private var contentUrl = ""
+            private var fontFamily = ""
+            private var fontWeight = 400
+            private var fontStyle = 0
+            private var fontCachedFaceId = ""
             private var autoRef = 1
 
             override fun startElement(uri: String?, localName: String?, qName: String, attributes: Attributes) {
@@ -120,6 +124,12 @@ object RbxlxXmlParser {
                                 vecY = 0.25f // elasticity
                                 vecZ = 1.0f  // density
                             }
+                            "Font" -> {
+                                fontFamily = ""
+                                fontWeight = 400
+                                fontStyle = 0
+                                fontCachedFaceId = ""
+                            }
                         }
                     }
                     inProperties && currentPropTag == "UDim2" && (qName == "X" || qName == "Y") -> {
@@ -134,6 +144,12 @@ object RbxlxXmlParser {
                     inProperties && currentPropTag == "OptionalCoordinateFrame" && qName == "CFrame" -> {
                         optCfHasValue = true
                         nestedAxis = qName
+                    }
+                    inProperties && currentPropTag == "Font" -> {
+                        if (qName == "Family" || qName == "CachedFaceId" || qName == "Weight" || qName == "Style") {
+                            nestedAxis = qName
+                        }
+                        subTag = qName
                     }
                     inProperties && currentPropTag != null -> {
                         if (currentPropTag == "OptionalCoordinateFrame" && qName in setOf("X", "Y", "Z", "R00")) {
@@ -275,6 +291,24 @@ object RbxlxXmlParser {
                                 "Elasticity" -> vecY = text.trim().toFloatOrNull() ?: vecY
                                 "Density" -> vecZ = text.trim().toFloatOrNull() ?: vecZ
                             }
+                            "Font" -> {
+                                val t = text.trim()
+                                when {
+                                    (qName == "url" || qName == "uri" || qName == "Family") && t.isNotEmpty() -> {
+                                        if (nestedAxis == "CachedFaceId") fontCachedFaceId = t else fontFamily = t
+                                    }
+                                    qName == "CachedFaceId" && t.isNotEmpty() -> fontCachedFaceId = t
+                                    qName == "Weight" -> fontWeight = t.toIntOrNull() ?: fontWeight
+                                    qName == "Style" -> fontStyle = when {
+                                        t.equals("Italic", ignoreCase = true) -> 1
+                                        t.toIntOrNull() != null -> t.toInt()
+                                        else -> 0
+                                    }
+                                }
+                            }
+                        }
+                        if (currentPropTag == "Font" && qName == nestedAxis) {
+                            nestedAxis = null
                         }
                         subTag = null
                     }
@@ -397,6 +431,14 @@ object RbxlxXmlParser {
                                 inst.properties["Friction"] = vecX
                                 inst.properties["Elasticity"] = vecY
                                 inst.properties["Density"] = vecZ
+                            }
+                            "Font" -> {
+                                inst.properties[propName] = mapOf(
+                                    "Family" to fontFamily,
+                                    "Weight" to fontWeight,
+                                    "Style" to fontStyle,
+                                    "CachedFaceId" to fontCachedFaceId
+                                )
                             }
                         }
                         currentPropTag = null

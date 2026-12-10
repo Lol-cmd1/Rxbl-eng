@@ -641,6 +641,38 @@ class TerrainVoxelEngine {
         return null
     }
 
+    fun stepDirtyChunkMeshing(maxChunks: Int = 2): Int {
+        if (chunks.isEmpty() || maxChunks <= 0) return 0
+        var built = 0
+        for ((key, chunk) in chunks) {
+            if (built >= maxChunks) break
+            if (chunk.nonAirCount <= 0 && !chunkHasNeighborSurface(chunk)) {
+                chunk.dirty = false
+                chunk.cachedMesh = null
+                continue
+            }
+            if (chunk.dirty || chunk.cachedMesh == null) {
+                chunk.cachedMesh = buildChunkSurfaceNets(key, chunk)
+                chunk.dirty = false
+                built++
+            }
+        }
+        return built
+    }
+
+    fun getReadyChunkMeshesSnapshot(): List<TerrainChunkMesh> {
+        if (chunks.isEmpty()) return emptyList()
+        val list = ArrayList<TerrainChunkMesh>(chunks.size)
+        for (chunk in chunks.values) {
+            if (chunk.nonAirCount <= 0 && !chunkHasNeighborSurface(chunk)) continue
+            val mesh = chunk.cachedMesh ?: continue
+            if (mesh.solidIndices.isNotEmpty() || mesh.waterIndices.isNotEmpty()) {
+                list.add(mesh)
+            }
+        }
+        return list
+    }
+
     fun getChunkMeshes(): List<TerrainChunkMesh> {
         if (chunks.isEmpty()) return emptyList()
         val list = ArrayList<TerrainChunkMesh>(chunks.size)

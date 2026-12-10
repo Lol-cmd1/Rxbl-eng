@@ -122,6 +122,7 @@ class Phase3AssetsRobolectricTest {
             }
             val mgr = RbxAssetManager(ctx, concurrency = 6, baseRetryDelayMs = 1L)
             mgr.assetDeliveryBaseUrl = baseUrl
+            mgr.configureAuth("test-cookie", "")
 
             val job = mgr.preparePlaceAssets(place)
             assertNotNull(job)
@@ -224,6 +225,7 @@ class Phase3AssetsRobolectricTest {
                 sleeper = { d -> synchronized(backoffDelays) { backoffDelays.add(d) } }
             )
             mgr.assetDeliveryBaseUrl = baseUrl
+            mgr.configureAuth("test-cookie", "")
             mgr.enableBatchResolution = false
 
             mgr.preparePlaceAssets(place)?.join()
@@ -258,6 +260,7 @@ class Phase3AssetsRobolectricTest {
                 sleeper = {}
             )
             mgr2.assetDeliveryBaseUrl = baseUrl
+            mgr2.configureAuth("test-cookie", "")
             mgr2.enableBatchResolution = false
             assertTrue(mgr2.isNegativelyCached("6003"))
             mgr2.preparePlaceAssets(place)?.join()
@@ -286,6 +289,7 @@ class Phase3AssetsRobolectricTest {
     fun `texture decode cap scales with graphics quality tier and upgrades when quality increases`() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         val mgr = RbxAssetManager(ctx)
+        mgr.backgroundTextureCompression = true
         mgr.clearCache()
 
         val largePng = makePngBytes(1024, 1024, withAlpha = false)

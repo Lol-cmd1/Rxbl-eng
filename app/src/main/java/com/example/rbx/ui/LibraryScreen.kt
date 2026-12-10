@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,14 +33,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.ViewInAr
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -50,16 +55,16 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -71,6 +76,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -79,7 +85,12 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.rbx.data.EngineSettings
 import com.example.rbx.data.PlaceCatalogItem
+import com.example.rbx.engine.AssetMissSummary
+import com.example.rbx.engine.BulkDownloadProgress
 import com.example.rbx.engine.CameraMode
+import com.example.rbx.engine.GraphicsQuality
+import com.example.rbx.engine.PlaceAssetInventory
+import com.example.rbx.engine.RbxAssetManager
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.CoralDanger
 import com.example.ui.theme.CyanAccent
@@ -96,12 +107,27 @@ fun LibraryScreen(
     onSearchChange: (String) -> Unit,
     onImportUri: (Uri) -> Unit,
     onImportAssetUri: (Uri) -> Unit,
+    onImportAssetsZipUri: (Uri) -> Unit,
+    onCancelZipImport: () -> Unit,
+    onExportStoredAssetsZipUri: (Uri) -> Unit,
     onClearAssetCache: () -> Unit,
+    onDeleteDownloadedAssets: () -> Unit,
+    onImportContentZipUri: (Uri) -> Unit,
+    onCancelContentImport: () -> Unit,
+    onRemoveContentZip: () -> Unit,
+    onDownloadMissing: (PlaceCatalogItem) -> Unit,
+    onCancelBulkDownload: () -> Unit,
+    onSaveCredentials: (String, String) -> Unit,
+    onTestConnection: (String, String) -> Unit,
+    onSelectQuality: (GraphicsQuality) -> Unit,
+    onDeleteCrashLogs: () -> Unit,
+    onBuildDiagnosticsReport: () -> String,
     onDeletePlace: (PlaceCatalogItem) -> Unit,
     onPlayPlace: (PlaceCatalogItem, CameraMode) -> Unit,
     onUpdateSettings: ((EngineSettings) -> EngineSettings) -> Unit,
     onClearBanner: () -> Unit
 ) {
+    val context = LocalContext.current
     var showSettingsSheet by remember { mutableStateOf(false) }
 
     val openDocLauncher = rememberLauncherForActivityResult(
@@ -148,6 +174,13 @@ fun LibraryScreen(
                         onImportAssetClick = {
                             openAssetLauncher.launch(arrayOf("*/*"))
                         },
+                        onShareDiagnostics = {
+                            shareDiagnosticsText(
+                                context,
+                                "BloxForge Diagnostics",
+                                onBuildDiagnosticsReport()
+                            )
+                        },
                         onSettingsClick = { showSettingsSheet = true }
                     )
                 }
@@ -159,13 +192,20 @@ fun LibraryScreen(
                             .padding(horizontal = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
+                        uiState.latestCrashText?.let { crashText ->
+                            CrashReportCard(
+                                crashText = crashText,
+                                onDeleteCrashLogs = onDeleteCrashLogs
+                            )
+                        }
+
                         AnimatedVisibility(visible = uiState.statusMessage != null || uiState.errorMessage != null) {
                             val isErr = uiState.errorMessage != null
                             val msg = uiState.errorMessage ?: uiState.statusMessage ?: ""
                             Surface(
                                 color = if (isErr) CoralDanger.copy(alpha = 0.16f) else EmeraldPlay.copy(alpha = 0.15f),
                                 shape = MaterialTheme.shapes.medium,
-                                border = androidx.compose.foundation.BorderStroke(
+                                border = BorderStroke(
                                     1.dp,
                                     if (isErr) CoralDanger.copy(alpha = 0.6f) else EmeraldPlay.copy(alpha = 0.6f)
                                 ),
@@ -261,6 +301,13 @@ fun LibraryScreen(
                         Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                             PlaceCatalogCard(
                                 item = item,
+                                inventory = uiState.placeInventories[item.id],
+                                bulkDownload = uiState.bulkDownload,
+                                downloadSummary = uiState.placeDownloadSummaries[item.id],
+                                hasCredentials = settings.hasCredentials(),
+                                onDownloadMissing = { onDownloadMissing(item) },
+                                onCancelDownload = onCancelBulkDownload,
+                                onOpenSettings = { showSettingsSheet = true },
                                 onPlay = { onPlayPlace(item, CameraMode.PLAY_THIRD_PERSON) },
                                 onInspect = { onPlayPlace(item, CameraMode.STUDIO_FREE_CAM) },
                                 onDelete = { onDeletePlace(item) }
@@ -278,12 +325,28 @@ fun LibraryScreen(
             containerColor = MaterialTheme.colorScheme.surface
         ) {
             EngineSettingsSheetContent(
+                uiState = uiState,
                 settings = settings,
-                localAssetCount = uiState.localAssetCount,
-                cachedAssetCount = uiState.cachedAssetCount,
                 onImportLocalAsset = { openAssetLauncher.launch(arrayOf("*/*")) },
+                onImportAssetsZipUri = onImportAssetsZipUri,
+                onCancelZipImport = onCancelZipImport,
+                onExportStoredAssetsZipUri = onExportStoredAssetsZipUri,
                 onClearAssetCache = onClearAssetCache,
+                onDeleteDownloadedAssets = onDeleteDownloadedAssets,
+                onImportContentZipUri = onImportContentZipUri,
+                onCancelContentImport = onCancelContentImport,
+                onRemoveContentZip = onRemoveContentZip,
+                onSaveCredentials = onSaveCredentials,
+                onTestConnection = onTestConnection,
+                onSelectQuality = onSelectQuality,
                 onUpdateSettings = onUpdateSettings,
+                onShareDiagnostics = {
+                    shareDiagnosticsText(
+                        context,
+                        "BloxForge Diagnostics",
+                        onBuildDiagnosticsReport()
+                    )
+                },
                 onClose = { showSettingsSheet = false }
             )
         }
@@ -294,6 +357,7 @@ fun LibraryScreen(
 private fun HeroHeader(
     onImportClick: () -> Unit,
     onImportAssetClick: () -> Unit,
+    onShareDiagnostics: () -> Unit,
     onSettingsClick: () -> Unit
 ) {
     Box(
@@ -336,7 +400,7 @@ private fun HeroHeader(
                 Surface(
                     color = Color(0xCC121824),
                     shape = RoundedCornerShape(999.dp),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, StudioBorder)
+                    border = BorderStroke(1.dp, StudioBorder)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -357,19 +421,36 @@ private fun HeroHeader(
                     }
                 }
 
-                IconButton(
-                    onClick = onSettingsClick,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xCC121824))
-                        .testTag("engine_settings_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Settings,
-                        contentDescription = "Engine settings",
-                        tint = Color.White
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IconButton(
+                        onClick = onShareDiagnostics,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xCC121824))
+                            .testTag("share_diagnostics_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = "Share Diagnostics",
+                            tint = Color.White
+                        )
+                    }
+
+                    IconButton(
+                        onClick = onSettingsClick,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xCC121824))
+                            .testTag("engine_settings_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = "Engine settings",
+                            tint = Color.White
+                        )
+                    }
                 }
             }
 
@@ -411,7 +492,7 @@ private fun HeroHeader(
                     }
                     OutlinedButton(
                         onClick = onImportAssetClick,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier
                             .height(48.dp)
@@ -441,7 +522,7 @@ private fun FilterChipItem(
             selectedLabelColor = CyanAccent
         ),
         modifier = Modifier
-            .height(40.dp)
+            .height(48.dp)
             .testTag(testTag)
     )
 }
@@ -449,20 +530,30 @@ private fun FilterChipItem(
 @Composable
 private fun PlaceCatalogCard(
     item: PlaceCatalogItem,
+    inventory: PlaceAssetInventory?,
+    bulkDownload: BulkDownloadProgress,
+    downloadSummary: AssetMissSummary?,
+    hasCredentials: Boolean,
+    onDownloadMissing: () -> Unit,
+    onCancelDownload: () -> Unit,
+    onOpenSettings: () -> Unit,
     onPlay: () -> Unit,
     onInspect: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val context = LocalContext.current
     val accent = Color(item.accentHex)
+    val isDownloadingThis = bulkDownload.active && bulkDownload.placeId == item.id
+
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = MaterialTheme.shapes.large,
-        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("place_card_${item.id}")
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -554,6 +645,127 @@ private fun PlaceCatalogCard(
                 }
             }
 
+            // Part C: Place asset inventory + download missing + failure breakdown
+            if (inventory != null) {
+                if (inventory.needed == 0) {
+                    Text(
+                        text = "Assets: Built-in / procedural (0 external)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Assets: ${inventory.needed} needed • ${inventory.stored} stored • ${inventory.missing} missing",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (inventory.missing == 0) EmeraldPlay else CyanAccent,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("asset_inventory_${item.id}")
+                        )
+                        if (inventory.missing > 0 && !isDownloadingThis) {
+                            OutlinedButton(
+                                onClick = onDownloadMissing,
+                                modifier = Modifier
+                                    .height(40.dp)
+                                    .testTag("download_missing_${item.id}")
+                            ) {
+                                Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Download missing", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    if (!hasCredentials && inventory.missing > 0) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onOpenSettings() }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WarningAmber,
+                                contentDescription = "Credentials required",
+                                tint = AmberWarn,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = RbxAssetManager.NO_CREDS_BANNER,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AmberWarn
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (isDownloadingThis) {
+                val frac = if (bulkDownload.total > 0) {
+                    (bulkDownload.done.toFloat() / bulkDownload.total.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+                LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Downloading ${bulkDownload.done}/${bulkDownload.total} • ${bulkDownload.succeeded} ok • ${bulkDownload.failed} failed",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CyanAccent
+                    )
+                    TextButton(
+                        onClick = onCancelDownload,
+                        modifier = Modifier.testTag("cancel_download_${item.id}")
+                    ) {
+                        Text("Cancel")
+                    }
+                }
+            } else if (bulkDownload.placeId == item.id && !bulkDownload.stoppedReason.isNullOrBlank()) {
+                Text(
+                    text = bulkDownload.stoppedReason,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AmberWarn
+                )
+            }
+
+            if (downloadSummary != null && downloadSummary.failed > 0) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = downloadSummary.formatSummaryLine(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CoralDanger,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (downloadSummary.failedIds.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                copyTextToClipboard(
+                                    context,
+                                    "Failed Roblox Asset IDs",
+                                    downloadSummary.failedIds.joinToString("\n")
+                                )
+                            },
+                            modifier = Modifier.testTag("copy_failed_ids_${item.id}")
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy failed IDs", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth()
@@ -578,7 +790,7 @@ private fun PlaceCatalogCard(
                 OutlinedButton(
                     onClick = onInspect,
                     shape = MaterialTheme.shapes.medium,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, ElectricCobalt.copy(alpha = 0.65f)),
+                    border = BorderStroke(1.dp, ElectricCobalt.copy(alpha = 0.65f)),
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
@@ -618,7 +830,7 @@ private fun EmptyPlacesCard(onImportClick: () -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = MaterialTheme.shapes.large,
-        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
@@ -647,138 +859,5 @@ private fun EmptyPlacesCard(onImportClick: () -> Unit) {
                 Text("Choose .rbxl / .rbxlx File")
             }
         }
-    }
-}
-
-@Composable
-private fun EngineSettingsSheetContent(
-    settings: EngineSettings,
-    localAssetCount: Int,
-    cachedAssetCount: Int,
-    onImportLocalAsset: () -> Unit,
-    onClearAssetCache: () -> Unit,
-    onUpdateSettings: ((EngineSettings) -> EngineSettings) -> Unit,
-    onClose: () -> Unit
-) {
-    Column(
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 12.dp)
-            .navigationBarsPadding()
-    ) {
-        Text("Engine Graphics & Assets", style = MaterialTheme.typography.headlineMedium)
-
-        SettingSwitchRow(
-            title = "Real-Time Sun Shadows",
-            subtitle = "1024x1024 PCF shadow map pass",
-            checked = settings.shadowsEnabled,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(shadowsEnabled = v) } }
-        )
-
-        SettingSwitchRow(
-            title = "Classic Plastic Studs",
-            subtitle = "Render 1:1 procedural stud & inlet patterns",
-            checked = settings.studsEnabled,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(studsEnabled = v) } }
-        )
-
-        SettingSwitchRow(
-            title = "Studio Dark Theme",
-            subtitle = "Obsidian interface optimized for 3D viewports",
-            checked = settings.darkTheme,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(darkTheme = v) } }
-        )
-
-        Column {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Default Field of View", style = MaterialTheme.typography.titleMedium)
-                Text("${settings.fovDeg.toInt()}°", style = MaterialTheme.typography.labelMedium, color = CyanAccent)
-            }
-            Slider(
-                value = settings.fovDeg,
-                onValueChange = { v -> onUpdateSettings { it.copy(fovDeg = v) } },
-                valueRange = 50f..100f
-            )
-        }
-
-        Column {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Camera Sensitivity", style = MaterialTheme.typography.titleMedium)
-                Text("${String.format("%.1fx", settings.cameraSensitivity)}", style = MaterialTheme.typography.labelMedium, color = CyanAccent)
-            }
-            Slider(
-                value = settings.cameraSensitivity,
-                onValueChange = { v -> onUpdateSettings { it.copy(cameraSensitivity = v) } },
-                valueRange = 0.5f..2.2f
-            )
-        }
-
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = MaterialTheme.shapes.medium,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(12.dp)
-            ) {
-                Text("Hybrid Asset Delivery & Cache", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    text = "Local overrides: $localAssetCount • Cached CDN assets: $cachedAssetCount",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(
-                        onClick = onImportLocalAsset,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                    ) {
-                        Text("Import .mesh / .png")
-                    }
-                    OutlinedButton(
-                        onClick = onClearAssetCache,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("clear_asset_cache_button")
-                    ) {
-                        Text("Clear Cache", color = CoralDanger)
-                    }
-                }
-            }
-        }
-
-        Button(
-            onClick = onClose,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
-        ) {
-            Text("Done")
-        }
-        Spacer(Modifier.height(8.dp))
-    }
-}
-
-@Composable
-private fun SettingSwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.titleMedium)
-            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

@@ -48,15 +48,23 @@ data class EngineSettings(
     val robloxCookie: String = "",
     val openCloudApiKey: String = "",
     val openCloudUniverseId: String = "",
-    val multiplayerRelayUrl: String = ""
+    val multiplayerRelayUrl: String = "",
+    val graphicsQualityName: String = "",
+    val autoDownloadOnLaunch: Boolean? = null,
+    val wifiOnlyDownloads: Boolean = true
 ) {
+    fun hasCredentials(): Boolean = openCloudApiKey.isNotBlank() || robloxCookie.isNotBlank()
+
+    fun effectiveAutoDownload(): Boolean = autoDownloadOnLaunch ?: hasCredentials()
+
     override fun toString(): String =
         "EngineSettings(shadowsEnabled=$shadowsEnabled, studsEnabled=$studsEnabled, " +
             "fovDeg=$fovDeg, cameraSensitivity=$cameraSensitivity, darkTheme=$darkTheme, " +
             "playerDisplayName=$playerDisplayName, " +
             "robloxCookie=${if (robloxCookie.isBlank()) "" else "[REDACTED]"}, " +
             "openCloudApiKey=${if (openCloudApiKey.isBlank()) "" else "[REDACTED]"}, " +
-            "openCloudUniverseId=$openCloudUniverseId, multiplayerRelayUrl=$multiplayerRelayUrl)"
+            "openCloudUniverseId=$openCloudUniverseId, multiplayerRelayUrl=$multiplayerRelayUrl, " +
+            "graphicsQualityName=$graphicsQualityName, wifiOnlyDownloads=$wifiOnlyDownloads)"
 }
 
 class PlaceRepository(
@@ -75,6 +83,9 @@ class PlaceRepository(
     private val KEY_OPENCLOUD_KEY = stringPreferencesKey("opencloud_api_key")
     private val KEY_OPENCLOUD_UNIVERSE = stringPreferencesKey("opencloud_universe_id")
     private val KEY_RELAY_URL = stringPreferencesKey("multiplayer_relay_url")
+    private val KEY_QUALITY_TIER = stringPreferencesKey("graphics_quality_tier")
+    private val KEY_AUTO_DOWNLOAD = booleanPreferencesKey("auto_download_on_launch")
+    private val KEY_WIFI_ONLY = booleanPreferencesKey("wifi_only_downloads")
 
     private val parseMutex = Mutex()
 
@@ -92,7 +103,10 @@ class PlaceRepository(
             robloxCookie = credentialCipher.decrypt(prefs[KEY_ROBLOX_COOKIE]),
             openCloudApiKey = credentialCipher.decrypt(prefs[KEY_OPENCLOUD_KEY]),
             openCloudUniverseId = prefs[KEY_OPENCLOUD_UNIVERSE] ?: "",
-            multiplayerRelayUrl = prefs[KEY_RELAY_URL] ?: ""
+            multiplayerRelayUrl = prefs[KEY_RELAY_URL] ?: "",
+            graphicsQualityName = prefs[KEY_QUALITY_TIER] ?: "",
+            autoDownloadOnLaunch = prefs[KEY_AUTO_DOWNLOAD],
+            wifiOnlyDownloads = prefs[KEY_WIFI_ONLY] ?: true
         )
     }
 
@@ -109,6 +123,21 @@ class PlaceRepository(
         }
     }
 
+    suspend fun initializeProfileDefaultsIfUnset(profile: com.example.rbx.engine.MemoryProfile) {
+        context.bloxDataStore.edit { prefs ->
+            if (prefs[KEY_QUALITY_TIER].isNullOrBlank()) {
+                val defQ = profile.defaultQuality
+                prefs[KEY_QUALITY_TIER] = defQ.name
+                if (prefs[KEY_SHADOWS] == null) {
+                    prefs[KEY_SHADOWS] = defQ == com.example.rbx.engine.GraphicsQuality.HIGH
+                }
+                if (prefs[KEY_STUDS] == null) {
+                    prefs[KEY_STUDS] = defQ != com.example.rbx.engine.GraphicsQuality.LOW
+                }
+            }
+        }
+    }
+
     suspend fun updateSettings(transform: (EngineSettings) -> EngineSettings) {
         context.bloxDataStore.edit { prefs ->
             val current = EngineSettings(
@@ -121,7 +150,10 @@ class PlaceRepository(
                 robloxCookie = credentialCipher.decrypt(prefs[KEY_ROBLOX_COOKIE]),
                 openCloudApiKey = credentialCipher.decrypt(prefs[KEY_OPENCLOUD_KEY]),
                 openCloudUniverseId = prefs[KEY_OPENCLOUD_UNIVERSE] ?: "",
-                multiplayerRelayUrl = prefs[KEY_RELAY_URL] ?: ""
+                multiplayerRelayUrl = prefs[KEY_RELAY_URL] ?: "",
+                graphicsQualityName = prefs[KEY_QUALITY_TIER] ?: "",
+                autoDownloadOnLaunch = prefs[KEY_AUTO_DOWNLOAD],
+                wifiOnlyDownloads = prefs[KEY_WIFI_ONLY] ?: true
             )
             val updated = transform(current)
             prefs[KEY_SHADOWS] = updated.shadowsEnabled
@@ -134,6 +166,11 @@ class PlaceRepository(
             prefs[KEY_OPENCLOUD_KEY] = credentialCipher.encrypt(updated.openCloudApiKey)
             prefs[KEY_OPENCLOUD_UNIVERSE] = updated.openCloudUniverseId
             prefs[KEY_RELAY_URL] = updated.multiplayerRelayUrl
+            if (updated.graphicsQualityName.isNotBlank()) {
+                prefs[KEY_QUALITY_TIER] = updated.graphicsQualityName
+            }
+            updated.autoDownloadOnLaunch?.let { prefs[KEY_AUTO_DOWNLOAD] = it }
+            prefs[KEY_WIFI_ONLY] = updated.wifiOnlyDownloads
         }
     }
 

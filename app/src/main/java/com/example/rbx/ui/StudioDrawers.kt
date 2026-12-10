@@ -458,6 +458,13 @@ fun DeveloperConsoleDrawer(
                     style = MaterialTheme.typography.labelSmall,
                     color = if (t.hitchCount > 0) AmberWarn else EmeraldPlay
                 )
+                if (hudState.simExceptionCount > 0) {
+                    Text(
+                        text = "• ${hudState.simExceptionCount} sim err",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CoralDanger
+                    )
+                }
             }
 
             // Diagnostic view selector tabs

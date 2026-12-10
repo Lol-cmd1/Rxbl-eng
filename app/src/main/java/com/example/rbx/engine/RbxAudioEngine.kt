@@ -42,6 +42,27 @@ class RbxAudioEngine(
     private var prevListenerPos: Vec3 = Vec3.ZERO
     private var hasPrevListener = false
 
+    private data class CachedOcclusion(val timestampNs: Long, val value: Float)
+    private val occlusionCache = ConcurrentHashMap<String, CachedOcclusion>()
+
+    private fun queryThrottledOcclusion(
+        soundId: String,
+        listenerPos: Vec3,
+        sourcePos: Vec3,
+        hostPart: RbxInstance,
+        occlusionCheck: ((Vec3, Vec3, RbxInstance?) -> Float)?
+    ): Float {
+        if (occlusionCheck == null) return 0f
+        val now = System.nanoTime()
+        val cached = occlusionCache[soundId]
+        if (cached != null && now - cached.timestampNs < 200_000_000L) {
+            return cached.value
+        }
+        val measured = occlusionCheck(listenerPos, sourcePos, hostPart)
+        occlusionCache[soundId] = CachedOcclusion(now, measured)
+        return measured
+    }
+
     private val footstepSamples = buildFootstepPcm()
     private val jumpSamples = buildJumpPcm()
     private val landSamples = buildLandPcm()
@@ -83,11 +104,18 @@ class RbxAudioEngine(
             root?.getDescendants()?.firstOrNull { it.className == "AudioListener" }
         }
         val effectivePos = listenerNode?.parent?.takeIf { it.isBasePart }?.cframe?.position ?: cameraPos
+        val throttledOccl: ((Vec3, Vec3, RbxInstance?) -> Float)? = if (occlusionCheck != null) {
+            { lPos, sPos, host ->
+                val cacheKey = host?.id ?: "global"
+                queryThrottledOcclusion(cacheKey, lPos, sPos, host ?: listenerNode ?: sounds.first(), occlusionCheck)
+            }
+        } else null
+
         val dspSnapshots = AudioGraphCollector.collectDspSnapshots(
             sounds = sounds,
             root = root,
             listenerPos = effectivePos,
-            occlusionCheck = occlusionCheck,
+            occlusionCheck = throttledOccl,
             preIndexedEmitters = audioEmitters,
             preIndexedWires = audioWires
         )
@@ -122,11 +150,12 @@ class RbxAudioEngine(
                 val toSrc = hostPart.cframe.position - effectivePos
                 val dist = toSrc.length()
                 val maxD = sound.rollOffMaxDistance.coerceAtLeast(10f)
-                if (dist >= maxD) {
+                val baseGain = (1f - (dist / maxD)).coerceIn(0f, 1f) * sound.soundVolume * groupVol * masterVolume
+                if (dist >= maxD || baseGain <= 0.005f) {
                     0f to 0f
                 } else {
-                    val occl = occlusionCheck?.invoke(effectivePos, hostPart.cframe.position, hostPart) ?: 0f
-                    val atten = (1f - (dist / maxD)).coerceIn(0f, 1f) * sound.soundVolume * groupVol * masterVolume * (1f - occl * 0.65f)
+                    val occl = queryThrottledOcclusion(sound.id, effectivePos, hostPart.cframe.position, hostPart, occlusionCheck)
+                    val atten = baseGain * (1f - occl * 0.65f)
                     val dir = if (dist > 0.05f) toSrc / dist else Vec3.ZERO
                     val pan = dir.dot(cameraRight).coerceIn(-1f, 1f)
                     val l = (atten * (1f - pan * 0.5f)).coerceIn(0f, 1f)

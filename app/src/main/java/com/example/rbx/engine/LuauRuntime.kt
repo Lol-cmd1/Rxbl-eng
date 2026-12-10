@@ -1886,7 +1886,7 @@ class LuauRuntime(
     internal fun attachInstanceToParent(inst: RbxInstance, parent: RbxInstance) {
         val oldParent = inst.parent
         if (oldParent != null && oldParent !== parent) {
-            oldParent.children.remove(inst)
+            oldParent.removeChild(inst)
             dispatchSignalList(childRemovedListeners[oldParent.id], listOf(inst), oldParent.name)
             var oldAnc: RbxInstance? = oldParent
             while (oldAnc != null) {

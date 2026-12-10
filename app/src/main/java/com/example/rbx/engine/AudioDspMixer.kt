@@ -135,9 +135,10 @@ class AudioDspMixer(
                         continue
                     }
                     mixStereoBlock(outBuf, chunkSamples)
-                    track.write(outBuf, 0, outBuf.size)
+                    val written = runCatching { track.write(outBuf, 0, outBuf.size) }.getOrElse { break }
+                    if (written < 0) break
                 }
-            } catch (_: InterruptedException) {
+            } catch (_: Throwable) {
             } finally {
                 runCatching {
                     track.stop()
@@ -345,8 +346,8 @@ object AudioGraphCollector {
             // while AudioEmitter / AudioDeviceInput drives live DSP stream synthesis if no decoded file exists)
             val freq = (240f + (s.id.hashCode() and 0x7F) * 2.5f).coerceIn(180f, 620f)
             val srcPos = host?.cframe?.position ?: Vec3.ZERO
-            val occl = if (host != null && host.isBasePart) occlusionCheck?.invoke(listenerPos, srcPos, host) ?: 0f else 0f
             if (s.className != "Sound" || s.soundId.isBlank()) {
+                val occl = if (host != null && host.isBasePart) occlusionCheck?.invoke(listenerPos, srcPos, host) ?: 0f else 0f
                 out.add(
                     SpatialAudioSourceSnapshot(
                         id = s.id,

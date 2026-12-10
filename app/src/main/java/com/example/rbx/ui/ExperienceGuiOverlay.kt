@@ -85,6 +85,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.graphics.Typeface
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.text.font.Typeface as ComposeTypeface
 import com.example.rbx.engine.ActivePromptUi
 import com.example.rbx.engine.EngineController
 import com.example.rbx.engine.EngineHudState
@@ -96,7 +99,10 @@ import com.example.rbx.model.RbxInstance
 import com.example.rbx.model.UDim2
 import com.example.rbx.model.Vec2
 import com.example.rbx.model.Vec3
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -475,7 +481,7 @@ private fun GuiNodeRenderer(
         // Image content (supports Stretch, Fit, Crop, Tile, and 9-Slice via SliceCenter / SliceScale)
         if ((inst.className == "ImageLabel" || inst.className == "ImageButton") && inst.imageUrl.isNotBlank()) {
             val bmp = remember(inst.imageUrl, revision) {
-                assetManager.normalizeAssetId(inst.imageUrl)?.let { assetManager.decodedBitmaps[it] }
+                assetManager.normalizeLookupKey(inst.imageUrl)?.let { assetManager.decodedBitmaps[it] }
             }
             if (bmp != null) {
                 val imgTint = if (inst.imageColor != Color3.WHITE) {
@@ -493,6 +499,19 @@ private fun GuiNodeRenderer(
                     density = density
                 )
             }
+        }
+
+        val resolvedFontFamily = rememberResolvedRobloxFont(
+            assetManager = assetManager,
+            fontFamilyUri = inst.fontFamilyUri,
+            fontEnumName = inst.fontEnumName,
+            fontWeight = inst.fontWeightValue,
+            italic = inst.fontItalic
+        )
+        val resolvedFontStyle = if (inst.fontItalic || inst.fontEnumName.contains("Italic", ignoreCase = true)) {
+            FontStyle.Italic
+        } else {
+            FontStyle.Normal
         }
 
         // Static / RichText text content (TextLabel / TextButton)
@@ -522,6 +541,8 @@ private fun GuiNodeRenderer(
                     text = annotated,
                     color = baseColor,
                     fontSize = fontSizeSp.sp,
+                    fontFamily = resolvedFontFamily,
+                    fontStyle = resolvedFontStyle,
                     style = TextStyle(shadow = textShadow),
                     fontWeight = if (isButton) FontWeight.Bold else FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
@@ -534,6 +555,8 @@ private fun GuiNodeRenderer(
                     text = inst.labelText,
                     color = baseColor,
                     fontSize = fontSizeSp.sp,
+                    fontFamily = resolvedFontFamily,
+                    fontStyle = resolvedFontStyle,
                     style = TextStyle(shadow = textShadow),
                     fontWeight = if (isButton) FontWeight.Bold else FontWeight.SemiBold,
                     textAlign = TextAlign.Center,
@@ -573,6 +596,8 @@ private fun GuiNodeRenderer(
                 textStyle = TextStyle(
                     color = Color(inst.textColor.toIntArgb()),
                     fontSize = (inst.textSize * scaleFactor).coerceIn(8f, 48f).sp,
+                    fontFamily = resolvedFontFamily,
+                    fontStyle = resolvedFontStyle,
                     textAlign = TextAlign.Start
                 ),
                 keyboardOptions = KeyboardOptions(
@@ -1055,6 +1080,57 @@ private fun parseRichColor(raw: String): Color? {
         }
     }
     return null
+}
+
+private val loadedRobloxFontCache = ConcurrentHashMap<String, FontFamily>()
+
+private fun defaultFontFamilyForName(rawName: String): FontFamily {
+    val lower = rawName.lowercase()
+    return when {
+        "mono" in lower || "code" in lower -> FontFamily.Monospace
+        ("serif" in lower && "sans" !in lower) || "bodoni" in lower || "garamond" in lower || "fantasy" in lower -> FontFamily.Serif
+        else -> FontFamily.SansSerif
+    }
+}
+
+@Composable
+private fun rememberResolvedRobloxFont(
+    assetManager: RbxAssetManager,
+    fontFamilyUri: String,
+    fontEnumName: String,
+    fontWeight: Int,
+    italic: Boolean
+): FontFamily {
+    val fallback = remember(fontFamilyUri, fontEnumName) {
+        defaultFontFamilyForName(fontFamilyUri.ifBlank { fontEnumName })
+    }
+    val cacheKey = remember(fontFamilyUri, fontEnumName, fontWeight, italic) {
+        "${fontFamilyUri.lowercase()}|${fontEnumName.lowercase()}|$fontWeight|$italic"
+    }
+    val cachedNow = loadedRobloxFontCache[cacheKey]
+    if (cachedNow != null) return cachedNow
+    if (fontFamilyUri.isBlank() && fontEnumName.isBlank()) return fallback
+
+    val state by produceState<FontFamily?>(initialValue = null, key1 = cacheKey) {
+        value = withContext(Dispatchers.IO) {
+            loadedRobloxFontCache[cacheKey]?.let { return@withContext it }
+            val file = assetManager.contentResolver.resolveGuiFontFile(
+                fontFamilyUri = fontFamilyUri,
+                fontEnumName = fontEnumName,
+                desiredWeight = fontWeight,
+                italic = italic
+            ) ?: return@withContext null
+            val loaded = runCatching {
+                val tf = Typeface.createFromFile(file)
+                FontFamily(ComposeTypeface(tf))
+            }.getOrNull()
+            if (loaded != null) {
+                loadedRobloxFontCache[cacheKey] = loaded
+            }
+            loaded
+        }
+    }
+    return state ?: fallback
 }
 
 @Composable

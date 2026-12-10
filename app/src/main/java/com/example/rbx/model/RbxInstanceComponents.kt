@@ -351,6 +351,10 @@ class GuiData {
     var textScaled: Boolean = false
     var textWrapped: Boolean = false
     var richText: Boolean = false
+    var fontFamilyUri: String = ""
+    var fontWeightValue: Int = 400
+    var fontItalic: Boolean = false
+    var fontEnumName: String = ""
     var imageUrl: String = ""
     var imageColor: Color3 = Color3.WHITE
     var imageTransparency: Float = 0f
@@ -427,6 +431,10 @@ class GuiData {
         dst.textScaled = textScaled
         dst.textWrapped = textWrapped
         dst.richText = richText
+        dst.fontFamilyUri = fontFamilyUri
+        dst.fontWeightValue = fontWeightValue
+        dst.fontItalic = fontItalic
+        dst.fontEnumName = fontEnumName
         dst.imageUrl = imageUrl
         dst.imageColor = imageColor
         dst.imageTransparency = imageTransparency
