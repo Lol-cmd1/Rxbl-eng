@@ -21,6 +21,7 @@ import com.example.rbx.model.CFrame
 import com.example.rbx.model.RbxInstance
 import com.example.rbx.model.Vec3
 import com.example.rbx.parser.DdsDecoder
+import com.example.rbx.parser.RbxlBinaryParser
 import com.example.rbx.parser.RbxPlaceLoader
 import com.example.rbx.parser.RobloxMeshDecoder
 import com.sun.net.httpserver.HttpServer
@@ -30,6 +31,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -657,5 +659,52 @@ class V2FeaturesVerificationTest {
             )
         )
         assertTrue(occludedFrame.leftGain < clearFrame.leftGain)
+    }
+
+    @Test
+    fun `real assets content folder decodes dds particles, font families with mixed rbxassetid faces, meshes, and mannequin rbxms`() {
+        val assetsRoot = listOf(File("assets"), File("../assets")).firstOrNull { File(it, "content").isDirectory }
+        assumeTrue("Root assets/ folder not present", assetsRoot != null)
+        val extRoot = assetsRoot!!
+        val (tmpRoot, _) = testContext("real_assets_probe")
+        val resolver = RbxContentResolver(tmpRoot, File(tmpRoot, "cache"), extRoot)
+        assertTrue(resolver.hasContent())
+
+        // 1. All 15 particle .dds textures + noise.dds must decode cleanly
+        val particleDds = resolver.listPaths("textures/particles", ".dds")
+        assertTrue("Expected particle DDS textures in assets/content", particleDds.isNotEmpty())
+        for (rel in particleDds) {
+            val bytes = resolver.readBytes("rbxasset://$rel")
+            assertNotNull("Missing $rel", bytes)
+            val decoded = DdsDecoder.decode(bytes!!)
+            assertNotNull("Failed to decode particle DDS: $rel", decoded)
+            assertTrue(decoded!!.width > 0 && decoded.height > 0)
+        }
+        assertNotNull(DdsDecoder.decode(resolver.readBytes("rbxasset://textures/noise.dds")!!))
+
+        // 2. Real font families (including SourceSansPro Black 900 -> fallback to local Bold, Legacy -> LegacyArial, Gotham -> Montserrat)
+        assertNotNull(resolver.resolveGuiFontFile("rbxasset://fonts/families/SourceSansPro.json", "", 900, false))
+        assertNotNull(resolver.resolveGuiFontFile("", "SourceSansBold", 700, false))
+        assertNotNull(resolver.resolveGuiFontFile("", "Legacy", 400, false))
+        assertNotNull(resolver.resolveGuiFontFile("", "Arial", 400, false))
+        assertNotNull(resolver.resolveGuiFontFile("", "GothamBold", 700, false))
+        assertNotNull(resolver.resolveGuiFontFile("", "Code", 400, false))
+
+        // 3. Sky textures and material sphere meshes
+        assertNotNull(resolver.readBytes("rbxasset://sky/sun.jpg"))
+        assertNotNull(resolver.readBytes("rbxasset://sky/moon.jpg"))
+        val sphereMesh = RobloxMeshDecoder.decodeFileMesh(resolver.readBytes("rbxasset://models/MaterialManager/sphere.mesh")!!)
+        assertNotNull("sphere.mesh should decode", sphereMesh)
+        assertTrue(sphereMesh!!.indices.isNotEmpty())
+
+        // 4. Mannequin R15 / Rthro binary .rbxm models parse cleanly via RbxlBinaryParser
+        for (rigRbxm in listOf("models/Thumbnails/Mannequins/R15.rbxm", "models/Thumbnails/Mannequins/Rthro.rbxm")) {
+            val bytes = resolver.readBytes("rbxasset://$rigRbxm")
+            assertNotNull("Missing $rigRbxm", bytes)
+            val parsed = RbxlBinaryParser.parse(bytes!!)
+            val parts = parsed.root.getDescendants().filter { it.isBasePart }
+            assertTrue("Expected BaseParts inside $rigRbxm, found ${parts.size}", parts.size >= 10)
+        }
+        resolver.close()
     }
 }

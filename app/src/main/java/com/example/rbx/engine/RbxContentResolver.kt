@@ -335,13 +335,17 @@ class RbxContentResolver(
         if (spec.faces.isEmpty()) return null
 
         val desiredStyle = if (italic) "italic" else "normal"
-        val best = spec.faces.minByOrNull { face ->
-            val stylePenalty = if (face.style.equals(desiredStyle, ignoreCase = true)) 0 else 1000
+        val candidates = spec.faces.sortedBy { face ->
+            val localPenalty = if (isContentUri(face.assetId) || !face.assetId.contains("://")) 0 else 100_000
+            val stylePenalty = if (face.style.equals(desiredStyle, ignoreCase = true)) 0 else 1_000
             val weightDiff = kotlin.math.abs(face.weight - desiredWeight)
-            stylePenalty + weightDiff
-        } ?: return null
-
-        return resolveFile(best.assetId)
+            localPenalty + stylePenalty + weightDiff
+        }
+        for (face in candidates) {
+            if (!isContentUri(face.assetId) && face.assetId.contains("://")) continue
+            resolveFile(face.assetId)?.let { return it }
+        }
+        return null
     }
 
     fun resolveGuiFontFile(
@@ -353,11 +357,20 @@ class RbxContentResolver(
         if (!hasContent()) return null
         if (fontFamilyUri.isNotBlank()) {
             resolveFontFile(fontFamilyUri, desiredWeight, italic)?.let { return it }
+            if (fontFamilyUri.contains("Gotham", ignoreCase = true)) {
+                resolveFontFile("rbxasset://fonts/families/Montserrat.json", desiredWeight, italic)?.let { return it }
+            }
+            if (fontFamilyUri.contains("Arial", ignoreCase = true)) {
+                resolveFontFile("rbxasset://fonts/families/LegacyArial.json", desiredWeight, italic)?.let { return it }
+            }
         }
         if (fontEnumName.isNotBlank()) {
             val mapped = mapEnumFontToFamilyAndStyle(fontEnumName)
             if (mapped != null) {
                 resolveFontFile(mapped.first, mapped.second, mapped.third)?.let { return it }
+                if (mapped.first.contains("Gotham", ignoreCase = true)) {
+                    resolveFontFile("rbxasset://fonts/families/Montserrat.json", mapped.second, mapped.third)?.let { return it }
+                }
             }
             resolveFontFile(fontEnumName, desiredWeight, italic)?.let { return it }
         }
@@ -365,8 +378,8 @@ class RbxContentResolver(
     }
 
     private fun mapEnumFontToFamilyAndStyle(enumName: String): Triple<String, Int, Boolean>? = when (enumName.trim()) {
-        "Legacy", "Arial" -> Triple("rbxasset://fonts/families/Arial.json", 400, false)
-        "ArialBold" -> Triple("rbxasset://fonts/families/Arial.json", 700, false)
+        "Legacy", "Arial" -> Triple("rbxasset://fonts/families/LegacyArial.json", 400, false)
+        "ArialBold" -> Triple("rbxasset://fonts/families/LegacyArial.json", 700, false)
         "SourceSans" -> Triple("rbxasset://fonts/families/SourceSansPro.json", 400, false)
         "SourceSansBold" -> Triple("rbxasset://fonts/families/SourceSansPro.json", 700, false)
         "SourceSansSemibold" -> Triple("rbxasset://fonts/families/SourceSansPro.json", 600, false)
@@ -380,6 +393,10 @@ class RbxContentResolver(
         "GothamSemibold" -> Triple("rbxasset://fonts/families/GothamSSm.json", 600, false)
         "GothamBold" -> Triple("rbxasset://fonts/families/GothamSSm.json", 700, false)
         "GothamBlack" -> Triple("rbxasset://fonts/families/GothamSSm.json", 900, false)
+        "BuilderSans" -> Triple("rbxasset://fonts/families/BuilderSans.json", 400, false)
+        "BuilderSansMedium" -> Triple("rbxasset://fonts/families/BuilderSans.json", 500, false)
+        "BuilderSansBold" -> Triple("rbxasset://fonts/families/BuilderSans.json", 700, false)
+        "BuilderSansExtraBold" -> Triple("rbxasset://fonts/families/BuilderSans.json", 800, false)
         "Cartoon" -> Triple("rbxasset://fonts/families/ComicNeueAngular.json", 700, false)
         "FredokaOne" -> Triple("rbxasset://fonts/families/FredokaOne.json", 400, false)
         "Highway" -> Triple("rbxasset://fonts/families/HighwayGothic.json", 400, false)
