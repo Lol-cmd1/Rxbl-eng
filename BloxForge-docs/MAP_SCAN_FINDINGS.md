@@ -1,6 +1,6 @@
 # Real-map scan findings (for the AI agent)
 
-These findings come from scanning the two real maps in `app/src/main/assets/places/` with `rbx_scan.py`, then spot-checking the most important results against the engine source. They replace guesses in `BLOXFORGE_FIX_GUIDE.md` with data. Raw output is in `scan_report.md`.
+These findings come from scanning the two real maps in `app/src/main/assets/places/` with `rbx_scan.py`, then spot-checking the most important results against the engine source. Use this as the current prioritized compatibility guide. Raw output is in `scan_report.md`.
 
 ## How this was produced
 
@@ -77,13 +77,13 @@ What this changes in the plan:
 - **`BindableEvent` / `BindableFunction` (21 and 8 in map 1):** no class literal exists, but `LuauRuntime.kt` handles `Fire` and `Invoke` generically (~lines 4883 and 4888) and has listener maps for them. **Check** that `Instance.new("BindableFunction")` works, since map 2 uses it once.
 - **`Configuration`:** a plain container, so generic handling is probably enough.
 
-## Suggested changes to the plan in `BLOXFORGE_FIX_GUIDE.md`
+## Recommended implementation priorities
 
-1. **Move up:** legacy joints and body movers (items 1 and 2 above) are small, safe, high-visual-impact fixes. Do them right after Phase 0.
-2. **Move up:** slim node type for `Pose`/`Keyframe`/Value classes, and parallel asset loading.
-3. **Move down:** bytecode VM coverage (2.4) for these two maps.
-4. **Add:** `MoveToFinished`, `SetDesiredAngle`, `InsertService`, avatar descriptions.
-5. **Add:** run `rbx_scan.py` in the workflow and track the gap counts as progress.
+1. Prioritize legacy joints and body movers (items 1 and 2 above); they are relatively small fixes with high visual impact.
+2. Reduce memory overhead for `Pose`, `Keyframe`, and Value instances, and keep asset loading prioritized.
+3. Keep bytecode VM coverage low priority for these two maps; every bundled script has source.
+4. Add support for `MoveToFinished`, `SetDesiredAngle`, `InsertService`, and avatar descriptions.
+5. Re-run `rbx_scan.py` after changes and track the gap counts as a regression signal.
 
 ## Limits of this analysis
 

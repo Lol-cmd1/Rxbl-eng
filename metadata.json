@@ -1,6 +1,0 @@
-{
-  "name": "BloxForge",
-  "description": "Personal native RBXL/RBXLX Roblox place emulator with an OpenGL ES 3.0 3D engine, spatial-indexed physics, R6/R15 rigs, and Luau script runtime.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}

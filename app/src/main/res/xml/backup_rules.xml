@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<full-backup-content>
-    <!-- Exclude DataStore preferences (holds Keystore-encrypted cookie and Open Cloud API key) and any SharedPreferences -->
-    <exclude domain="file" path="datastore" />
-    <exclude domain="file" path="datastore/bloxforge_prefs.preferences_pb" />
-    <exclude domain="sharedpref" path="." />
-</full-backup-content>
